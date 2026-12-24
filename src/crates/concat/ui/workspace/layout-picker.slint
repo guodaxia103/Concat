@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+
+import { I18n } from "../i18n.slint";
+import { Theme } from "../theme/theme.slint";
+import { Glyph, Icon } from "../icons.slint";
+import { Focus } from "../util.slint";
+import { FocusRing } from "../primitives/focus-ring.slint";
+import { Tip } from "../primitives/tooltip.slint";
+
+// The frame is the window, the lines its dividers. The little triangle
+// follows the monitor, particularly useful for the two portrait arrangements.
+component LayoutMark inherits Rectangle {
+    in property <int> preset;
+    in property <color> ink;
+    width: 20px;
+    height: 15px;
+
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 24;
+        viewbox-height: 18;
+        stroke: root.ink;
+        stroke-width: 1.25px;
+        commands: "M2 1H22Q23 1 23 2V16Q23 17 22 17H2Q1 17 1 16V2Q1 1 2 1Z "
+            + (root.preset == 0 ? "M6 1V17 M18 1V11 M6 11H23"
+                : root.preset == 1 ? "M10 1V17 M18 1V11 M10 11H23"
+                : root.preset == 2 ? "M14 1V17 M9 1V11 M1 11H14"
+                : root.preset == 3 ? "M16 1V17 M6 1V11 M1 11H16"
+                : "M6 1V11 M18 1V11 M1 11H23");
+    }
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 24;
+        viewbox-height: 18;
+        fill: root.ink;
+        commands: root.preset == 1 ? "M4 6L8 9L4 12Z"
+            : root.preset == 2 ? "M17 6L21 9L17 12Z"
+            : root.preset == 3 ? "M9 3L13 6L9 9Z"
+            : "M10 3L14 6L10 9Z";
+    }
+}
+
+export component LayoutPicker inherits Rectangle {
+    in property <int> preset;
+    callback selected(index: int);
+
+    // Order follows LayoutPreset::index. Reset is an action, not a preset.
+    property <[string]> labels: [
+        I18n.t("layout.standard"), I18n.t("layout.portraitLeft"),
+        I18n.t("layout.portraitRight"), I18n.t("layout.inspector"),
+        I18n.t("layout.timeline"), I18n.t("layout.reset")
+    ];
+    property <int> last: root.labels.length - 1;
+    property <int> active;
+    property <length> row-h: 32px;
+    property <length> rule-h: 9px;
+    property <bool> ring;
+
+    width: 24px;
+    height: 24px;
+    border-radius: Theme.r-sm;
+    background: trigger.has-hover || menu.is-open ? Theme.field : Colors.transparent;
+    accessible-role: button;
+    accessible-label: I18n.t("layout.menu") + " · " + root.labels[root.preset];
+    accessible-action-default => { root.reveal(); }
+
+    function reveal() {
+        root.active = root.preset;
+        menu.show();
+    }
+
+    function choose(index: int) {
+        menu.close();
+        Focus.release();
+        root.selected(index == root.last ? -1 : index);
+    }
+
+    FocusScope {
+        focus-gained(reason) => { root.ring = reason == FocusReason.tab-navigation; }
+        focus-lost(reason) => { root.ring = false; }
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " " || event.text == Key.DownArrow) {
+                root.reveal();
+                return accept;
+            }
+            reject
+        }
+    }
+    LayoutMark {
+        width: 16px;
+        height: 12px;
+        x: 4px;
+        y: 6px;
+        preset: root.preset;
+        ink: trigger.has-hover || menu.is-open ? Theme.fg : Theme.fg-muted;
+    }
+    trigger := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.reveal(); }
+    }
+    FocusRing { active: root.ring; radius: Theme.r-sm; }
+    Tip {
+        active: trigger.has-hover && !menu.is-open;
+        text: I18n.t("layout.menu");
+    }
+
+    // Measure translated labels independently of the 24px title bar button.
+    ruler := VerticalLayout {
+        x: 0;
+        y: 0;
+        width: 0px;
+        height: 0px;
+        visible: false;
+        for label in root.labels: Text {
+            text: label;
+            font-size: Theme.fs;
+        }
+    }
+
+    menu := PopupWindow {
+        x: root.width - self.width;
+        y: root.height + 4px;
+        width: Math.min(360px, Math.max(196px, ruler.preferred-width + 80px));
+        height: root.labels.length * root.row-h + root.rule-h + 10px;
+        close-policy: close-on-click-outside;
+
+        FocusScope {
+            init => { self.focus(); }
+            key-pressed(event) => {
+                if (event.text == Key.UpArrow) {
+                    root.active = Math.max(0, root.active - 1);
+                } else if (event.text == Key.DownArrow) {
+                    root.active = Math.min(root.last, root.active + 1);
+                } else if (event.text == Key.Home || event.text == Key.End) {
+                    root.active = event.text == Key.Home ? 0 : root.last;
+                } else if (event.text == Key.Return || event.text == " ") {
+                    root.choose(root.active);
+                } else if (event.text == Key.Escape) {
+                    menu.close();
+                    Focus.release();
+                } else {
+                    return reject;
+                }
+                accept
+            }
+        }
+        Rectangle {
+            background: Theme.raised;
+            border-width: 1px;
+            border-color: Theme.line-strong;
+            border-radius: Theme.r-lg;
+
+            VerticalLayout {
+                padding: 5px;
+                for label[index] in root.labels: Rectangle {
+                    height: root.row-h + (index == root.last ? root.rule-h : 0px);
+                    if index == root.last: Rectangle {
+                        x: 6px;
+                        width: parent.width - 12px;
+                        y: (root.rule-h - 1px) / 2;
+                        height: 1px;
+                        background: Theme.line;
+                    }
+                    row := Rectangle {
+                        y: parent.height - root.row-h;
+                        height: root.row-h;
+                        border-radius: Theme.r-sm;
+                        background: index == root.active ? Theme.field-hover : Colors.transparent;
+                        property <color> ink: index == root.preset ? Theme.accent
+                            : index == root.active ? Theme.fg : Theme.fg-muted;
+                        accessible-role: button;
+                        accessible-label: label;
+                        accessible-action-default => { root.choose(index); }
+
+                        if index != root.last: LayoutMark {
+                            x: 9px;
+                            y: (parent.height - self.height) / 2;
+                            preset: index;
+                            ink: row.ink;
+                        }
+                        if index == root.last: Icon {
+                            x: 11px;
+                            y: (parent.height - self.height) / 2;
+                            size: 16px;
+                            glyph: Glyph.reset;
+                            tint: row.ink;
+                        }
+                        Text {
+                            x: 39px;
+                            width: parent.width - self.x - 30px;
+                            height: parent.height;
+                            text: label;
+                            color: Theme.fg;
+                            font-size: Theme.fs;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        if index == root.preset: Icon {
+                            x: parent.width - self.width - 9px;
+                            y: (parent.height - self.height) / 2;
+                            size: 14px;
+                            glyph: Glyph.check;
+                            tint: Theme.accent;
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            changed has-hover => { if (self.has-hover) { root.active = index; } }
+                            clicked => { root.choose(index); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

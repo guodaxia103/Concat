@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
 
 import { I18n } from "../i18n.slint";
-import { Theme, Fmt, Glyph, Icon, Payload, Tip } from "../primitives/primitives.slint";
+import { Theme, Fmt, Glyph, Icon, Payload, Tip, ThinScrollbar } from "../primitives/primitives.slint";
 import { Pane, PaneScroll } from "pane.slint";
 import { HairlineSplitter } from "splitter.slint";
 import { PaneKind, PaneSwitcher } from "pane-switcher.slint";
@@ -72,6 +72,11 @@ component LibraryTab inherits Rectangle {
     /// lines and only ever needed one, so the second is where the mark goes.
     in property <Glyph> glyph;
     in property <bool> current;
+    in property <bool> on-rail;
+    in property <bool> icon-only;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
 
     callback clicked();
 
@@ -85,14 +90,16 @@ component LibraryTab inherits Rectangle {
     // box-shadow, so the value step carries the lift alone — which is why this
     // is `field` and not the lighter `field-hover`, whose job is to answer the
     // pointer.
-    background: root.current ? Theme.field : Colors.transparent;
+    background: root.current ? (root.on-rail ? Theme.accent-soft : Theme.field)
+        : root.on-rail && touch.has-hover ? Theme.field : Colors.transparent;
 
     animate background { duration: 120ms; easing: cubic-bezier(0.4, 0, 0.2, 1); }
 
     // The mark and the label share one tint, so a chip lights up as one thing
     // under the pointer and not as a glyph that answers and a word that
     // follows.
-    property <brush> tint: (root.current || touch.has-hover) ? Theme.fg : Theme.fg-muted;
+    property <brush> tint: root.on-rail && root.current ? Theme.accent
+        : (root.current || touch.has-hover) ? Theme.fg : Theme.fg-muted;
 
     animate tint { duration: 140ms; easing: cubic-bezier(0.4, 0, 0.2, 1); }
 
@@ -104,24 +111,24 @@ component LibraryTab inherits Rectangle {
     VerticalLayout {
         padding-top: 6px;
         padding-bottom: 6px;
-        padding-left: 6px;
-        padding-right: 6px;
-        spacing: 2px;
+        padding-left: root.on-rail ? 2px : 6px;
+        padding-right: root.on-rail ? 2px : 6px;
+        spacing: root.on-rail ? 6px : 2px;
         alignment: center;
 
         HorizontalLayout {
             alignment: center;
             Icon {
                 glyph: root.glyph;
-                size: 13px;
+                size: root.on-rail ? 19px : 13px;
                 tint: root.tint;
             }
         }
 
-        Text {
+        if !root.icon-only: Text {
             text: root.label;
             color: root.tint;
-            font-size: Theme.fs-sm;
+            font-size: root.on-rail ? Theme.fs : Theme.fs-sm;
             horizontal-alignment: center;
             vertical-alignment: center;
             overflow: elide;
@@ -131,8 +138,10 @@ component LibraryTab inherits Rectangle {
     drag := DragArea {
         // The one style there is, so the payload names no preset — only what
         // the drop should build.
-        data: Payload.of("text:default:Title");
-        drag-image: Payload.preview("text:default:Title");
+        property <string> payload: !root.on-rail || root.glyph == Glyph.text-mark
+            ? "text:default:Title" : "";
+        data: Payload.of(self.payload);
+        drag-image: Payload.preview(self.payload);
         drag-image-offset-x: -8;
         drag-image-offset-y: -4;
         allow-copy: true;
@@ -143,6 +152,10 @@ component LibraryTab inherits Rectangle {
                 root.clicked();
             }
         }
+    }
+    Tip {
+        text: root.label;
+        active: root.on-rail && touch.has-hover;
     }
 }
 
@@ -1527,6 +1540,30 @@ component Empty inherits VerticalLayout {
 }
 
 export component MediaPane inherits Rectangle {
+    /// Both navigation styles address the same pages. The id is stable even
+    /// when a preset puts a page in a different place.
+    in property <bool> task-rail;
+    property <[int]> task-order: [0, 10, 6, 9, 1, 8, 4, 3, 2, 5, 7];
+    property <[Glyph]> marks: [Glyph.film, Glyph.text-mark, Glyph.sticker,
+        Glyph.transition, Glyph.sparkle, Glyph.filter, Glyph.slot, Glyph.sun,
+        Glyph.music, Glyph.captions, Glyph.rows];
+    property <[string]> labels: [
+        I18n.t("common.media"), root.task-rail ? I18n.t("layout.addText") : I18n.t("common.text"),
+        I18n.t("mediaPane.stickers"), I18n.t("mediaPane.transitions"), I18n.t("common.effects"),
+        I18n.t("mediaPane.filters"), I18n.t("mediaPane.templates"), I18n.t("mediaPane.adjustments"),
+        I18n.t("common.audio"), I18n.t("captions.captions"),
+        root.task-rail ? I18n.t("layout.quickCut") : I18n.t("transcript.transcript")
+    ];
+    property <bool> narrow-rail: root.width < 284px;
+    property <length> rail-w: !root.task-rail ? 0px : root.narrow-rail ? 44px : 72px;
+    property <length> page-w: Math.max(0px, root.width - root.rail-w);
+    // The single-shelf pages need no category picker. On smaller seats,
+    // show the same list on demand rather than squeezing a third column in.
+    property <bool> has-shelves: root.tab != 10
+        && (!root.task-rail || (root.tab != 6 && root.tab != 9 && root.tab != 2));
+    property <bool> folded: root.task-rail && root.has-shelves && root.page-w < 340px;
+    property <bool> browse;
+    changed folded => { root.browse = false; }
     /// The bin, already narrowed to `filter`. Filtering happens on the Rust
     /// side because a Slint model cannot be filtered in the language, and
     /// filtering inside the `for` would leave holes in the grid's indices.
@@ -1548,7 +1585,10 @@ export component MediaPane inherits Rectangle {
     in property <MediaFilter> filter: MediaFilter.all;
     /// See Editor.media-jump-token: turn to the Media page.
     in property <int> jump-token;
-    changed jump-token => { root.tab = 0; }
+    changed jump-token => {
+        root.browse = false;
+        root.tab = 0;
+    }
     /// Captions, on the Captions page; see Editor.captions.
     in property <CaptionsSheetData> captions;
     in property <[string]> caption-models;
@@ -1665,6 +1705,7 @@ export component MediaPane inherits Rectangle {
     /// The Audio page is up, or not: a drop of sound files on the window
     /// goes into the library while it is.
     changed tab => {
+        root.browse = false;
         Sounds.shown(root.tab == 8);
         if (root.tab != 10) { Transcript.shown(false); }
     }
@@ -1710,8 +1751,8 @@ export component MediaPane inherits Rectangle {
     /// pane, which has the same problem for the same reason. A library
     /// dropped into a narrow seat would otherwise hand the card grid a
     /// negative width.
-    property <length> sidebar: Math.max(0px,
-        Math.min(root.sidebar-w, root.width / 2));
+    property <length> sidebar: !root.has-shelves || root.folded ? 0px
+        : Math.max(0px, Math.min(root.sidebar-w, root.page-w / 2));
 
     // The catalogues. The ids are written into project files, so they are
     // stable forever - pick them like you mean them. The effect artwork is a
@@ -1721,10 +1762,105 @@ export component MediaPane inherits Rectangle {
     // `catalogue-transitions`/`transition-groups` below.
 
     function narrow(to: MediaFilter) {
+        root.browse = false;
         root.filter-changed(to);
     }
 
+    // Keep the current filter visible when the category column folds away.
+    pure function shelf-title() -> string {
+        if (!root.folded || root.browse) { return root.labels[root.tab]; }
+        if (root.tab == 0) {
+            return root.filter == MediaFilter.video ? I18n.t("common.video")
+                : root.filter == MediaFilter.audio ? I18n.t("common.audio")
+                : root.filter == MediaFilter.images ? I18n.t("mediaPane.images")
+                : root.filter == MediaFilter.speech ? I18n.t("common.speech")
+                : root.filter == MediaFilter.processed ? I18n.t("mediaPane.processed")
+                : I18n.t("mediaPane.allMedia");
+        }
+        if (root.tab == 8) {
+            return root.audio-category == 10 ? I18n.t("voices.voices")
+                : root.audio-category == 11 ? I18n.t("voices.styles") : I18n.t("sounds.mine");
+        }
+        if (root.tab == 1) {
+            return root.text-category == 0 ? I18n.t("mediaPane.styles") : I18n.t("mediaPane.languages");
+        }
+        if (root.tab == 7) {
+            return root.adjustments-category == 0 ? I18n.t("mediaPane.adjustmentLayer") : I18n.t("mediaPane.luts");
+        }
+        let shelf = root.tab == 3 ? 3 : root.tab == 4 ? root.effects-shelf : 0;
+        let group = Library.view(shelf).group;
+        let groups = shelf == 3 ? root.transition-groups : shelf == 2 ? root.audio-groups
+            : shelf == 1 ? root.effect-groups : root.filter-groups;
+        if (group >= 0 && group < groups.length) { return groups[group]; }
+        return shelf == 2 ? I18n.t("mediaPane.audioEffects") : root.labels[root.tab];
+    }
+
+    if root.task-rail: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.rail-w;
+        height: root.height;
+        border-radius: Theme.r-lg;
+        background: Theme.panel;
+        clip: true;
+
+        rail := Flickable {
+            content-width: self.width;
+            content-height: Math.max(self.height, tasks.preferred-height);
+            interactive: tasks.preferred-height > self.height;
+
+            tasks := VerticalLayout {
+                x: 0;
+                y: 0;
+                width: rail.width;
+                height: self.preferred-height;
+                padding: 5px;
+                spacing: 4px;
+                alignment: start;
+                for page in root.task-order: LibraryTab {
+                    on-rail: true;
+                    icon-only: root.narrow-rail;
+                    height: root.narrow-rail ? 38px : 62px;
+                    glyph: root.marks[page];
+                    label: root.labels[page];
+                    current: root.tab == page;
+                    clicked => {
+                        root.browse = false;
+                        root.tab = page;
+                    }
+                    // Imports and caption commands can switch pages without
+                    // clicking the rail. Keep their selected row in view.
+                    changed current => {
+                        if (self.current && self.y + rail.content-y < 0px) {
+                            rail.content-y = -self.y + 5px;
+                        } else if (self.current && self.y + self.height + rail.content-y > rail.height) {
+                            rail.content-y = rail.height - self.y - self.height - 5px;
+                        }
+                    }
+                }
+            }
+        }
+        Rectangle {
+            x: parent.width - self.width;
+            y: 0;
+            width: 1px;
+            height: parent.height;
+            background: Theme.page;
+        }
+        ThinScrollbar {
+            x: parent.width - self.width;
+            y: 0;
+            height: parent.height;
+            viewport: rail.height;
+            content: rail.content-height;
+            offset: -rail.content-y;
+            scrolled(to) => { rail.content-y = -to; }
+        }
+    }
+
     Pane {
+        x: root.rail-w;
+        width: root.page-w;
         // The page strip. Its bottom edge is the pane's full-width divider,
         // which is why the hairline is a child of this row and not a border on
         // the pill below it.
@@ -1756,6 +1892,38 @@ export component MediaPane inherits Rectangle {
                     border-radius: Theme.r;
                     clip: true;
 
+                    if root.task-rail: Rectangle {
+                        background: root.browse ? Theme.field-active
+                            : picker.has-hover && root.folded ? Theme.field : Colors.transparent;
+                        border-radius: Theme.r;
+                        HorizontalLayout {
+                            padding-left: 6px;
+                            padding-right: 6px;
+                            spacing: 6px;
+                            Text {
+                                text: root.shelf-title();
+                                font-size: Theme.fs-lg;
+                                font-weight: Theme.weight-title;
+                                color: Theme.fg;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            if root.folded: VerticalLayout {
+                                alignment: center;
+                                Icon {
+                                    glyph: root.browse ? Glyph.chevron-up : Glyph.chevron-down;
+                                    size: 14px;
+                                    tint: Theme.fg-muted;
+                                }
+                            }
+                        }
+                        picker := TouchArea {
+                            enabled: root.folded;
+                            mouse-cursor: pointer;
+                            clicked => { root.browse = !root.browse; }
+                        }
+                    }
+
                     // The chips share the track's width while they fit, and
                     // run past its end when they do not: seven pages in a
                     // narrow seat would otherwise be seven labels elided to
@@ -1764,6 +1932,7 @@ export component MediaPane inherits Rectangle {
                     // chips 40px tall is a second row where there is no room
                     // for one.
                     strip := Flickable {
+                        visible: !root.task-rail;
                         x: 0;
                         y: 0;
                         width: parent.width;
@@ -1792,84 +1961,18 @@ export component MediaPane inherits Rectangle {
                             padding: 2px;
                             spacing: 2px;
 
-                        LibraryTab {
-                            glyph: Glyph.film;
-                            label: I18n.t("common.media");
-                            current: root.tab == 0;
-                            clicked => { root.tab = 0; }
-                        }
-                        // Beside Media: the page
-                        // number is the last one handed out, not the place.
-                        LibraryTab {
-                            glyph: Glyph.music;
-                            label: I18n.t("common.audio");
-                            current: root.tab == 8;
-                            clicked => { root.tab = 8; }
-                        }
-                        LibraryTab {
-                            glyph: Glyph.text-mark;
-                            label: I18n.t("common.text");
-                            current: root.tab == 1;
-                            clicked => { root.tab = 1; }
-                        }
-                        // Beside Text: the page
-                        // number is the last one handed out, not the place.
-                        LibraryTab {
-                            glyph: Glyph.captions;
-                            label: I18n.t("captions.captions");
-                            current: root.tab == 9;
-                            clicked => { root.tab = 9; }
-                        }
-                        LibraryTab {
-                            glyph: Glyph.rows;
-                            label: I18n.t("transcript.transcript");
-                            current: root.tab == 10;
-                            clicked => { root.tab = 10; }
-                        }
-                        LibraryTab {
-                            glyph: Glyph.sticker;
-                            label: I18n.t("mediaPane.stickers");
-                            current: root.tab == 2;
-                            clicked => { root.tab = 2; }
-                        }
-                        LibraryTab {
-                            glyph: Glyph.transition;
-                            label: I18n.t("mediaPane.transitions");
-                            current: root.tab == 3;
-                            clicked => { root.tab = 3; }
-                        }
-                        LibraryTab {
-                            glyph: Glyph.sparkle;
-                            label: I18n.t("common.effects");
-                            current: root.tab == 4;
-                            clicked => { root.tab = 4; }
-                        }
-                        LibraryTab {
-                            glyph: Glyph.filter;
-                            label: I18n.t("mediaPane.filters");
-                            current: root.tab == 5;
-                            clicked => { root.tab = 5; }
-                        }
-                        // Beside Filters: the page
-                        // number is the last one handed out, not the place.
-                        LibraryTab {
-                            glyph: Glyph.sun;
-                            label: I18n.t("mediaPane.adjustments");
-                            current: root.tab == 7;
-                            clicked => { root.tab = 7; }
-                        }
-                        LibraryTab {
-                            glyph: Glyph.slot;
-                            label: I18n.t("mediaPane.templates");
-                            current: root.tab == 6;
-                            clicked => { root.tab = 6; }
-                        }
+                            for page in [0, 8, 1, 9, 10, 2, 3, 4, 5, 7, 6]: LibraryTab {
+                                glyph: root.marks[page];
+                                label: root.labels[page];
+                                current: root.tab == page;
+                                clicked => { root.tab = page; }
+                            }
                         }
                     }
 
                     // The end buttons, over the strip, each there only while
                     // there is something past its end to go to.
-                    if strip.content-x < 0px: StripEnd {
+                    if !root.task-rail && strip.content-x < 0px: StripEnd {
                         x: 0;
                         height: parent.height;
                         glyph: Glyph.chevron-left;
@@ -1878,7 +1981,7 @@ export component MediaPane inherits Rectangle {
                             strip.content-x = Math.min(0px, strip.content-x + strip.width * 0.6);
                         }
                     }
-                    if strip.content-x > root.strip-floor: StripEnd {
+                    if !root.task-rail && strip.content-x > root.strip-floor: StripEnd {
                         x: parent.width - self.width;
                         height: parent.height;
                         glyph: Glyph.chevron-right;
@@ -1920,7 +2023,7 @@ export component MediaPane inherits Rectangle {
             // name — so it was also the one most likely to be wrong for a
             // given page at a given window width.
             HairlineSplitter {
-                visible: root.tab != 10;
+                visible: root.has-shelves && !root.folded;
                 x: root.sidebar;
                 y: 0;
                 height: parent.height;
@@ -1939,14 +2042,14 @@ export component MediaPane inherits Rectangle {
             // shelves than a short pane is tall, and a clipped column hid
             // Audio Effects below the fold with no way down to it.
             PaneScroll {
-                visible: root.tab != 10;
+                visible: root.has-shelves && (!root.folded || root.browse);
                 // Pinned: an element with an explicit width but no x is
                 // CENTRED in its parent by Slint's default geometry, and this
                 // column spent two rounds of debugging drifting into the card
                 // grid because of exactly that. Every element in this file
                 // that sets one dimension must pin the other axis too.
                 x: 0;
-                width: root.sidebar;
+                width: root.folded ? root.page-w : root.sidebar;
                 height: parent.height;
 
                 // One group per page, each behind its own `if`.
@@ -2045,7 +2148,7 @@ export component MediaPane inherits Rectangle {
                             label: I18n.t("sounds.mine");
                             count: Sounds.mine.length;
                             current: root.audio-category == 0;
-                            clicked => { root.audio-category = 0; }
+                            clicked => { root.browse = false; root.audio-category = 0; }
                         }
                         CategoryHeading {
                             height: 26px;
@@ -2058,13 +2161,13 @@ export component MediaPane inherits Rectangle {
                             label: I18n.t("voices.voices");
                             count: Sounds.voices-saved.length;
                             current: root.audio-category == 10;
-                            clicked => { root.audio-category = 10; }
+                            clicked => { root.browse = false; root.audio-category = 10; }
                         }
                         if root.voices-open: CategoryRow {
                             height: 24px;
                             label: I18n.t("voices.styles");
                             current: root.audio-category == 11;
-                            clicked => { root.audio-category = 11; }
+                            clicked => { root.browse = false; root.audio-category = 11; }
                         }
                     }
 
@@ -2080,14 +2183,14 @@ export component MediaPane inherits Rectangle {
                             height: 24px;
                             label: I18n.t("mediaPane.styles");
                             current: root.text-category == 0;
-                            clicked => { root.text-category = 0; }
+                            clicked => { root.browse = false; root.text-category = 0; }
                         }
                         // Beside Styles: the looks for other writing.
                         if root.text-open: CategoryRow {
                             height: 24px;
                             label: I18n.t("mediaPane.languages");
                             current: root.text-category == 1;
-                            clicked => { root.text-category = 1; }
+                            clicked => { root.browse = false; root.text-category = 1; }
                         }
                     }
 
@@ -2143,13 +2246,13 @@ export component MediaPane inherits Rectangle {
                                 height: 24px;
                                 label: I18n.t("common.all");
                                 current: Library.view(3).group == -1;
-                                clicked => { Library.group-changed(3, -1); }
+                                clicked => { root.browse = false; Library.group-changed(3, -1); }
                             }
                             for label[index] in root.transition-groups: CategoryRow {
                                 height: 24px;
                                 label: label;
                                 current: Library.view(3).group == index;
-                                clicked => { Library.group-changed(3, index); }
+                                clicked => { root.browse = false; Library.group-changed(3, index); }
                             }
                         }
                     }
@@ -2171,7 +2274,8 @@ export component MediaPane inherits Rectangle {
                                 height: 24px;
                                 label: I18n.t("common.all");
                                 current: !root.audio-shelf && Library.view(1).group == -1;
-                                clicked => { 
+                                clicked => {
+                                    root.browse = false;
                                     root.audio-shelf = false;
                                     Library.group-changed(1, -1);
                                  }
@@ -2181,6 +2285,7 @@ export component MediaPane inherits Rectangle {
                                 label: label;
                                 current: !root.audio-shelf && Library.view(1).group == index;
                                 clicked => {
+                                    root.browse = false;
                                     root.audio-shelf = false;
                                     Library.group-changed(1, index);
                                 }
@@ -2199,7 +2304,8 @@ export component MediaPane inherits Rectangle {
                                 height: 24px;
                                 label: I18n.t("common.all");
                                 current: root.audio-shelf && Library.view(2).group == -1;
-                                clicked => { 
+                                clicked => {
+                                    root.browse = false;
                                     root.audio-shelf = true;
                                     Library.group-changed(2, -1);
                                  }
@@ -2209,6 +2315,7 @@ export component MediaPane inherits Rectangle {
                                 label: label;
                                 current: root.audio-shelf && Library.view(2).group == index;
                                 clicked => {
+                                    root.browse = false;
                                     root.audio-shelf = true;
                                     Library.group-changed(2, index);
                                 }
@@ -2234,13 +2341,13 @@ export component MediaPane inherits Rectangle {
                                 height: 24px;
                                 label: I18n.t("common.all");
                                 current: Library.view(0).group == -1;
-                                clicked => { Library.group-changed(0, -1); }
+                                clicked => { root.browse = false; Library.group-changed(0, -1); }
                             }
                             for label[index] in root.filter-groups: CategoryRow {
                                 height: 24px;
                                 label: label;
                                 current: Library.view(0).group == index;
-                                clicked => { Library.group-changed(0, index); }
+                                clicked => { root.browse = false; Library.group-changed(0, index); }
                             }
                         }
                     }
@@ -2259,14 +2366,14 @@ export component MediaPane inherits Rectangle {
                             height: 24px;
                             label: I18n.t("mediaPane.adjustmentLayer");
                             current: root.adjustments-category == 0;
-                            clicked => { root.adjustments-category = 0; }
+                            clicked => { root.browse = false; root.adjustments-category = 0; }
                         }
                         if root.adjustments-open: CategoryRow {
                             height: 24px;
                             label: I18n.t("mediaPane.luts");
                             count: root.catalogue-luts.length;
                             current: root.adjustments-category == 1;
-                            clicked => { root.adjustments-category = 1; }
+                            clicked => { root.browse = false; root.adjustments-category = 1; }
                         }
                     }
 
@@ -2290,15 +2397,16 @@ export component MediaPane inherits Rectangle {
             // One thing and no shelves: the whole page is its own, its text
             // scrolling under what cuts it.
             if root.tab == 10: TranscriptPage {
+                task-rail: root.task-rail;
                 x: 0;
                 width: parent.width;
                 height: parent.height;
             }
 
             pages := PaneScroll {
-                visible: root.tab != 10;
-                x: root.sidebar + 1px;
-                width: Math.max(0px, parent.width - root.sidebar - 1px);
+                visible: root.tab != 10 && !root.browse;
+                x: root.sidebar > 0px ? root.sidebar + 1px : 0px;
+                width: Math.max(0px, parent.width - self.x);
                 height: parent.height;
 
                 if root.tab == 0: HorizontalLayout {

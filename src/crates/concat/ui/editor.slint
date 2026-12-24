@@ -46,6 +46,10 @@ export global Editor {
     // it draws out of them.
     in-out property <[SeatBox]> seats;
     in-out property <[DockDivider]> dividers;
+    // The same wide preset stays selected while the compact dock is in use.
+    in-out property <int> layout-preset;
+    in-out property <bool> layout-available;
+    callback layout-selected(index: int);
 
     /// The workspace's own box, on the way *up*. Rust lays out in pixels
     /// because the minimum a pane may be squeezed to is a number of pixels,

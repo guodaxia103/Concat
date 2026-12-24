@@ -5,6 +5,7 @@ import { I18n } from "i18n.slint";
 import { Theme } from "theme/theme.slint";
 import { Glyph, Icon } from "icons.slint";
 import { AddPaneButton, PaneKind } from "workspace/pane-switcher.slint";
+import { LayoutPicker } from "workspace/layout-picker.slint";
 import { Avatar, AvatarData } from "primitives/avatar.slint";
 import { Tip } from "primitives/tooltip.slint";
 
@@ -168,6 +169,9 @@ export component TitleBar inherits Rectangle {
     callback account-clicked(at-x: length);
     /// A view was picked from the add-panel list.
     callback add-pane(kind: PaneKind);
+    in property <bool> layout-available: true;
+    in property <int> layout-preset;
+    callback layout-selected(index: int);
     callback export-clicked();
 
     height: 32px;
@@ -267,7 +271,15 @@ export component TitleBar inherits Rectangle {
             }
         }
 
-        Rectangle { horizontal-stretch: 1; }
+        free-space := Rectangle { horizontal-stretch: 1; }
+
+        if root.layout-available && !root.minimal && !root.covered: VerticalLayout {
+            alignment: center;
+            LayoutPicker {
+                preset: root.layout-preset;
+                selected(index) => { root.layout-selected(index); }
+            }
+        }
 
         // Beside Settings, because it is the same sort of thing: neither one
         // is about the project, both are about the window you are looking at
@@ -396,14 +408,13 @@ export component TitleBar inherits Rectangle {
         }
     }
 
-    // Centre: the project name, placed against the whole strip rather than
-    // laid out, so it stays centred in the window and not in whatever space
-    // the menus leave over.
+    // Centre the title on the window until it would cover a menu or picker.
     centre := HorizontalLayout {
-        visible: !root.minimal;
-        x: (parent.width - self.preferred-width) / 2;
+        visible: !root.minimal && free-space.width > 80px;
+        x: Math.max(free-space.x + 8px, Math.min((parent.width - self.width) / 2,
+            free-space.x + free-space.width - self.width - 8px));
         y: 0;
-        width: self.preferred-width;
+        width: Math.min(self.preferred-width, Math.max(0px, free-space.width - 16px));
         height: parent.height;
         spacing: 6px;
 
@@ -413,6 +424,7 @@ export component TitleBar inherits Rectangle {
                 text: root.project-name;
                 color: Theme.fg-muted;
                 font-size: Theme.fs;
+                overflow: elide;
             }
         }
 

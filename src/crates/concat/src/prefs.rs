@@ -25,6 +25,8 @@ use concat_host::AppDirs;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::dock::{LayoutPreset, SavedDock};
+
 const FILE: &str = "settings.json";
 
 /// The pauses between tries at a settings file that is there and will not
@@ -255,10 +257,15 @@ impl TitleLook {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SavedLayout {
-    /// The dock a wide window shows.
-    pub wide: Option<crate::dock::SavedDock>,
+    /// The original wide arrangement is now the inspector preset.
+    pub active: LayoutPreset,
+    /// The active wide dock stays at the key older builds read.
+    pub wide: Option<SavedDock>,
+    /// Each inactive preset remembers its own edits.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub variants: BTreeMap<LayoutPreset, SavedDock>,
     /// The dock a narrow one shows; see `studio::COMPACT_WIDTH`.
-    pub compact: Option<crate::dock::SavedDock>,
+    pub compact: Option<SavedDock>,
     /// The window's size in logical pixels when it was last not maximised,
     /// so a maximised window restored comes back to that size.
     pub width: Option<f32>,
@@ -1085,6 +1092,31 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_older_custom_layout_survives_choosing_a_preset_and_reopening() {
+        let mut layout: SavedLayout = serde_json::from_str(
+            r#"{"wide":{"pane":"keyframes"},"compact":{"pane":"preview"},"width":1100}"#,
+        )
+        .unwrap();
+        assert_eq!(layout.active, LayoutPreset::Inspector);
+        assert!(layout.variants.is_empty());
+        let mut wide = crate::dock::Dock::from_saved(layout.wide.as_ref().unwrap()).unwrap();
+        layout
+            .active
+            .switch(&mut wide, &mut layout.variants, LayoutPreset::PortraitRight);
+        layout.wide = Some(wide.to_saved());
+        let text = serde_json::to_string(&layout).unwrap();
+        let back: SavedLayout = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, layout);
+        assert_eq!(back.active, LayoutPreset::PortraitRight);
+        assert_eq!(
+            back.variants[&LayoutPreset::Inspector],
+            SavedDock::Pane("keyframes".into())
+        );
+        assert_eq!(back.compact, Some(SavedDock::Pane("preview".into())));
+        assert_eq!(back.width, Some(1100.0));
+    }
 
     /// A settings file that says nothing about clicks in the lanes moves
     /// the playhead with them, as the timeline always has; the switch's Off

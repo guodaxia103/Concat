@@ -98,6 +98,7 @@ export component Seat inherits Rectangle {
     }
 
     if root.kind == PaneKind.media: MediaPane {
+            task-rail: Editor.layout-available;
             x: 0;
             y: 0;
             width: root.width;

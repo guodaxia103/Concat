@@ -25,7 +25,7 @@
 )]
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -98,7 +98,8 @@ mod voice;
 use slint::{Model, ModelRc, SharedString, VecModel};
 
 use crate::dock::{
-    Dock, DockLayout, SEAT_GAP, default_dock, lay_out, nearest_row, row_at, row_top,
+    Dock, DockLayout, LayoutPreset, SEAT_GAP, SavedDock, lay_out, lay_out_constrained, nearest_row,
+    row_at, row_top,
 };
 use crate::format::{
     WAVE_BAR, WAVE_PITCH, frames_timecode, hex_of, running_time, wave_columns, wave_path,
@@ -1219,6 +1220,10 @@ pub struct Studio {
 
     // ── the workspace ──
     pub dock: Dock,
+    /// The active wide preset and the other wide arrangements. Keep them
+    /// in session even when saving layout preferences is disabled.
+    layout_preset: LayoutPreset,
+    layout_variants: BTreeMap<LayoutPreset, SavedDock>,
     /// The dock not showing: the compact one while the window is wide,
     /// the wide one while it is compact. Swapped with `dock` as the
     /// window crosses `COMPACT_WIDTH`, so each keeps its shape.
@@ -3012,10 +3017,14 @@ impl Studio {
         // The panels where the last session left them, while Settings says
         // to; a saved dock this build cannot read is the default instead.
         let saved = prefs.layout.as_ref().filter(|_| prefs.remembers_layout());
+        let layout_preset = saved.map_or(LayoutPreset::Standard, |layout| layout.active);
+        let layout_variants = saved
+            .map(|layout| layout.variants.clone())
+            .unwrap_or_default();
         let dock = saved
             .and_then(|layout| layout.wide.as_ref())
             .and_then(Dock::from_saved)
-            .unwrap_or_else(default_dock);
+            .unwrap_or_else(|| layout_preset.build());
         let dock_aside = saved
             .and_then(|layout| layout.compact.as_ref())
             .and_then(Dock::from_saved)
@@ -3103,6 +3112,8 @@ impl Studio {
             // The start sheet's word, in the language just chosen above.
             project_name: crate::panes::start::untitled_word(),
             dock,
+            layout_preset,
+            layout_variants,
             dock_aside,
             compact: false,
             speech_docked: false,

@@ -4,6 +4,8 @@
 //! The workspace's arrangement: a tree of splits and views, walked flat
 //! for Slint, which has no recursion.
 
+use std::collections::BTreeMap;
+
 use crate::ui::{DockDivider, DockSide, PaneKind, SeatBox};
 
 pub const SEAT_MIN_W: f32 = 240.0;
@@ -14,6 +16,91 @@ pub const SEAT_MIN_H: f32 = 140.0;
 pub const SEAT_MIN_GRAB: f32 = 64.0;
 /// The gutter between the halves of a split, and the margin round the lot.
 pub const SEAT_GAP: f32 = 8.0;
+
+/// Stable menu order. The settings file stores names, not these indices.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum LayoutPreset {
+    Standard,
+    PortraitLeft,
+    PortraitRight,
+    // Layouts saved before the picker existed have no "active" key.
+    #[default]
+    #[serde(alias = "classic")]
+    Inspector,
+    Timeline,
+}
+
+impl LayoutPreset {
+    pub fn from_index(i: i32) -> Option<Self> {
+        [
+            Self::Standard,
+            Self::PortraitLeft,
+            Self::PortraitRight,
+            Self::Inspector,
+            Self::Timeline,
+        ]
+        .get(i as usize)
+        .copied()
+    }
+
+    pub fn index(self) -> i32 {
+        self as i32
+    }
+
+    /// Each preset starts with the same four views, placing the timeline
+    /// under either a pair of views or the entire top row.
+    pub fn build(self) -> Dock {
+        use Dock::Leaf;
+        use PaneKind::{Inspector, Media, Preview, Timeline};
+        let over_timeline = |top| Dock::rows(0.58, top, Leaf(Timeline));
+        let portrait_tools = || over_timeline(Dock::columns(0.69, Leaf(Media), Leaf(Inspector)));
+        let media_preview = || Dock::columns(0.345, Leaf(Media), Leaf(Preview));
+        match self {
+            Self::Standard => Dock::columns(
+                0.20,
+                Leaf(Media),
+                over_timeline(Dock::columns(0.74, Leaf(Preview), Leaf(Inspector))),
+            ),
+            Self::PortraitLeft => Dock::columns(0.325, Leaf(Preview), portrait_tools()),
+            Self::PortraitRight => Dock::columns(0.675, portrait_tools(), Leaf(Preview)),
+            Self::Inspector => default_dock(),
+            Self::Timeline => over_timeline(Dock::columns(0.79, media_preview(), Leaf(Inspector))),
+        }
+    }
+
+    /// Stash the live wide dock even when the last drag has not yet been
+    /// written to settings. Only inactive docks belong in the map.
+    pub fn switch(
+        &mut self,
+        wide: &mut Dock,
+        variants: &mut BTreeMap<Self, SavedDock>,
+        next: Self,
+    ) -> bool {
+        if *self == next {
+            return false;
+        }
+        variants.insert(*self, wide.to_saved());
+        *wide = variants
+            .remove(&next)
+            .as_ref()
+            .and_then(Dock::from_saved)
+            .unwrap_or_else(|| next.build());
+        *self = next;
+        true
+    }
+}
 
 pub enum Dock {
     /// One view, filling its box.
@@ -30,6 +117,48 @@ pub enum Dock {
 }
 
 impl Dock {
+    fn columns(ratio: f32, first: Dock, second: Dock) -> Self {
+        Self::Split {
+            columns: true,
+            ratio,
+            first: Box::new(first),
+            second: Box::new(second),
+        }
+    }
+
+    fn rows(ratio: f32, first: Dock, second: Dock) -> Self {
+        Self::Split {
+            columns: false,
+            ratio,
+            first: Box::new(first),
+            second: Box::new(second),
+        }
+    }
+
+    /// Minimum span along one axis, including all nested gutters. The
+    /// media library needs space for its navigation and the resource list.
+    fn minimum(&self, across: bool) -> f32 {
+        match self {
+            Self::Leaf(_) if !across => SEAT_MIN_H,
+            Self::Leaf(PaneKind::Media) => 300.0,
+            Self::Leaf(_) => SEAT_MIN_W,
+            Self::Split {
+                columns,
+                first,
+                second,
+                ..
+            } => {
+                let a = first.minimum(across);
+                let b = second.minimum(across);
+                if *columns == across {
+                    a + SEAT_GAP + b
+                } else {
+                    a.max(b)
+                }
+            }
+        }
+    }
+
     pub fn leaf(kind: PaneKind) -> Box<Dock> {
         Box::new(Dock::Leaf(kind))
     }
@@ -209,6 +338,15 @@ pub struct DockLayout {
     /// order as `dividers`. A divider drag is a delta in pixels and a ratio is
     /// a fraction, and this is what converts between them.
     pub extents: Vec<f32>,
+    rendered_ratios: Vec<f32>,
+}
+
+impl DockLayout {
+    /// Begin a drag where the divider is drawn, even if the current window
+    /// is too narrow to show the user's preferred split.
+    pub fn rendered_ratio(&self, index: usize) -> Option<f32> {
+        self.rendered_ratios.get(index).copied()
+    }
 }
 
 /// One view with the whole box to itself, edge to edge: no gutters, since
@@ -230,7 +368,17 @@ pub fn alone(kind: PaneKind, width: f32, height: f32) -> DockLayout {
     out
 }
 
-pub fn lay_out(node: &Dock, (x, y, w, h): (f32, f32, f32, f32), out: &mut DockLayout) {
+pub fn lay_out(node: &Dock, bounds: (f32, f32, f32, f32), out: &mut DockLayout) {
+    place(node, bounds, out, false);
+}
+
+/// Keep each pane usable where space permits, leaving the stored ratio
+/// intact so enlarging the window restores the chosen proportions.
+pub fn lay_out_constrained(node: &Dock, bounds: (f32, f32, f32, f32), out: &mut DockLayout) {
+    place(node, bounds, out, true);
+}
+
+fn place(node: &Dock, (x, y, w, h): (f32, f32, f32, f32), out: &mut DockLayout, constrain: bool) {
     match node {
         Dock::Leaf(kind) => out.seats.push(SeatBox {
             index: out.seats.len() as i32,
@@ -251,12 +399,19 @@ pub fn lay_out(node: &Dock, (x, y, w, h): (f32, f32, f32, f32), out: &mut DockLa
             // what `split_path` counts and what a drag reports back.
             let index = out.dividers.len();
             out.dividers.push(DockDivider::default());
-            out.extents.push(0.0);
-
             let along = if *columns { w } else { h };
             let usable = (along - SEAT_GAP).max(0.0);
-            let head = (usable * ratio).clamp(0.0, usable);
-            out.extents[index] = usable;
+            let mut head = (usable * ratio).clamp(0.0, usable);
+            if constrain {
+                let lower = first.minimum(*columns);
+                let upper = usable - second.minimum(*columns);
+                if lower <= upper {
+                    head = head.clamp(lower, upper);
+                }
+            }
+            out.extents.push(usable);
+            out.rendered_ratios
+                .push(if usable > 0.0 { head / usable } else { *ratio });
             out.dividers[index] = if *columns {
                 DockDivider {
                     index: index as i32,
@@ -278,17 +433,27 @@ pub fn lay_out(node: &Dock, (x, y, w, h): (f32, f32, f32, f32), out: &mut DockLa
             };
 
             if *columns {
-                lay_out(first, (x, y, head, h), out);
-                lay_out(second, (x + head + SEAT_GAP, y, usable - head, h), out);
+                place(first, (x, y, head, h), out, constrain);
+                place(
+                    second,
+                    (x + head + SEAT_GAP, y, usable - head, h),
+                    out,
+                    constrain,
+                );
             } else {
-                lay_out(first, (x, y, w, head), out);
-                lay_out(second, (x, y + head + SEAT_GAP, w, usable - head), out);
+                place(first, (x, y, w, head), out, constrain);
+                place(
+                    second,
+                    (x, y + head + SEAT_GAP, w, usable - head),
+                    out,
+                    constrain,
+                );
             }
         }
     }
 }
 
-/// The arrangement the editor opens with: the inspector a column down the
+/// Concat's original arrangement: the inspector a column down the
 /// whole right side, and in the rest the library and the monitor across the
 /// top and the timeline under both of them. The inspector is the tallest
 /// thing in the window - a stack of sections that would otherwise scroll -
@@ -461,6 +626,99 @@ pub fn nearest_row(heights: &[f32], y: f32) -> i32 {
 #[cfg(test)]
 mod saved_tests {
     use super::*;
+
+    #[test]
+    fn each_layout_anchors_the_expected_pane_and_maps_to_its_menu_row() {
+        use LayoutPreset::*;
+        let anchors = [
+            (Standard, PaneKind::Media, true),
+            (PortraitLeft, PaneKind::Preview, true),
+            (PortraitRight, PaneKind::Preview, false),
+            (Inspector, PaneKind::Inspector, false),
+            (Timeline, PaneKind::Timeline, false),
+        ];
+        assert_eq!(LayoutPreset::from_index(-1), None);
+        assert_eq!(LayoutPreset::from_index(anchors.len() as i32), None);
+        for (i, (preset, anchor, left)) in anchors.into_iter().enumerate() {
+            assert_eq!(LayoutPreset::from_index(i as i32), Some(preset));
+            assert_eq!(preset.index(), i as i32);
+            let dock = preset.build();
+            let mut out = DockLayout::default();
+            lay_out_constrained(&dock, (0.0, 0.0, 1680.0, 970.0), &mut out);
+            assert_eq!((out.seats.len(), out.dividers.len()), (4, 3));
+            for kind in [
+                PaneKind::Media,
+                PaneKind::Preview,
+                PaneKind::Inspector,
+                PaneKind::Timeline,
+            ] {
+                assert!(dock.contains(kind));
+            }
+            let seat = out.seats.iter().find(|s| s.kind == anchor).unwrap();
+            if preset == Timeline {
+                assert_eq!(seat.width, 1680.0);
+                assert!(seat.y > 0.0);
+            } else {
+                assert_eq!(seat.height, 970.0);
+                assert_eq!(seat.x == 0.0, left);
+            }
+        }
+        assert_eq!(Inspector.build().to_saved(), default_dock().to_saved());
+    }
+
+    #[test]
+    fn narrow_presets_keep_nested_panes_usable_without_altering_ratios() {
+        for i in 0..=LayoutPreset::Timeline.index() {
+            let dock = LayoutPreset::from_index(i).unwrap().build();
+            let mut out = DockLayout::default();
+            lay_out_constrained(&dock, (0.0, 0.0, 844.0, 300.0), &mut out);
+            for seat in &out.seats {
+                let floor = if seat.kind == PaneKind::Media {
+                    300.0
+                } else {
+                    SEAT_MIN_W
+                };
+                assert!(seat.width >= floor && seat.height >= SEAT_MIN_H);
+            }
+        }
+
+        let dock = LayoutPreset::Standard.build();
+        let mut narrow = DockLayout::default();
+        lay_out_constrained(&dock, (0.0, 0.0, 1008.0, 700.0), &mut narrow);
+        assert_eq!(narrow.rendered_ratio(0), Some(0.3));
+        let mut wide = DockLayout::default();
+        lay_out_constrained(&dock, (0.0, 0.0, 2008.0, 700.0), &mut wide);
+        assert_eq!(wide.rendered_ratio(0), Some(0.2));
+        let mut squeezed = DockLayout::default();
+        lay_out_constrained(&dock, (0.0, 0.0, 508.0, 200.0), &mut squeezed);
+        assert_eq!(squeezed.rendered_ratio(0), Some(0.2));
+    }
+
+    #[test]
+    fn switching_keeps_edits_and_reset_only_affects_the_current_layout() {
+        let mut active = LayoutPreset::Inspector;
+        let mut wide = Dock::Leaf(PaneKind::Keyframes);
+        let mut variants = BTreeMap::new();
+        assert!(active.switch(&mut wide, &mut variants, LayoutPreset::Standard));
+        wide.split_leaf(&[false], PaneKind::Speech, DockSide::Bottom);
+        let edited = wide.to_saved();
+        assert!(!active.switch(&mut wide, &mut variants, LayoutPreset::Standard));
+        assert!(active.switch(&mut wide, &mut variants, LayoutPreset::Inspector));
+        assert!(matches!(wide, Dock::Leaf(PaneKind::Keyframes)));
+        assert!(active.switch(&mut wide, &mut variants, LayoutPreset::Standard));
+        assert_eq!(wide.to_saved(), edited);
+        wide = active.build();
+        assert!(active.switch(&mut wide, &mut variants, LayoutPreset::Inspector));
+        assert!(matches!(wide, Dock::Leaf(PaneKind::Keyframes)));
+        assert_eq!(
+            variants[&LayoutPreset::Standard],
+            LayoutPreset::Standard.build().to_saved()
+        );
+        variants.insert(LayoutPreset::Timeline, SavedDock::Pane("unknown".into()));
+        assert!(active.switch(&mut wide, &mut variants, LayoutPreset::Timeline));
+        assert_eq!(wide.to_saved(), LayoutPreset::Timeline.build().to_saved());
+        assert!(!variants.contains_key(&active));
+    }
 
     #[test]
     fn a_dock_comes_back_as_it_was_saved() {

@@ -248,8 +248,23 @@ impl Studio {
         });
     }
 
-    pub fn publish_dock(&self, _app: &App, models: &Models) {
-        let out = self.dock_layout();
+    pub fn publish_dock(&self, app: &App, models: &Models) {
+        let editor = app.global::<Editor>();
+        editor.set_layout_preset(self.layout_preset.index());
+        editor.set_layout_available(!self.compact);
+        let mut out = self.dock_layout();
+        // Slint reuses the repeater's children by row. Keep a view in the
+        // same row when only its position changes, so the active tool, its
+        // scroll position and the preview survive switching presets. The
+        // seat's own index still names the leaf used for drag and drop.
+        out.seats.sort_by_key(|seat| match seat.kind {
+            PaneKind::Preview => 0,
+            PaneKind::Timeline => 1,
+            PaneKind::Media => 2,
+            PaneKind::Inspector => 3,
+            PaneKind::Keyframes => 4,
+            PaneKind::Speech => 5,
+        });
         sync(&models.seats, out.seats);
         sync(&models.dividers, out.dividers);
         // A timeline put back while something plays brings its meters
@@ -301,6 +316,8 @@ impl Studio {
             (&self.dock, &self.dock_aside)
         };
         let mut layout = self.prefs.layout.clone().unwrap_or_default();
+        layout.active = self.layout_preset;
+        layout.variants.clone_from(&self.layout_variants);
         layout.wide = Some(wide.to_saved());
         layout.compact = Some(compact.to_saved());
         let maximized = crate::platform::is_maximized(window);
@@ -318,10 +335,40 @@ impl Studio {
         }
     }
 
+    /// Only the arrangement changes. The project, transport and undo stack
+    /// all belong to the existing studio.
+    pub fn select_layout(&mut self, index: i32) {
+        if self.compact || self.on_start || self.preview_full() {
+            return;
+        }
+        if index == -1 {
+            self.dock = self.layout_preset.build();
+        } else {
+            let Some(next) = LayoutPreset::from_index(index) else {
+                return;
+            };
+            if !self
+                .layout_preset
+                .switch(&mut self.dock, &mut self.layout_variants, next)
+            {
+                return;
+            }
+        }
+        self.divider_press = None;
+        // Keep an in-progress text-to-speech draft alive across presets.
+        if self.speech.open {
+            self.speech_to_dock();
+        } else {
+            self.speech_from_dock();
+        }
+        self.remember_layout_soon();
+    }
+
     /// Shows the compact dock, or the wide one, keeping whichever is put
     /// away whole; see `COMPACT_WIDTH`.
     pub fn set_compact(&mut self, compact: bool) {
         if compact != self.compact {
+            self.divider_press = None;
             std::mem::swap(&mut self.dock, &mut self.dock_aside);
             self.compact = compact;
             // Text to speech moves with the window: open in the wide dock,
@@ -352,7 +399,12 @@ impl Studio {
             return crate::dock::alone(crate::ui::PaneKind::Preview, width, height);
         }
         if width > SEAT_GAP * 2.0 && height > SEAT_GAP * 2.0 {
-            lay_out(
+            let arrange = if self.compact {
+                lay_out
+            } else {
+                lay_out_constrained
+            };
+            arrange(
                 &self.dock,
                 (
                     SEAT_GAP,
@@ -364,17 +416,6 @@ impl Studio {
             );
         }
         out
-    }
-
-    pub fn split_extent(&self, index: usize) -> Option<f32> {
-        self.dock_layout().extents.get(index).copied()
-    }
-
-    pub fn split_ratio(&self, index: usize) -> Option<f32> {
-        match self.dock.at(&self.dock.split_path(index)?) {
-            Dock::Split { ratio, .. } => Some(*ratio),
-            _ => None,
-        }
     }
 
     /// The monitor's picture alone: what a frame arriving during playback

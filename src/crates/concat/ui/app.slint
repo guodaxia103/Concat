@@ -750,6 +750,12 @@ export component App inherits Window {
                 deep: root.on-start;
                 project-name: root.project-name;
                 status: root.project-status;
+                layout-available: !root.on-start && Editor.layout-available;
+                layout-preset: Editor.layout-preset;
+                layout-selected(index) => {
+                    Editor.layout-selected(index);
+                    keys.focus();
+                }
 
                 // Gate on the popup: click-outside / Escape close it without
                 // clearing Rust's open-menu, so the label would stay lit.

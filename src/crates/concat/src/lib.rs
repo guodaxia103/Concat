@@ -1040,6 +1040,9 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     }));
 
     // ── the workspace's arrangement ──
+    editor.on_layout_selected(on_window!(|state, index: i32| {
+        state.select_layout(index);
+    }));
     editor.on_workspace_resized(on_dock!(|state, width: f32, height: f32| {
         state.workspace = (width, height);
         // A narrow window - a tablet held upright, a desktop window
@@ -1113,7 +1116,11 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     }));
     editor.on_divider_pressed(on_dock!(|state, index: i32| {
         let index = index.max(0) as usize;
-        state.divider_press = match (state.split_ratio(index), state.split_extent(index)) {
+        let layout = state.dock_layout();
+        state.divider_press = match (
+            layout.rendered_ratio(index),
+            layout.extents.get(index).copied(),
+        ) {
             (Some(ratio), Some(extent)) => Some((index, ratio, extent)),
             _ => None,
         };

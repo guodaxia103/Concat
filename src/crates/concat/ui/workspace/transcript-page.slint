@@ -378,6 +378,8 @@ component ShortRow inherits Rectangle {
 }
 
 export component TranscriptPage inherits Rectangle {
+    in property <bool> task-rail;
+    property <bool> stacked: root.task-rail && root.width < 326px;
     init => { Transcript.shown(true); }
 
     property <bool> busy: Transcript.stage == TranscriptStage.looking
@@ -640,8 +642,8 @@ export component TranscriptPage inherits Rectangle {
             if Transcript.stage == TranscriptStage.no-model: Button {
                 block: true;
                 primary: true;
-                large: true;
-                glyph: Glyph.import;
+                large: !root.stacked;
+                glyph: root.stacked ? Glyph.none : Glyph.import;
                 label: I18n.t1("transcript.download", Transcript.download-size);
                 clicked => { Transcript.download(); }
             }
@@ -791,7 +793,7 @@ export component TranscriptPage inherits Rectangle {
 
         // What is selected, and the cut: the same as the Delete key.
         if root.has-text && Transcript.from-line >= 0: Rectangle {
-            height: 44px;
+            height: root.stacked ? 66px : 44px;
             background: Theme.raised;
 
             Rectangle {
@@ -799,8 +801,14 @@ export component TranscriptPage inherits Rectangle {
                 height: 1px;
                 background: Theme.line;
             }
+            // The task rail leaves about 228px on a narrow seat. Keep both
+            // actions labelled and move the savings above them in that case.
             HorizontalLayout {
-                padding-left: 14px;
+                x: 0;
+                y: 0;
+                width: root.stacked ? parent.width : Math.max(0px, actions.x);
+                height: root.stacked ? 26px : parent.height;
+                padding-left: root.stacked ? 8px : 14px;
                 padding-right: 8px;
                 spacing: 8px;
                 Text {
@@ -808,6 +816,7 @@ export component TranscriptPage inherits Rectangle {
                     color: Theme.fg-muted;
                     font-size: Theme.fs;
                     vertical-alignment: center;
+                    overflow: elide;
                 }
                 Text {
                     horizontal-stretch: 1;
@@ -816,7 +825,15 @@ export component TranscriptPage inherits Rectangle {
                     font-family: Theme.font-technical;
                     font-size: Theme.fs;
                     vertical-alignment: center;
+                    horizontal-alignment: root.stacked ? right : left;
                 }
+            }
+            actions := HorizontalLayout {
+                x: parent.width - self.width - 8px;
+                y: root.stacked ? 22px : 0px;
+                width: self.preferred-width;
+                height: 44px;
+                spacing: 8px;
                 VerticalLayout {
                     alignment: center;
                     Button {
