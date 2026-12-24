@@ -86,19 +86,12 @@ component LibraryTab inherits Rectangle {
     // child's own preferred width, which is the same rule.
     horizontal-stretch: 1;
     border-radius: Theme.r-sm;
-    // The current page is a chip lifted out of the track. Slint has no
-    // box-shadow, so the value step carries the lift alone — which is why this
-    // is `field` and not the lighter `field-hover`, whose job is to answer the
-    // pointer.
     background: root.current ? (root.on-rail ? Theme.accent-soft : Theme.field)
-        : root.on-rail && touch.has-hover ? Theme.field : Colors.transparent;
+        : Colors.transparent;
 
     animate background { duration: 120ms; easing: cubic-bezier(0.4, 0, 0.2, 1); }
 
-    // The mark and the label share one tint, so a chip lights up as one thing
-    // under the pointer and not as a glyph that answers and a word that
-    // follows.
-    property <brush> tint: root.on-rail && root.current ? Theme.accent
+    property <brush> tint: root.on-rail ? (root.current ? Theme.accent : Theme.fg-muted)
         : (root.current || touch.has-hover) ? Theme.fg : Theme.fg-muted;
 
     animate tint { duration: 140ms; easing: cubic-bezier(0.4, 0, 0.2, 1); }
@@ -152,10 +145,6 @@ component LibraryTab inherits Rectangle {
                 root.clicked();
             }
         }
-    }
-    Tip {
-        text: root.label;
-        active: root.on-rail && touch.has-hover;
     }
 }
 
