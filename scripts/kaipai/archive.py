@@ -6,6 +6,7 @@ candidate material ids, never an authoritative recipe. The logs, draft text,
 account identifiers and remote URLs are not copied to the manifest.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -58,6 +59,8 @@ def candidates(logs):
     seen = set()
     evidence = defaultdict(Counter)
     code = ready = None
+    observations = {}
+    current = None
     for log in logs:
         with log.open(encoding="utf-8", errors="replace") as stream:
             for line in stream:
@@ -65,19 +68,118 @@ def candidates(logs):
                     match = re.search(r"\bSEC\d+", line)
                     if "event=preflight" in line:
                         code, ready = match[0] if match else None, None
+                        current = {"beats": [], "effects": [], "behind": 0}
                     if "event=store result=succeeded" in line and match:
                         seen.add(match[0])
                         if code == match[0] and ready is None:
                             ready = datetime.fromisoformat(line[:23])
+                            observations.setdefault(code, current)
+                if code and current is not None and not ready:
+                    if "executor-add-track-success" in line and "type=SOUND " in line:
+                        cue = re.search(r" start=(\d+) duration=(\d+)", line)
+                        if cue and len(current["beats"]) < 128:
+                            current["beats"].append([int(cue[1]), int(cue[2])])
+                    count = re.search(r"behindHuman counts bubble=(\d+)", line)
+                    if count:
+                        current["behind"] = max(current["behind"], int(count[1]))
+                    for effect in re.findall(r"/Packages/((?:604|613)\d{6})/", line):
+                        if effect not in current["effects"] and len(current["effects"]) < 32:
+                            current["effects"].append(effect)
                 if ready and ("EffectDataListener" in line or "TextCutHighlightStyleDiag" in line):
                     delay = (datetime.fromisoformat(line[:23]) - ready).total_seconds()
                     if 0 <= delay <= 1.6:
                         evidence[code].update(set(re.findall(r"\b605\d{6,}", line)))
-    return seen, evidence
+    return seen, evidence, observations
+
+
+def cached_covers(rows, directory, dest, manifest):
+    """Restore verified desktop posters. Cache filenames and download order can change."""
+    wanted = {entry["sha256"]: code for code, entry in manifest.items()
+              if code in rows and (not rows[code].get("cover")
+                                   or rows[code].get("coverSource") == "concat-preview")}
+    if not wanted or not directory.is_dir() or directory.is_symlink():
+        return
+    sizes = {manifest[code]["size"] for code in wanted.values()}
+    for source in directory.glob("*.img"):
+        if source.is_symlink() or not source.is_file() or source.stat().st_size not in sizes:
+            continue
+        content = source.read_bytes()
+        digest = hashlib.sha256(content).hexdigest()
+        code = wanted.get(digest)
+        if not code:
+            continue
+        animated = content[:4] == b"RIFF" and content[8:12] == b"WEBP"
+        if not animated and not content.startswith(bytes.fromhex("89504e470d0a1a0a")):
+            continue
+        poster = dest / (digest + ".png")
+        original = dest / (digest + ".webp") if animated else poster
+        if any(p.is_symlink() or not p.resolve().is_relative_to(dest.resolve())
+               for p in (poster, original)):
+            raise ValueError("Unexpected link in covers")
+        original.write_bytes(content)
+        if animated:
+            # Some desktop decoders cannot read animated WebP. Keep the source
+            # and expose its unmodified first frame to the static image grid.
+            try:
+                from PIL import Image
+            except ImportError:
+                print(f"{code}: Pillow unavailable, keeping existing preview")
+                continue
+            with Image.open(original) as frames:
+                frames.seek(0)
+                frames.save(poster, format="PNG")
+        rows[code].update(cover=poster.name, coverSource="kaipai-cache")
+        del wanted[digest]
+        if not wanted:
+            break
+
+
+def preview_covers(rows, directory, dest):
+    """Use local Concat frame exports only when the original poster is absent."""
+    directory = directory.resolve(strict=True)
+    for code, row in rows.items():
+        if row.get("cover") or not re.fullmatch(r"SEC[0-9]{4}", code):
+            continue
+        frame = directory / (code + ".png")
+        if not frame.is_file() or frame.is_symlink() or not frame.resolve().is_relative_to(directory):
+            continue
+        if not 8 < frame.stat().st_size <= 12_000_000:
+            continue
+        with frame.open("rb") as stream:
+            if stream.read(8) != bytes.fromhex("89504e470d0a1a0a"):
+                continue
+        name = "concat-preview-" + code + ".png"
+        target = dest / name
+        if target.is_symlink() or not target.resolve().is_relative_to(dest.resolve()):
+            raise ValueError("Unexpected link in covers")
+        shutil.copyfile(frame, target)
+        row["cover"] = name
+        row["coverSource"] = "concat-preview"
+
+
+def apply_sections(rows, sections):
+    """Merge local UI observations without guessing an entitlement or creating cards."""
+    for code, name in sections.get("inferredNames", {}).items():
+        if code in rows and rows[code]["name"] == code and isinstance(name, str) and 0 < len(name) <= 80:
+            rows[code].update(name=name, nameSource="switch-order")
+    for code, row in rows.items():
+        tags = []
+        row.pop("hot_rank", None)
+        row["category_ranks"] = {}
+        for label, codes in sections["groups"].items():
+            if (isinstance(codes, list) and code in codes and 0 < len(label) <= 24
+                    and label not in ("收藏", "全部", "我的", "更多", "网感模板")):
+                tags.append(label)
+                row["category_ranks"][label] = codes.index(code)
+                if label == "热门":
+                    row["hot_rank"] = codes.index(code)
+        row["categories"] = tags
 
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--sections", type=Path, help="Local category and SEC mapping")
+    parser.add_argument("--previews", type=Path, help="Local SECxxxx.png frame exports")
     parser.add_argument("--log", type=Path, action="append", default=[])
     parser.add_argument("--catalog", type=Path, default=Path.home() /
                         "Videos/Concat/开拍素材库 · P4/在线模板对照/catalog.json")
@@ -103,18 +205,33 @@ def main():
             if not re.fullmatch(r"SEC\d+", key):
                 continue
             row = rows.setdefault(key, {"code": key, "name": t["name"]})
+            if row.get("nameSource") == "switch-order" and t.get("name"):
+                row.update(name=t["name"], nameSource="catalog")
             cover = args.catalog.parent / "covers" / Path(t.get("cover") or "").name
             if cover.is_file() and not cover.is_symlink() and cover.stat().st_size <= 12_000_000:
                 shutil.copy2(cover, out / "covers" / cover.name)
-                row.setdefault("cover", cover.name)
-    seen, evidence = candidates(args.log)
+                if not row.get("cover") or row.get("coverSource") in ("concat-preview", "kaipai-cache"):
+                    row["cover"] = cover.name
+                    row.pop("coverSource", None)
+    seen, evidence, observations = candidates(args.log)
     for code in sorted(seen):
         row = rows.setdefault(code, {"code": code, "name": code})
         row["stored"] = True
+        row.update(observations.get(code, {}))
         matches = [k for k, _ in evidence[code].most_common()
                    if any((out / "Materials/Packages" / k).glob("*/ar/configuration.plist"))]
         if matches:
             row["candidate"] = matches
+    sections = args.sections or out / "sections.json"
+    if sections.is_file():
+        if sections.is_symlink() or sections.stat().st_size > 2_000_000:
+            parser.error("Invalid category mapping")
+        apply_sections(rows, json.loads(sections.read_bytes()))
+    manifest = Path(__file__).with_name("cover-digests.json")
+    cached_covers(rows, base.parent / "Thumbnails/MaterialList", out / "covers",
+                  json.loads(manifest.read_bytes()))
+    if args.previews:
+        preview_covers(rows, args.previews, out / "covers")
     write(path, sorted(rows.values(), key=lambda r: r["code"]))
     print(len(files), "files checked,", len(rows), "templates,", len(seen), "observed")
 

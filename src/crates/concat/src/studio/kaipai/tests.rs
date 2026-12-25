@@ -194,3 +194,135 @@ fn installed_assets_round_trip() {
         }
     }
 }
+
+#[test]
+fn single_assets_belong_only_to_their_native_shelves() {
+    use slint::Model as _;
+    let bench = Bench::new();
+    let groups = [
+        "caption", "dress", "audio", "text", "font", "motion", "cut", "effect", "sticker",
+        "template", "cover",
+    ];
+    let assets = groups
+        .into_iter()
+        .map(|group| test_asset(group, vec![sample(&bench)]))
+        .collect::<Vec<_>>();
+    let pages = pages(&assets);
+    let kinds = |index| {
+        pages
+            .row_data(index)
+            .unwrap()
+            .sections
+            .iter()
+            .map(|s| s.kind.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(kinds(1), ["text", "font", "motion"]);
+    assert_eq!(kinds(2), ["sticker"]);
+    assert_eq!(kinds(3), ["cut"]);
+    assert_eq!(kinds(4), ["effect"]);
+    assert!(kinds(6).is_empty());
+    assert_eq!(kinds(8), ["audio"]);
+    assert_eq!(kinds(9), ["caption", "dress"]);
+}
+
+#[test]
+#[ignore = "requires local KaiPai inventory and demo imports"]
+fn every_local_poster_builds_a_reusable_editable_version() {
+    use concat_host::kaipai::pack::{self, Plan};
+    let root = dirs::video_dir().unwrap().join("Concat");
+    let assets = index::scan().unwrap();
+    let profiles = gallery::inventory();
+    assert!(!profiles.is_empty());
+    for name in ["P4 · 轻透雅粉", "P4 · 橘白大字幕 竖屏"] {
+        let doc =
+            concat_doc::file::read(&std::fs::read(root.join(name).join("project.concat")).unwrap())
+                .unwrap()
+                .document;
+        for profile in &profiles {
+            let palette = gallery::palette(profile, &assets);
+            assert!(
+                profile.candidate.is_empty() || !palette.looks.is_empty(),
+                "{}",
+                profile.code
+            );
+            let call = |d: &Document<Doc>| {
+                pack::plan_profile(d, &root, profile, &palette, &HashSet::new()).unwrap()
+            };
+            let Plan::Create(draft, _, missing) = call(&doc) else {
+                panic!("{}", profile.code)
+            };
+            assert_eq!(missing, 0, "{}", profile.code);
+            let result = draft.commit().unwrap().into_document();
+            assert_eq!(result.sequences.len(), doc.sequences.len() + 1);
+            let saved = concat_doc::file::write(&result);
+            let reopened = concat_doc::file::read(saved.as_bytes()).unwrap().document;
+            assert!(matches!(call(&reopened),Plan::Select(id) if Some(id)==reopened.view.showing));
+        }
+        println!("{} × {} poster switches", name, profiles.len());
+    }
+}
+
+#[test]
+fn poster_categories_prefer_catalogue_data_and_keep_favorites_separate() {
+    let row: gallery::Row = serde_json::from_str(
+        r#"{"code":"SEC0002","name":"极简绿","categories":["收藏","视频日记","全部"]}"#,
+    )
+    .unwrap();
+    assert_eq!(gallery::categories(&row), ["视频日记"]);
+    let row: gallery::Row =
+        serde_json::from_str(r#"{"code":"SEC0005","name":"可换色·双语"}"#).unwrap();
+    assert_eq!(gallery::categories(&row).len(), 2);
+}
+
+#[test]
+fn template_strip_starts_with_hot_and_keeps_the_desktop_order() {
+    let labels = gallery::category_order(&["最新".into(), "专题".into()]);
+    assert_eq!(
+        &labels[..8],
+        [
+            "热门",
+            "最新",
+            "视频日记",
+            "AI画中画",
+            "Vlog",
+            "双语",
+            "随心换色",
+            "SVIP"
+        ]
+    );
+    assert_eq!(labels[17], "节日");
+    assert_eq!(labels[18], "专题");
+    assert!(!labels.iter().any(|s| s == "收藏" || s == "全部"));
+}
+
+#[test]
+fn category_grid_preserves_membership_rank_and_incomplete_rows() {
+    use crate::ui::KpPoster;
+    use slint::{ModelRc, VecModel};
+    let labels: [slint::SharedString; 2] = ["热门".into(), "最新".into()];
+    let first = KpPoster {
+        code: "SEC0001".into(),
+        categories: ModelRc::new(VecModel::from(labels.to_vec())),
+        ranks: ModelRc::new(VecModel::from(vec![1, 0])),
+        ..Default::default()
+    };
+    let other = KpPoster {
+        code: "SEC0002".into(),
+        categories: ModelRc::new(VecModel::from(vec![labels[0].clone()])),
+        ranks: ModelRc::new(VecModel::from(vec![0])),
+        ..Default::default()
+    };
+    let items = vec![first, other];
+    let grid = gallery::layout(items.clone(), &labels, 3, 160.);
+    assert_eq!(grid.len(), 3);
+    assert_eq!(grid[0].code.as_str(), "SEC0002");
+    assert_eq!(grid[1].code, grid[2].code);
+    assert_eq!((grid[1].column, grid[1].top), (1, 0.));
+    assert_eq!((grid[2].column, grid[2].top), (0, 180.));
+    let narrow = gallery::layout(items.clone(), &labels, 1, 160.);
+    assert_eq!(narrow[2].top, 340.);
+    let flat = gallery::layout(items, &[], 3, 160.);
+    assert_eq!(flat.len(), 2);
+    assert_eq!(flat[1].top, 0.);
+}

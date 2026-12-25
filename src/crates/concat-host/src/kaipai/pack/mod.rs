@@ -11,16 +11,21 @@ use std::{
 };
 
 mod adaptive;
+mod catalog;
 pub use adaptive::fitted_captions;
+pub use catalog::{Palette, Profile};
 #[cfg(test)]
 mod tests;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const FIELD: &str = "concat_kaipai_pack_v1";
 /// Template id, display name and local import directory.
-pub const STYLES: [(&str, &str, &str); 3] = [
+pub const STYLES: [(&str, &str, &str); 6] = [
     ("SEC0078", "轻透雅粉", "P4 · 轻透雅粉"),
     ("SEC0085", "醒神蓝白", "P4 · 醒神蓝白"),
     ("SEC0134", "专业绿", "P4 · 专业绿 AI 画中画"),
+    ("SEC0129", "极简绿", "P4 · 原稿 SEC0129"),
+    ("SEC0140", "漫味粗标", "P4 · 网感模板 SEC0140"),
+    ("SEC0054", "SEC0054", "P7 · SEC0054"),
 ];
 #[derive(Serialize, Deserialize, PartialEq)]
 struct Binding {
@@ -84,6 +89,8 @@ struct Recipe {
     doc: Document<Model>,
     seq: SequenceId,
     roles: BTreeMap<String, String>,
+    accent: Option<Color>,
+    baseline: Option<f64>,
 }
 fn local(root: &Path, name: &str) -> Result<PathBuf> {
     let path = root.join(name);
@@ -118,7 +125,13 @@ impl Recipe {
             .map_err(|e| e.to_string())?
             .document;
         let seq = doc.view.showing.ok_or("Missing timeline")?;
-        Ok(Self { doc, seq, roles })
+        Ok(Self {
+            doc,
+            seq,
+            roles,
+            accent: None,
+            baseline: None,
+        })
     }
 
     fn matches(&self, doc: &Model, seq: SequenceId) -> bool {
@@ -299,15 +312,59 @@ pub fn plan(
     style: Option<usize>,
     locked: &HashSet<LaneId>,
 ) -> Result<Plan> {
-    let from = origin(doc).ok_or("Missing original timeline")?;
     let Some(style) = style else {
-        return Ok(Plan::Select(from));
+        return Ok(Plan::Select(
+            origin(doc).ok_or("Missing original timeline")?,
+        ));
     };
+    build(doc, root, style, None, locked)
+}
+
+/// Plan from local switch observations and native material samples.
+/// No user-supplied folder names or paths are resolved from the inventory.
+pub fn plan_profile(
+    doc: &Document<Model>,
+    root: &Path,
+    profile: &Profile,
+    palette: &Palette,
+    locked: &HashSet<LaneId>,
+) -> Result<Plan> {
+    if profile.code.len() != 7
+        || !profile.code.starts_with("SEC")
+        || !profile.code[3..].bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("Invalid template code".into());
+    }
+    if let Some(index) = STYLES.iter().position(|s| s.0 == profile.code) {
+        return plan(doc, root, Some(index), locked);
+    }
+    build(
+        doc,
+        root,
+        profile.layout(),
+        Some((profile, palette)),
+        locked,
+    )
+}
+
+fn build(
+    doc: &Document<Model>,
+    root: &Path,
+    style: usize,
+    custom: Option<(&Profile, &Palette)>,
+    locked: &HashSet<LaneId>,
+) -> Result<Plan> {
+    let from = origin(doc).ok_or("Missing original timeline")?;
     let &(code, label, _) = STYLES.get(style).ok_or("Unknown template")?;
+    let (code, label) = custom.map_or((code, label), |(p, _)| (p.code.as_str(), p.name.as_str()));
+    let mut version = signature(doc, from, locked);
+    if let Some(inputs) = custom {
+        version.push_str(&format!(":{:x}", Sha256::digest(format!("p7:{inputs:?}"))));
+    }
     let key = Binding {
         source: from.to_string(),
         style: code.into(),
-        version: signature(doc, from, locked),
+        version,
     };
     if let Some((id, _)) = doc
         .sequences
@@ -316,7 +373,7 @@ pub fn plan(
     {
         return Ok(Plan::Select(id));
     }
-    let recipe = Recipe::load(root, style)?;
+    let mut recipe = Recipe::load(root, style)?;
     let mut exact = recipe.matches(doc, from);
     if !exact
         && rows(doc, from).any(|(_, i)| doc.lanes.get(i.lane).is_some_and(|l| l.captions.is_some()))
@@ -333,6 +390,9 @@ pub fn plan(
         .any(|(id, _)| locked.contains(&id));
     if !exact && !rows(doc, from).any(|(_, i)| adaptive::caption(doc, i, locked)) {
         return Ok(Plan::Captions);
+    }
+    if let Some((p, palette)) = custom {
+        catalog::customize(root, &mut recipe, p, palette)?;
     }
     let mut draft = doc.begin(format!("一键包装 · {label}"), Origin(0));
     let id = draft.mint()?;
@@ -406,7 +466,7 @@ pub fn plan(
         }
         // The P4 two-line blue opening covers the speaker at 16:9. Move only
         // that heading into the space above the face, leaving captions alone.
-        if code == "SEC0085" {
+        if style == 1 {
             for (old, new) in copies {
                 if recipe
                     .roles
@@ -426,9 +486,22 @@ pub fn plan(
         }
     } else {
         let ids = copy_layers(&mut draft, doc, from, id, false)?;
-        missing += adaptive::arrange(&mut draft, doc, from, id, &recipe, style, &ids, locked)?;
+        missing += adaptive::arrange(
+            &mut draft,
+            doc,
+            from,
+            id,
+            &recipe,
+            catalog::family(style),
+            &ids,
+            locked,
+        )?;
     }
-    Ok(Plan::Create(Box::new(draft), exact, missing))
+    Ok(Plan::Create(
+        Box::new(draft),
+        exact && custom.is_none(),
+        missing,
+    ))
 }
 
 /// A clean sample video has known speech timings even before the first pack.

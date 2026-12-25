@@ -55,7 +55,7 @@ pub(super) fn fit(t: &mut Title, aspect: f64, width: f64) {
 }
 // Measure simultaneous captions in canvas fractions. Preserve the anchor
 // and the user's curves, reserving space for the other line and its outline.
-fn line_limits(cues: &[(ItemId, &Item)]) -> Vec<f64> {
+pub(super) fn line_limits(cues: &[(ItemId, &Item)]) -> Vec<f64> {
     let mut sizes = vec![0.112_f64; cues.len()];
     for (i, (_, a)) in cues.iter().enumerate() {
         let Some(end) = a.end() else { continue };
@@ -84,9 +84,15 @@ pub(super) fn fit_caption(t: &mut Title, aspect: f64, item: &Item, height: f64) 
     let width = (0.91 - 2. * offset).clamp(0.05, 0.87);
     let before = t.font_size;
     fit(t, aspect, width);
-    t.font_size = t
-        .font_size
-        .min(height / t.content.lines().count().max(1) as f64);
+    let y = &item.picture.offset_y;
+    let edge = y
+        .keys
+        .iter()
+        .map(|k| k.value.abs())
+        .fold(y.value.abs(), f64::max);
+    let vertical_limit = ((0.48 - edge) * 1.55).clamp(0.018, 0.16);
+    let rows = t.content.lines().count().max(1) as f64;
+    t.font_size = t.font_size.min(height.min(vertical_limit) / rows);
     let ratio = t.font_size / before;
     t.tracking *= ratio;
     t.stroke_width *= ratio;
@@ -153,7 +159,7 @@ fn motion(item: &mut Item, amount: f64) {
         }
     }
 }
-fn highlight(t: &mut Title, accent: Color) {
+pub(super) fn highlight(t: &mut Title, accent: Color) {
     if !t.words.is_empty() {
         t.word_looks = Some(Box::new(WordLooks {
             spoken: WordLook {
@@ -242,11 +248,13 @@ pub(super) fn arrange(
 ) -> Result<usize> {
     let frame = &doc.sequences.get(from).ok_or("Missing frame")?.frame;
     let aspect = f64::from(frame.width.get()) / f64::from(frame.height.get());
-    let accent = [
-        Color::rgb(255, 153, 201),
-        Color::rgb(255, 227, 46),
-        Color::rgb(95, 255, 188),
-    ][style];
+    let accent = r.accent.unwrap_or(
+        [
+            Color::rgb(255, 153, 201),
+            Color::rgb(255, 227, 46),
+            Color::rgb(95, 255, 188),
+        ][style],
+    );
     let reference = |role: &str| {
         rows(&r.doc, r.seq)
             .filter(move |(id, _)| r.roles.get(&id.to_string()).is_some_and(|k| k == role))
@@ -304,16 +312,18 @@ pub(super) fn arrange(
             ..sample.clone()
         };
         look.word_looks = None;
-        fit_caption(&mut look, aspect, item, height);
+        let mut pose = (*item).clone();
+        // Fit against the final anchor, not the editor's pre-placement centre.
+        if !pose.picture.offset_y.is_keyed() && pose.picture.offset_y.value.abs() < 0.001 {
+            pose.picture.offset_y.value = r.baseline.unwrap_or([0.235, 0.225, 0.185][style]);
+        }
+        fit_caption(&mut look, aspect, &pose, height);
         if strong || !look.words.is_empty() {
             highlight(&mut look, accent)
         }
         d.items.update(ids[id], |out| {
             out.content = Content::Title(look);
-            // Respect manually moved captions. The default editor position is centred.
-            if !out.picture.offset_y.is_keyed() && out.picture.offset_y.value.abs() < 0.001 {
-                out.picture.offset_y.value = [0.235, 0.225, 0.185][style];
-            }
+            out.picture.offset_y = pose.picture.offset_y;
             motion(out, if strong { 0.82 } else { 0.94 });
         })?;
     }

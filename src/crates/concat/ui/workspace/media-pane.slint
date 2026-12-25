@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
 
 import { I18n } from "../i18n.slint";
-import { KpSource, KpShelf } from "kaipai.slint";
+import { KpSource, KpShelf, KpStar, TemplateActions, TemplateSearch } from "kaipai.slint";
 import { Theme, Fmt, Glyph, Icon, Payload, Tip, ThinScrollbar } from "../primitives/primitives.slint";
 import { Pane, PaneScroll } from "pane.slint";
 import { HairlineSplitter } from "splitter.slint";
@@ -1531,8 +1531,12 @@ component Empty inherits VerticalLayout {
 
 export component MediaPane inherits Rectangle {
     property <bool> kp-active;
+    property <bool> kp-favorites;
     property <bool> kp-supported: (root.tab >= 1 && root.tab <= 4) || root.tab == 6 || root.tab == 8 || root.tab == 9;
-    property <bool> kp-open: root.kp-supported && root.kp-active;
+    property <bool> template-searching;
+    property <string> template-query;
+    changed template-searching => { if (!root.template-searching) { root.template-query = ""; } }
+    property <bool> kp-open: root.kp-supported && (root.kp-active || (root.tab == 6 && root.template-query != ""));
     /// Both navigation styles address the same pages. The id is stable even
     /// when a preset puts a page in a different place.
     in property <bool> task-rail;
@@ -1698,6 +1702,8 @@ export component MediaPane inherits Rectangle {
     /// The Audio page is up, or not: a drop of sound files on the window
     /// goes into the library while it is.
     changed tab => {
+        root.template-searching = false;
+        root.kp-favorites = false;
         root.browse = false;
         Sounds.shown(root.tab == 8);
         if (root.tab != 10) { Transcript.shown(false); }
@@ -1985,6 +1991,10 @@ export component MediaPane inherits Rectangle {
                     }
                 }
 
+                if root.tab == 6: TemplateActions {
+                    kaipai: root.kp-active && !root.kp-favorites;
+                    searching <=> root.template-searching;
+                }
                 // Outside the sunken track, not in it: the track holds the
                 // pages of *this* view and this button changes which view the
                 // pane is, which is a different question about a different
@@ -2006,8 +2016,17 @@ export component MediaPane inherits Rectangle {
         // hand for the reason the workspace is — the sidebar is a fixed column
         // and the rest is the remainder, and saying that directly is shorter
         // than a layout plus the stretch factors that would express it.
-        if root.kp-supported: KpSource { active <=> root.kp-active; }
-        if root.kp-open: KpShelf { page: root.tab; vertical-stretch: 1; }
+        if root.tab == 6 && root.template-searching: TemplateSearch {
+            query <=> root.template-query;
+            dismiss => { root.template-searching = false; }
+        }
+        if root.kp-supported: KpSource { active <=> root.kp-active; templates: root.tab == 6; saved-only <=> root.kp-favorites; }
+        if root.kp-open: KpShelf {
+            query: root.template-query;
+            native-only: !root.kp-active;
+            page: root.tab; vertical-stretch: 1; saved-only: root.kp-favorites;
+            use-template(path) => { root.use-template(path); }
+        }
         if !root.kp-open: Rectangle {
             vertical-stretch: 1;
 
@@ -2813,12 +2832,7 @@ export component MediaPane inherits Rectangle {
                             padding-right: 12px;
                             spacing: 10px;
 
-                            Icon {
-                                glyph: Glyph.slot;
-                                size: 16px;
-                                tint: Theme.fg-muted;
-                            }
-
+                            Rectangle { width: 16px; }
                             VerticalLayout {
                                 horizontal-stretch: 1;
                                 alignment: center;
@@ -2854,6 +2868,7 @@ export component MediaPane inherits Rectangle {
                             mouse-cursor: pointer;
                             clicked => { root.use-template(template.path); }
                         }
+                        KpStar { code: "concat:" + template.path; x: 6px; y: 16px; width: 28px; height: 28px; }
                     }
                 }
 

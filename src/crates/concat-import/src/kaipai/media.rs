@@ -278,7 +278,7 @@ pub(super) fn read(
             audit.record(c, "audio", "disabled");
             continue;
         }
-        let (start, end) = span(c)?;
+        let (start, mut end) = span(c)?;
         let path = c["musicFileName"]
             .as_str()
             .filter(|p| !p.is_empty())
@@ -303,6 +303,23 @@ pub(super) fn read(
             audit.records[rec]["loopPeriodMs"] = json!(period);
         }
         let rate = speed(c)?;
+        // KaiPai rounds short effects to milliseconds. Some decoded files
+        // end earlier than the declared window. Don't reject the entire edit.
+        if !looping
+            && rate == Speed::NORMAL
+            && let Some(length) = doc.media.get(media).and_then(|m| m.length)
+        {
+            let available = (length.dur().get() / ms(1)?).saturating_sub(source);
+            if available < end - start {
+                audit.warn("Audio tail truncated to fit the decoded source");
+                audit.records[rec]["playableMs"] = json!(available.max(0));
+                if available <= 0 {
+                    audit.records[rec]["status"] = json!("outside-source");
+                    continue;
+                }
+                end = start + available;
+            }
+        }
         if looping && rate != Speed::NORMAL {
             return Err("Variable speed loop is unsupported".into());
         }

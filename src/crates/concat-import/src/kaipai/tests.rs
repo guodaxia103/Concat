@@ -413,3 +413,28 @@ fn only_explicit_auto_labels_reflow_and_disabled_transitions_stay_off() {
     assert_ne!(pos(2), pos(4));
     assert!(p.document.items.iter().all(|(_, i)| i.cut_in.is_none()));
 }
+
+#[test]
+fn non_looping_effect_uses_only_the_available_window() {
+    let mut v = fixture();
+    v["timeline"]["musics"] = json!([{"startTime":120,"endTime":1080,"isLoop":false,"musicStartTime":100,"musicFileName":"short.mp3"}]);
+    let result = plan(&v, |path| {
+        (path == "short.mp3").then(|| Media {
+            kind: MediaKind::Audio,
+            name: path.into(),
+            path: path.into(),
+            has_sound: true,
+            length: TickLen::new(ms(936).unwrap()),
+            ..Media::default()
+        })
+    })
+    .unwrap();
+    let effect = result.report["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["kind"] == "audio")
+        .unwrap();
+    assert_eq!(effect["playableMs"], 836);
+    assert_eq!(effect["items"][0]["endMs"], 956);
+}

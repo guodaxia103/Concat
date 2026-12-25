@@ -78,9 +78,8 @@ fn pages(assets: &[Asset]) -> ModelRc<KpPage> {
         (2, &["sticker"][..]),
         (3, &["cut"][..]),
         (4, &["effect"][..]),
-        (6, &["dress", "template", "cover"][..]),
         (8, &["audio"][..]),
-        (9, &["caption"][..]),
+        (9, &["caption", "dress"][..]),
     ] {
         let mut sections = vec![];
         for &group in groups {
@@ -150,7 +149,6 @@ pub(crate) fn connect(app: &App) -> Shelf {
                             ui.set_error("kaipai.emptySync".into());
                         }
                         let model = pages(&items);
-                        gallery::link(&app, &items);
                         for item in &mut items {
                             item.image = None;
                         }
@@ -170,7 +168,7 @@ impl Shelf {
             return;
         }
         if key < 0 {
-            gallery::pack(studio, key);
+            gallery::pack(studio, key, &self.0);
             return;
         }
         let assets = self.0.lock().unwrap();

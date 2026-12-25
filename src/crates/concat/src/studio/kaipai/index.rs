@@ -319,7 +319,7 @@ impl Index {
                     format!("{prefix}inferred"),
                     Asset {
                         group: "dress",
-                        name: row.name,
+                        name: row.name.clone(),
                         detail: format!("{} · {code}", t("kaipai.inferred")),
                         action: Action::Layers(parts),
                         image: None,

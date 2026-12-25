@@ -201,3 +201,35 @@ fn installed_pack() {
         ));
     }
 }
+
+#[test]
+fn a_busy_template_is_not_implicitly_bilingual() {
+    let mut p = Profile {
+        name: "简洁黄白".into(),
+        beats: vec![[100, 500]; 8],
+        ..Default::default()
+    };
+    assert_ne!(p.layout(), 5);
+    p.name = "高级红·双语".into();
+    assert_eq!(p.layout(), 5);
+}
+#[test]
+fn invalid_codes_are_not_paths() {
+    let doc = Document::<Model>::new();
+    for code in ["SEC../a", "SEC001", "SEC00001", "SEC１２"] {
+        let p = Profile {
+            code: code.into(),
+            ..Default::default()
+        };
+        let err = plan_profile(
+            &doc,
+            Path::new("."),
+            &p,
+            &Palette::default(),
+            &HashSet::new(),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.to_string(), "Invalid template code");
+    }
+}

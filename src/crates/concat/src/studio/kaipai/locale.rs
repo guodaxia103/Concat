@@ -33,7 +33,7 @@ pub(super) fn translate<'a>(lang: &str, key: &'a str) -> &'a str {
         "kaipai.sticker" => ("Stickers", "贴纸"),
         "kaipai.cut" => ("Transitions", "转场"),
         "kaipai.template" => ("Sample", "样例"),
-        "kaipai.dress" => ("Restyle", "换装"),
+        "kaipai.dress" => ("Caption styles", "字幕换装"),
         "kaipai.dressHint" => (
             "Restyle unlocked caption lanes, keeping words and positions",
             "更换未锁定字幕轨的样式，保留原文和位置",
@@ -76,18 +76,21 @@ pub(super) fn translate<'a>(lang: &str, key: &'a str) -> &'a str {
             "Create captions, then choose the template again",
             "请先生成字幕，再点选模板",
         ),
-        "kaipai.gallery" => ("Templates", "网感模板"),
         "kaipai.find" => ("Search templates", "搜索模板"),
         "kaipai.all" => ("All", "全部"),
+        "kaipai.noSaved" => (
+            "Star a Concat or KaiPai template to see it here.",
+            "在 Concat 或开拍模板上点星号即可收藏",
+        ),
         "kaipai.star" => ("Favorites", "收藏"),
-        "kaipai.pack" => ("Package", "一键包装"),
-        "kaipai.original" => ("Original", "原片"),
-        "kaipai.more" => ("Samples", "更多"),
         "kaipai.noResults" => ("No matching templates", "没有匹配的模板"),
-        "kaipai.quick" => ("Style", "换装"),
+        "kaipai.presetsMissing" => (
+            "Wait for sync or check the local material package",
+            "请等待同步完成，或检查本地素材包",
+        ),
         "kaipai.packFail" => (
-            "Check source timeline and local P4 template files",
-            "请检查原片时间线和本地 P4 模板资源",
+            "Check source timeline and local template files",
+            "请检查原片时间线和本地模板资源",
         ),
         _ => return key,
     };
