@@ -26,6 +26,9 @@ pub struct Library {
 
 fn dirs(root: &Path) -> Vec<(String, PathBuf)> {
     let mut paths = BTreeMap::new();
+    let Ok(base) = root.canonicalize() else {
+        return vec![];
+    };
     for e in fs::read_dir(root)
         .into_iter()
         .flatten()
@@ -36,7 +39,7 @@ fn dirs(root: &Path) -> Vec<(String, PathBuf)> {
         if id.parse::<u64>().is_ok()
             && id.bytes().all(|v| v.is_ascii_digit())
             && e.file_type().is_ok_and(|t| t.is_dir())
-            && e.path().canonicalize().is_ok_and(|p| p.starts_with(root))
+            && e.path().canonicalize().is_ok_and(|p| p.starts_with(&base))
         {
             paths.insert(id, e.path());
         }
@@ -55,7 +58,11 @@ fn sounds(base: &Path, dir: &Path, depth: u8, budget: &mut usize, files: &mut Ve
         *budget -= 1;
         let Ok(kind) = file.file_type() else { continue };
         let path = file.path();
-        if kind.is_dir() && path.canonicalize().is_ok_and(|p| p.starts_with(base)) {
+        if kind.is_dir()
+            && path
+                .canonicalize()
+                .is_ok_and(|p| base.canonicalize().is_ok_and(|base| p.starts_with(base)))
+        {
             sounds(base, &path, depth - 1, budget, files);
         } else if kind.is_file()
             && path.extension().and_then(|s| s.to_str()).is_some_and(|s| {
@@ -151,8 +158,16 @@ pub fn scan() -> Result<Library, String> {
         audio: vec![],
         packages: vec![],
     };
-    let Some(root) = fonts::roots().find_map(|p| p.parent()?.canonicalize().ok()) else {
-        return Ok(library);
+    let roots = fonts::roots()
+        .filter_map(|p| p.parent().map(Path::to_owned))
+        .filter(|p| p.is_dir())
+        .collect::<Vec<_>>();
+    let merged = |folder: &str| {
+        let mut all = BTreeMap::new();
+        for root in roots.iter().rev() {
+            all.extend(dirs(&root.join(folder)));
+        }
+        all
     };
     let mut labels = BTreeMap::new();
     let mut bubbles = Vec::new();
@@ -163,7 +178,7 @@ pub fn scan() -> Result<Library, String> {
         "startTime":at,"endTime":at+3000,"materialID":if kind=="font"{0}else{id.parse::<u64>().unwrap_or_default()},
         "animation":animation,"bubbleFormula":{"relativeCenterX":0.5,"relativeCenterY":0.54,"zoomScale":1.0,"textPieceFormulas":parts}}));
     };
-    for (id, _) in dirs(&root.join("Fonts")) {
+    for (id, _) in merged("Fonts") {
         if let Some((family, _)) = fonts::resolve(&id) {
             labels.insert(family, id.clone());
             add(
@@ -174,7 +189,7 @@ pub fn scan() -> Result<Library, String> {
             );
         }
     }
-    for (id, dir) in dirs(&root.join("Packages")) {
+    for (id, dir) in merged("Packages") {
         library.packages.push(id.clone());
         match id.get(..3) {
             Some("605") => {
@@ -209,14 +224,7 @@ pub fn scan() -> Result<Library, String> {
                 sounds(&dir, &dir, 8, &mut 4096, &mut paths);
                 paths.sort();
                 for path in paths {
-                    // Preserve normal Windows paths for project relinking.
-                    if let Ok(suffix) = path.strip_prefix(&root)
-                        && let Some(base) = fonts::roots()
-                            .next()
-                            .and_then(|p| p.parent().map(Path::to_owned))
-                    {
-                        library.audio.push((id.clone(), base.join(suffix)));
-                    }
+                    library.audio.push((id.clone(), path));
                 }
             }
         }

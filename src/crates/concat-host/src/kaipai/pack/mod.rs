@@ -1,0 +1,506 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Editable local packaging. The source and each result are separate native
+//! sequences. Only the binding is extra data; older editors can edit the result.
+use concat_doc::{Document, Draft, Origin, Tick, TickDur, model::*};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+};
+
+mod adaptive;
+pub use adaptive::fitted_captions;
+#[cfg(test)]
+mod tests;
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const FIELD: &str = "concat_kaipai_pack_v1";
+/// Template id, display name and local import directory.
+pub const STYLES: [(&str, &str, &str); 3] = [
+    ("SEC0078", "轻透雅粉", "P4 · 轻透雅粉"),
+    ("SEC0085", "醒神蓝白", "P4 · 醒神蓝白"),
+    ("SEC0134", "专业绿", "P4 · 专业绿 AI 画中画"),
+];
+#[derive(Serialize, Deserialize, PartialEq)]
+struct Binding {
+    source: String,
+    style: String,
+    version: String,
+}
+fn binding(seq: &Sequence) -> Option<Binding> {
+    let (_, raw) = seq.residual.fields.iter().find(|(key, _)| key == FIELD)?;
+    serde_json::from_str(&raw.0).ok()
+}
+fn origin(doc: &Model) -> Option<SequenceId> {
+    let current = doc.view.showing?;
+    let Some(key) = binding(doc.sequences.get(current)?) else {
+        return Some(current);
+    };
+    doc.sequences.ids().find(|id| id.to_string() == key.source)
+}
+
+fn rows(doc: &Model, seq: SequenceId) -> impl Iterator<Item = (ItemId, &Item)> {
+    doc.lanes.index().of(seq).flat_map(move |(lane, _)| {
+        doc.items
+            .index()
+            .on_lane(lane)
+            .filter_map(move |(id, _, _)| doc.items.get(id).map(|i| (id, i.as_ref())))
+    })
+}
+
+// Limit the signature to the source. Editing a generated version never
+// invalidates another version. Include referenced assets but not bin additions.
+fn signature(doc: &Model, seq: SequenceId, locked: &HashSet<LaneId>) -> String {
+    let mut hash = Sha256::new();
+    hash.update(format!("{:?}", doc.sequences.get(seq)));
+    for (id, _) in doc.lanes.index().of(seq) {
+        hash.update(format!(
+            "{id}:{:?}:{}",
+            doc.lanes.get(id),
+            locked.contains(&id)
+        ));
+    }
+    for (id, item) in rows(doc, seq) {
+        hash.update(format!("{id}:{item:?}"));
+        for m in item.media() {
+            hash.update(format!("{:?}", doc.media.get(m)));
+        }
+    }
+    format!("{:x}", hash.finalize())
+}
+
+/// The application can switch tabs without reading a template from disk.
+pub enum Plan {
+    /// An existing version or the original.
+    Select(SequenceId),
+    /// A new editable sequence prepared off the source, pending validation.
+    Create(Box<Draft<Model>>, bool, usize),
+    /// Need the editor's normal speech recognition or subtitle import.
+    Captions,
+}
+
+struct Recipe {
+    doc: Document<Model>,
+    seq: SequenceId,
+    roles: BTreeMap<String, String>,
+}
+fn local(root: &Path, name: &str) -> Result<PathBuf> {
+    let path = root.join(name);
+    let meta = fs::symlink_metadata(&path)?;
+    if !meta.is_file() || meta.len() > 32 * 1024 * 1024 {
+        return Err("Invalid local template".into());
+    }
+    Ok(path)
+}
+impl Recipe {
+    fn load(root: &Path, style: usize) -> Result<Self> {
+        let (code, _, folder) = STYLES[style];
+        let path = root.join(folder).canonicalize()?;
+        if !path.starts_with(root.canonicalize()?) {
+            return Err("Invalid template directory".into());
+        }
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(local(&path, "kaipai-import.json")?)?)?;
+        if report["template"] != code {
+            return Err("Wrong template".into());
+        }
+        let mut roles = BTreeMap::new();
+        for record in report["objects"].as_array().ok_or("Missing mapping")? {
+            let kind = record["kind"].as_str().unwrap_or_default();
+            for row in record["items"].as_array().into_iter().flatten() {
+                if let Some(id) = row["id"].as_str() {
+                    roles.insert(id.into(), kind.to_owned());
+                }
+            }
+        }
+        let doc = concat_doc::file::read(&fs::read(local(&path, "project.concat")?)?)
+            .map_err(|e| e.to_string())?
+            .document;
+        let seq = doc.view.showing.ok_or("Missing timeline")?;
+        Ok(Self { doc, seq, roles })
+    }
+
+    fn matches(&self, doc: &Model, seq: SequenceId) -> bool {
+        let Some(base) = doc.sequences.get(seq) else {
+            return false;
+        };
+        if self
+            .doc
+            .sequences
+            .get(self.seq)
+            .is_none_or(|r| r.frame != base.frame)
+        {
+            return false;
+        }
+        // A pristine imported timeline or a single unmodified full-length source.
+        if rows(doc, seq).eq(rows(&self.doc, self.seq))
+            && doc
+                .lanes
+                .index()
+                .of(seq)
+                .all(|(l, _)| doc.lanes.get(l) == self.doc.lanes.get(l))
+            && rows(doc, seq)
+                .flat_map(|(_, i)| i.media())
+                .all(|m| doc.media.get(m) == self.doc.media.get(m))
+        {
+            return true;
+        }
+        let mut clips = rows(doc, seq);
+        let Some((_, clip)) = clips.next() else {
+            return false;
+        };
+        let Content::Media(cut) = &clip.content else {
+            return false;
+        };
+        if clips.next().is_some()
+            || clip.start != Tick::ZERO
+            || clip.offset != Tick::ZERO
+            || *cut != MediaCut::whole(cut.media)
+            || clip.picture != Picture::default()
+            || clip.sound != Sound::default()
+            || !clip.nested_ids().is_empty()
+            || doc
+                .lanes
+                .get(clip.lane)
+                .is_none_or(|l| l.muted || !l.visible)
+        {
+            return false;
+        }
+        let Some(m) = doc.media.get(cut.media) else {
+            return false;
+        };
+        let Some((_, first)) = rows(&self.doc, self.seq).find(|(id, _)| {
+            self.roles
+                .get(&id.to_string())
+                .is_some_and(|s| s == "video")
+        }) else {
+            return false;
+        };
+        let Content::Media(v) = &first.content else {
+            return false;
+        };
+        let Some(src) = self.doc.media.get(v.media) else {
+            return false;
+        };
+        src.path == m.path
+            && src.length == m.length
+            && src.size == m.size
+            && m.length.is_some_and(|len| {
+                (len.dur().display_seconds() - clip.len.dur().display_seconds()).abs() < 0.002
+            })
+    }
+}
+
+fn asset(draft: &mut Draft<Model>, asset: &Media) -> Result<MediaId> {
+    if let Some((id, _)) = draft.media.iter().find(|(_, m)| m.path == asset.path) {
+        return Ok(id);
+    }
+    if asset.kind == MediaKind::Video {
+        return Err("Unavailable media".into());
+    }
+    let mut asset = asset.clone();
+    asset.path = super::material(&asset.path, "Packages")
+        .ok_or("Missing package")?
+        .to_string_lossy()
+        .into_owned();
+    if let Some((id, _)) = draft.media.iter().find(|(_, m)| m.path == asset.path) {
+        return Ok(id);
+    }
+    let id = draft.mint()?;
+    draft.media.insert(id, asset.clone())?;
+    Ok(id)
+}
+fn copy_layers(
+    draft: &mut Draft<Model>,
+    doc: &Model,
+    from: SequenceId,
+    to: SequenceId,
+    exact: bool,
+) -> Result<BTreeMap<ItemId, ItemId>> {
+    let mut lanes = BTreeMap::new();
+    for (id, _) in doc.lanes.index().of(from) {
+        let mut lane = doc.lanes.get(id).ok_or("Missing lane")?.as_ref().clone();
+        lane.sequence = to;
+        let new = draft.mint()?;
+        draft.lanes.insert(new, lane)?;
+        lanes.insert(id, new);
+    }
+    let mut ids = BTreeMap::new();
+    for (id, _) in rows(doc, from) {
+        ids.insert(id, draft.mint()?);
+    }
+    for (id, item) in rows(doc, from) {
+        let mut next = item.with_new_ids(draft)?;
+        next.lane = lanes[&item.lane];
+        if let Some(link) = next.link.as_mut() {
+            link.to = *ids.get(&link.to).ok_or("Missing linked clip")?;
+        }
+        if let Some(mut h) = item.heard {
+            h.clip = *ids.get(&h.clip).ok_or("Missing speech source")?;
+            next.heard = Some(h);
+        }
+        if exact {
+            if let Content::Media(cut) = &mut next.content {
+                if cut.enhanced.is_some() || item.media().any(|m| m != cut.media) {
+                    return Err("Unsupported template media".into());
+                }
+                cut.media = asset(draft, doc.media.get(cut.media).ok_or("Missing media")?)?;
+            } else if !matches!(next.content, Content::Title(_) | Content::Shape(_)) {
+                return Err("Unsupported template item".into());
+            }
+        }
+        draft.items.insert(ids[&id], next)?;
+    }
+    Ok(ids)
+}
+
+/// A rising caption may start inside the lower line of a stacked pair.
+/// Keep the final anchor, fade and timing. Only shorten the approach from below.
+fn entrance_limit(r: &Recipe, id: ItemId, item: &Item) -> Option<f64> {
+    let is_caption = |k: ItemId| r.roles.get(&k.to_string()).is_some_and(|v| v == "caption");
+    let Content::Title(t) = &item.content else {
+        return None;
+    };
+    let y = &item.picture.offset_y;
+    if !is_caption(id)
+        || y.keys.len() != 2
+        || y.keys[0].at != Tick::ZERO
+        || y.keys[0].value <= y.value
+        || y.keys[1].value != y.value
+    {
+        return None;
+    }
+    let mut limit = y.keys[0].value;
+    for (other, line) in rows(&r.doc, r.seq) {
+        let Content::Title(below) = &line.content else {
+            continue;
+        };
+        if !is_caption(other)
+            || line.start > item.start
+            || line.end()? <= item.start
+            || line.picture.offset_y.value <= y.value
+            || (item.picture.offset_x.value - line.picture.offset_x.value).abs() > 0.2
+        {
+            continue;
+        }
+        // Half an em per line, plus room for the outline and shadow.
+        let space = (t.font_size + below.font_size) * 0.5 + 0.012;
+        limit = limit.min((line.picture.offset_y.value - space).max(y.value));
+    }
+    (limit < y.keys[0].value).then_some(limit)
+}
+
+/// Build one version, reusing the existing one if the original is unchanged.
+/// None switches to the source timeline. No writes occur before session commit.
+pub fn plan(
+    doc: &Document<Model>,
+    root: &Path,
+    style: Option<usize>,
+    locked: &HashSet<LaneId>,
+) -> Result<Plan> {
+    let from = origin(doc).ok_or("Missing original timeline")?;
+    let Some(style) = style else {
+        return Ok(Plan::Select(from));
+    };
+    let &(code, label, _) = STYLES.get(style).ok_or("Unknown template")?;
+    let key = Binding {
+        source: from.to_string(),
+        style: code.into(),
+        version: signature(doc, from, locked),
+    };
+    if let Some((id, _)) = doc
+        .sequences
+        .iter()
+        .find(|(_, s)| binding(s).as_ref() == Some(&key))
+    {
+        return Ok(Plan::Select(id));
+    }
+    let recipe = Recipe::load(root, style)?;
+    let mut exact = recipe.matches(doc, from);
+    if !exact
+        && rows(doc, from).any(|(_, i)| doc.lanes.get(i.lane).is_some_and(|l| l.captions.is_some()))
+    {
+        // Compare only unchanged reference imports. Edited captions must survive.
+        exact = (0..STYLES.len())
+            .filter(|s| *s != style)
+            .any(|s| Recipe::load(root, s).is_ok_and(|r| r.matches(doc, from)));
+    }
+    exact &= !doc
+        .lanes
+        .index()
+        .of(from)
+        .any(|(id, _)| locked.contains(&id));
+    if !exact && !rows(doc, from).any(|(_, i)| adaptive::caption(doc, i, locked)) {
+        return Ok(Plan::Captions);
+    }
+    let mut draft = doc.begin(format!("一键包装 · {label}"), Origin(0));
+    let id = draft.mint()?;
+    let source = doc.sequences.get(from).ok_or("Missing source")?;
+    let mut seq = Sequence::new(label, source.frame.clone());
+    seq.background = if exact {
+        recipe
+            .doc
+            .sequences
+            .get(recipe.seq)
+            .ok_or("Missing reference")?
+            .background
+            .clone()
+    } else {
+        source.background.clone()
+    };
+    seq.linkage = source.linkage;
+    for marker in source.markers.iter().filter_map(Entry::known) {
+        let mut copy = marker.clone();
+        copy.id = draft.mint()?;
+        seq.markers.push(Entry::Known(copy));
+    }
+    seq.residual
+        .fields
+        .push((FIELD.into(), Raw(serde_json::to_string(&key)?)));
+    draft.sequences.insert(id, seq)?;
+    draft.view.tabs.push(id);
+    draft.view.showing = Some(id);
+    let mut missing = 0;
+    for font in &recipe.doc.fonts {
+        if draft.fonts.iter().any(|f| f.family == font.family) {
+            continue;
+        }
+        if let Some(file) = super::material(&font.path, "Fonts") {
+            draft.fonts.push(Font {
+                path: file.to_string_lossy().into_owned(),
+                ..font.clone()
+            })
+        } else {
+            missing += 1;
+        }
+    }
+    if exact {
+        let copies = copy_layers(&mut draft, &recipe.doc, recipe.seq, id, true)?;
+        for (old, item) in rows(&recipe.doc, recipe.seq) {
+            if let Some(limit) = entrance_limit(&recipe, old, item) {
+                draft.items.update(copies[&old], |i| {
+                    i.picture.offset_y.keys[0].value = limit;
+                })?;
+            }
+        }
+        // A final preset sound can run past the last picture (SEC0085).
+        // Bound only imported sounds, never audio on the user's timeline.
+        let role = |id: ItemId| recipe.roles.get(&id.to_string()).map(String::as_str);
+        if let Some(end) = rows(&recipe.doc, recipe.seq)
+            .filter(|(id, _)| role(*id) == Some("video"))
+            .filter_map(|(_, item)| item.end())
+            .max()
+        {
+            for (old, item) in rows(&recipe.doc, recipe.seq) {
+                if role(old) == Some("audio")
+                    && item.start < end
+                    && item.end().is_some_and(|stop| stop > end)
+                {
+                    let len = (end - item.start)
+                        .to_len()
+                        .ok_or("Invalid sound duration")?;
+                    draft.items.update(copies[&old], |i| i.len = len)?;
+                }
+            }
+        }
+        // The P4 two-line blue opening covers the speaker at 16:9. Move only
+        // that heading into the space above the face, leaving captions alone.
+        if code == "SEC0085" {
+            for (old, new) in copies {
+                if recipe
+                    .roles
+                    .get(&old.to_string())
+                    .is_some_and(|r| r == "title")
+                {
+                    draft.items.update(new, |i| {
+                        if let Content::Title(t) = &mut i.content
+                            && t.content.lines().count() > 1
+                        {
+                            t.font_size = t.font_size.min(0.090);
+                            i.picture.offset_y.value = -0.36;
+                        }
+                    })?;
+                }
+            }
+        }
+    } else {
+        let ids = copy_layers(&mut draft, doc, from, id, false)?;
+        missing += adaptive::arrange(&mut draft, doc, from, id, &recipe, style, &ids, locked)?;
+    }
+    Ok(Plan::Create(Box::new(draft), exact, missing))
+}
+
+/// A clean sample video has known speech timings even before the first pack.
+/// Provide one reusable, caption-only version for the material shelf. Other
+/// footage must supply its own captions and never inherits these words.
+pub fn caption_version(
+    doc: &Document<Model>,
+    root: &Path,
+    locked: &HashSet<LaneId>,
+) -> Result<Draft<Model>> {
+    let from = origin(doc).ok_or("Missing source")?;
+    if doc.view.showing != Some(from)
+        || rows(doc, from).count() != 1
+        || doc
+            .lanes
+            .index()
+            .of(from)
+            .any(|(id, _)| locked.contains(&id))
+    {
+        return Err("Not a clean source".into());
+    }
+    let key = Binding {
+        source: from.to_string(),
+        style: "caption".into(),
+        version: signature(doc, from, locked),
+    };
+    let mut d = doc.begin("字幕换装", Origin(0));
+    if let Some((id, _)) = doc
+        .sequences
+        .iter()
+        .find(|(_, s)| binding(s).as_ref() == Some(&key))
+    {
+        concat_doc::commands::apply(
+            &mut d,
+            &concat_doc::commands::Command::SelectTimeline { sequence: id },
+        )?;
+        return Ok(d);
+    }
+    let r = Recipe::load(root, 0)?;
+    if !r.matches(doc, from) {
+        return Err("Transcribe this source first".into());
+    }
+    let seq = d.mint()?;
+    let mut version = Sequence::new(
+        "字幕换装",
+        doc.sequences.get(from).ok_or("Source")?.frame.clone(),
+    );
+    version
+        .residual
+        .fields
+        .push((FIELD.into(), Raw(serde_json::to_string(&key)?)));
+    d.sequences.insert(seq, version)?;
+    d.view.tabs.push(seq);
+    d.view.showing = Some(seq);
+    copy_layers(&mut d, doc, from, seq, false)?;
+    for (src, _) in r.doc.lanes.index().of(r.seq) {
+        let Some(look) = r.doc.lanes.get(src).and_then(|l| l.captions.clone()) else {
+            continue;
+        };
+        let lane = adaptive::lane(&mut d, seq, true)?;
+        d.lanes.update(lane, |l| l.captions = Some(look))?;
+        for (id, _, _) in r.doc.items.index().on_lane(src) {
+            let original = r.doc.items.get(id).ok_or("Caption")?;
+            if !matches!(original.content, Content::Title(_)) {
+                continue;
+            }
+            let mut item = original.with_new_ids(&mut d)?;
+            item.lane = lane;
+            item.link = None;
+            let new = d.mint()?;
+            d.items.insert(new, item)?;
+        }
+    }
+    Ok(d)
+}

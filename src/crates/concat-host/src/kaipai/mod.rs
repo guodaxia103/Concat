@@ -12,10 +12,62 @@ use std::{
 };
 mod fonts;
 pub mod library;
+pub mod pack;
 mod resources;
 #[cfg(test)]
 mod tests;
 mod visuals;
+
+/// Optional, private resource mirror beside this fork, never part of a project save.
+pub fn archive() -> Option<PathBuf> {
+    let base = std::env::var_os("CONCAT_KAIPAI_LIBRARY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.concat-local/kaipai")
+        });
+    if !base.join("inventory.json").is_file() {
+        return None;
+    }
+    Some(
+        base.canonicalize()
+            .ok()?
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .into(),
+    )
+}
+
+/// Resolve an imported package to its offline copy, or a verified local original.
+pub fn material(path: &str, folder: &str) -> Option<PathBuf> {
+    if !matches!(folder, "Fonts" | "Packages") || path.starts_with(r"\\") || path.starts_with("//")
+    {
+        return None;
+    }
+    for fonts in fonts::roots() {
+        let src = fonts.with_file_name(folder);
+        let Ok(rel) = Path::new(path).strip_prefix(&src) else {
+            continue;
+        };
+        if !rel
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return None;
+        }
+        for target in self::fonts::roots() {
+            let root = target.with_file_name(folder);
+            let p = root.join(rel);
+            if p.is_file()
+                && p.canonicalize()
+                    .ok()?
+                    .starts_with(root.canonicalize().ok()?)
+            {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
 
 fn source(path: &Path) -> PathBuf {
     if path.is_file()

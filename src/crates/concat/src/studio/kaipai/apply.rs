@@ -224,22 +224,24 @@ impl Batch {
 
 /// A look is deliberately applied to the existing caption lanes in place.
 /// Reuse each lane's original baseline so hand-positioned items stay put.
-pub(super) fn dress(
-    doc: &Document<Doc>,
-    asset: &Asset,
-    locked: impl Fn(LaneId) -> bool,
-) -> Result<Command> {
+pub(super) fn dress(doc: &Doc, asset: &Asset, locked: impl Fn(LaneId) -> bool) -> Result<Command> {
     let Action::Layers(parts) = &asset.action else {
         return Err(FAILED);
     };
     let first = parts.first().ok_or(FAILED)?;
     let title = doc_view::title(&first.item).ok_or(FAILED)?;
-    let mut batch = Batch {
-        doc: doc.clone(),
-        actions: vec![],
-        selection: vec![],
-    };
-    batch.font(first)?;
+    let mut commands = vec![];
+    if let Some((family, path)) = &first.font
+        && !doc.fonts.iter().any(|f| f.family == *family)
+    {
+        if !Path::new(path).is_file() {
+            return Err("kaipai.missing");
+        }
+        commands.push(Command::AddFont {
+            family: family.clone(),
+            path: path.clone(),
+        });
+    }
     let mut changed = false;
     for lane in doc_view::lanes(doc) {
         if locked(lane) {
@@ -251,7 +253,7 @@ pub(super) fn dress(
         if !doc_view::on_lane(doc, lane).any(|(_, item)| doc_view::title(item).is_some()) {
             continue;
         }
-        batch.actions.push(Command::SetCaptionLook {
+        commands.push(Command::SetCaptionLook {
             lane,
             look: Some(model::CaptionLook::of(title, current.offset_y)),
         });
@@ -260,9 +262,20 @@ pub(super) fn dress(
     if !changed {
         return Err("kaipai.needCaptions");
     }
-    Ok(Command::Batch {
-        commands: batch.actions,
-    })
+    // Keep the lane preset for future captions, then size current items
+    // individually. Both changes belong to the same undo step.
+    for (item, lane, title) in concat_host::kaipai::pack::fitted_captions(doc, title) {
+        if !locked(lane) {
+            commands.push(Command::UpdateClip {
+                item,
+                patch: ItemPatch {
+                    title: Some(title),
+                    ..Default::default()
+                },
+            });
+        }
+    }
+    Ok(Command::Batch { commands })
 }
 
 pub(super) fn plan(

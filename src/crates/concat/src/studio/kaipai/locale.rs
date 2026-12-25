@@ -68,6 +68,27 @@ pub(super) fn translate<'a>(lang: &str, key: &'a str) -> &'a str {
             "No local KaiPai packages or imports found.",
             "未发现开拍缓存或导入工程。",
         ),
+        "kaipai.inferred" => ("Estimated style", "推断样式"),
+        "kaipai.packed" => ("Editable version created", "包装完成，已新建可编辑时间线"),
+        "kaipai.adapted" => ("Adapted to your captions", "已按当前字幕生成适配版"),
+        "kaipai.partial" => ("Some resources unavailable", "部分资源缺失，已生成简化版"),
+        "kaipai.cues" => (
+            "Create captions, then choose the template again",
+            "请先生成字幕，再点选模板",
+        ),
+        "kaipai.gallery" => ("Templates", "网感模板"),
+        "kaipai.find" => ("Search templates", "搜索模板"),
+        "kaipai.all" => ("All", "全部"),
+        "kaipai.star" => ("Favorites", "收藏"),
+        "kaipai.pack" => ("Package", "一键包装"),
+        "kaipai.original" => ("Original", "原片"),
+        "kaipai.more" => ("Samples", "更多"),
+        "kaipai.noResults" => ("No matching templates", "没有匹配的模板"),
+        "kaipai.quick" => ("Style", "换装"),
+        "kaipai.packFail" => (
+            "Check source timeline and local P4 template files",
+            "请检查原片时间线和本地 P4 模板资源",
+        ),
         _ => return key,
     };
     if lang.starts_with("zh") { zh } else { en }

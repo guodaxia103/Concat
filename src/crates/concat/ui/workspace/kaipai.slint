@@ -11,7 +11,11 @@ export struct KpCard {
 export struct KpSection { kind: string, label: string, cards: [KpCard] }
 export struct KpPage { sections: [KpSection] }
 
+export struct KpPoster {code:string,name:string,key:int,cover:image,has-image:bool,original:bool,favorite:bool,inferred:bool}
 export global KaiPai {
+    in-out property <[KpPoster]> posters;
+    pure callback filter([KpPoster],string,int) -> [KpPoster];
+    callback mark(string);
     pure callback translate(string, string) -> string;
     public pure function tr(key: string) -> string { return KaiPai.translate(I18n.lang, key); }
     in-out property <[KpPage]> pages;
@@ -133,7 +137,122 @@ component Tile inherits Rectangle {
     }
 }
 
-export component KpShelf inherits Rectangle {
+component Gallery inherits Rectangle {
+    property <int> tab: 0;
+    property <string> query;
+    property <string> selected;
+    property <image> enlarged;
+    property <bool> previewing;
+    property <[KpPoster]> results: KaiPai.filter(KaiPai.posters, root.query, root.tab);
+    property <int> columns: Math.max(1,Math.floor((root.width + 4px) / 118px));
+    property <length> card-w: (root.width - 8px - (root.columns - 1)*10px)/root.columns;
+    property <length> card-h: root.card-w * 1.327 + 49px;
+    changed tab => { grid.content-y = 0px; }
+    changed query => { grid.content-y = 0px; }
+    changed results => { grid.content-y = Math.min(0px,Math.max(grid.height - grid.content-height,grid.content-y)); }
+    VerticalLayout {
+        spacing: 9px;
+        HorizontalLayout {
+            spacing: 6px; height: 34px;
+            Rectangle {
+                border-radius: Theme.r; background: Theme.field;
+                if search.text == "": Text {
+                    x: 10px; text: KaiPai.tr("kaipai.find");
+                    color: Theme.fg-muted; vertical-alignment: center; font-size: Theme.fs;
+                }
+                search := TextInput {
+                    x:10px; width: parent.width - 20px; height: parent.height;
+                    text <=> root.query; single-line: true; color: Theme.fg;
+                    font-size: Theme.fs; vertical-alignment: center;
+                }
+            }
+            Chip {width: 58px; label: KaiPai.tr("kaipai.original");picked=>{ root.selected=""; KaiPai.choose(-1,true); }}
+        }
+        HorizontalLayout {
+            height: 32px; spacing: 3px;
+            for label[i] in ["kaipai.all","kaipai.star","kaipai.pack","kaipai.quick"]: Rectangle {
+                Text {
+                    text: KaiPai.tr(label);font-size: Theme.fs;
+                    color: root.tab==i ? Theme.fg : Theme.fg-muted;
+                    font-weight: root.tab==i ? 650:400;
+                    horizontal-alignment:center;vertical-alignment:center;overflow:elide;
+                }
+                if root.tab==i: Rectangle {
+                    width: parent.width * 0.64; x:(parent.width - self.width)/2;
+                    height:2px; y:parent.height - 2px; background:Theme.accent;
+                }
+                TouchArea { mouse-cursor:pointer;clicked=>{root.tab=i;} }
+            }
+        }
+        if root.results.length==0: Text {
+            text: KaiPai.busy ? KaiPai.tr("kaipai.busy") : KaiPai.tr("kaipai.noResults");
+            color:Theme.fg-muted; font-size:Theme.fs; horizontal-alignment:center;
+        }
+        grid := Flickable {
+            vertical-stretch: 1;
+            content-width: self.width;
+            content-height: Math.max(self.height, Math.ceil(root.results.length/root.columns)*root.card-h);
+            for p[i] in root.results: Rectangle {
+                x: Math.mod(i,root.columns)*(root.card-w + 10px);
+                y: Math.floor(i/root.columns)*root.card-h;
+                width: root.card-w; height: root.card-h;
+                property <bool> chosen: root.selected==p.code;
+                art := Rectangle {
+                    x: 0px; y: 0px; width: parent.width; height: parent.height - 49px;
+                    border-radius: 9px;
+                    background: parent.chosen ? Theme.accent : tap.has-hover ? Theme.fg-muted : Theme.field;
+                    Rectangle {
+                        x:2px; y:2px; width: parent.width - 4px; height: parent.height - 4px;
+                        border-radius:7px; clip:true; background:Theme.well;
+                        if p.has-image: Image {
+                            source:p.cover; width:parent.width;height:parent.height;
+                            image-fit: p.original ? cover : contain;
+                        }
+                        if !p.has-image: Text {text:p.name; color:Theme.fg; font-size:Theme.fs;horizontal-alignment:center;vertical-alignment:center;}
+                    }
+                    tap := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.selected=p.code;
+                            if p.key!=-5 { KaiPai.choose(p.key,true); } else if p.has-image { root.enlarged=p.cover;root.previewing=true; }
+                        }
+                    }
+                    Rectangle {
+                        width:22px;height:22px;x:parent.width - 26px;y:4px;
+                        border-radius:12px;background:#0009;
+                        Text {text: p.favorite ? "★":"☆"; color:p.favorite ? #ffe073 : #fff;font-size:16px;horizontal-alignment:center;vertical-alignment:center;}
+                        TouchArea { mouse-cursor:pointer;clicked=>{KaiPai.mark(p.code);} }
+                    }
+                }
+                Text {
+                    x:0px; y: art.height + 1px; height:22px; width:parent.width;
+                    text:p.name;color:parent.chosen?Theme.accent:Theme.fg;
+                    font-size:Theme.fs;horizontal-alignment:center;vertical-alignment:center;overflow:elide;
+                }
+                Text {
+                    x:0px;y:art.height + 22px;height:16px;width:parent.width;
+                    text: p.key==-5 ? (KaiPai.busy ? "…" : KaiPai.tr("kaipai.only")) : p.key<0 ? KaiPai.tr("kaipai.pack") : p.inferred ? KaiPai.tr("kaipai.inferred") : KaiPai.tr("kaipai.quick");
+                    font-size:Theme.fs-sm;color:p.key< -1 && p.key> -5 ? Theme.accent : Theme.fg-muted;
+                    horizontal-alignment:center;vertical-alignment:center;overflow:elide;
+                }
+            }
+        }
+    }
+    if root.previewing: Rectangle {
+        background: #000d;
+        Image { width: parent.width - 12px;height: parent.height - 42px;source:root.enlarged;image-fit:contain; }
+        Text { text: "×";x:parent.width - 32px;y:4px;width:30px;height:30px;font-size:24px;color:#fff; }
+        TouchArea {mouse-cursor:pointer;clicked=>{ root.previewing=false; }}
+    }
+    if grid.content-height>grid.height: Rectangle {
+        x: parent.width - 4px; width: 3px; border-radius:1.5px;
+        height: Math.max(22px,grid.height*grid.height/grid.content-height);
+        y: grid.y + (-grid.content-y)*(grid.height - self.height)/Math.max(1px,grid.content-height - grid.height);
+        background: Theme.line-strong;
+    }
+}
+
+component KpList inherits Rectangle {
     in property <int> page;
     property <int> section: 0;
     property <int> selected: -1;
@@ -174,5 +293,21 @@ export component KpShelf inherits Rectangle {
             }
         }
         if root.groups.length == 0: Rectangle { vertical-stretch: 1; }
+    }
+}
+
+export component KpShelf inherits Rectangle {
+    in property <int> page;
+    property <bool> more;
+    changed page => {root.more=false;}
+    VerticalLayout {
+        padding: 6px;spacing: 6px;
+        if root.page==6: HorizontalLayout {
+            spacing:5px;
+            Chip { label:KaiPai.tr("kaipai.gallery"); current:!root.more;picked=>{root.more=false;} }
+            Chip { label:KaiPai.tr("kaipai.more");current:root.more;picked=>{root.more=true;} }
+        }
+        if root.page==6 && !root.more: Gallery {vertical-stretch:1;}
+        if root.page!=6 || root.more: KpList {page:root.page;vertical-stretch:1;}
     }
 }

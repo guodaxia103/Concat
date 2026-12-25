@@ -132,7 +132,13 @@ fn read(path: &Path, compressed: bool) -> Option<Value> {
 
 /// Inspect the latest local undo states and the currently saved drafts.
 pub fn captions() -> Vec<CaptionSample> {
-    let Some(root) = fonts::roots().find_map(|p| p.ancestors().nth(3)?.canonicalize().ok()) else {
+    let Some(root) = fonts::roots().find_map(|p| {
+        p.ancestors()
+            .nth(3)
+            .filter(|r| r.join("Drafts").is_dir())?
+            .canonicalize()
+            .ok()
+    }) else {
         return vec![];
     };
     let mut paths = vec![];

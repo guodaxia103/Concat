@@ -7,11 +7,16 @@ use std::path::{Path, PathBuf};
 pub(super) fn roots() -> impl Iterator<Item = PathBuf> {
     let app = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let home = std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("AppData/Local"));
-    [app, home]
+    super::archive()
+        .map(|p| p.join("Materials/Fonts"))
         .into_iter()
-        .flatten()
-        .filter(|p| p.is_absolute())
-        .map(|p| p.join("Meitu/Kaipai/UserData/Cache/Materials/Fonts"))
+        .chain(
+            [app, home]
+                .into_iter()
+                .flatten()
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join("Meitu/Kaipai/UserData/Cache/Materials/Fonts")),
+        )
 }
 
 pub(super) fn children(dir: &Path) -> Vec<PathBuf> {

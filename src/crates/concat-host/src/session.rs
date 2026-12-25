@@ -306,6 +306,19 @@ impl Session {
         self.apply_within(None, command)
     }
 
+    /// Commit a locally prepared compound edit as one native undo step.
+    /// History refuses a stale base. The new timeline starts unselected.
+    pub fn commit_timeline(&mut self, draft: concat_doc::Draft<Model>) -> Result<(), String> {
+        let commit = draft.commit().map_err(|e| format!("{e:?}"))?;
+        let entry = Entry::new(Vec::new(), self.selection.clone(), Vec::new());
+        self.history
+            .record(commit, entry)
+            .map_err(|e| e.to_string())?;
+        self.selection.clear();
+        self.end_gesture();
+        Ok(())
+    }
+
     /// Applies one command as a move of `gesture`: while the name is the
     /// same and [`Session::end_gesture`] has not been called, each command
     /// is joined to the step before, so a drag is one undo step. `None` is

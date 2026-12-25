@@ -8,6 +8,7 @@ use std::{
     sync::Mutex,
 };
 mod apply;
+mod gallery;
 mod index;
 mod locale;
 use locale::t;
@@ -118,6 +119,7 @@ fn pages(assets: &[Asset]) -> ModelRc<KpPage> {
 pub(crate) fn connect(app: &App) -> Shelf {
     app.global::<KaiPai>()
         .on_translate(|lang, key| locale::translate(lang.as_str(), key.as_str()).into());
+    gallery::connect(app);
     let assets = Assets::default();
     let store = assets.clone();
     let weak = app.as_weak();
@@ -132,6 +134,7 @@ pub(crate) fn connect(app: &App) -> Shelf {
         let weak = weak.clone();
         let store = store.clone();
         std::thread::spawn(move || {
+            gallery::load(weak.clone());
             let result =
                 std::panic::catch_unwind(index::scan).unwrap_or_else(|_| Err("scan failed".into()));
             let _ = weak.upgrade_in_event_loop(move |app| {
@@ -147,6 +150,7 @@ pub(crate) fn connect(app: &App) -> Shelf {
                             ui.set_error("kaipai.emptySync".into());
                         }
                         let model = pages(&items);
+                        gallery::link(&app, &items);
                         for item in &mut items {
                             item.image = None;
                         }
@@ -163,6 +167,10 @@ pub(crate) fn connect(app: &App) -> Shelf {
 impl Shelf {
     pub(crate) fn choose(&self, studio: &mut Studio, key: i32, apply: bool) {
         if studio.session.is_none() {
+            return;
+        }
+        if key < 0 {
+            gallery::pack(studio, key);
             return;
         }
         let assets = self.0.lock().unwrap();
@@ -193,6 +201,7 @@ impl Shelf {
                 Ok(cmd) => {
                     studio.apply(cmd);
                 }
+                Err("kaipai.needCaptions") => gallery::first_look(studio, asset),
                 Err(e) => studio.notify(&t(e), true),
             }
             return;

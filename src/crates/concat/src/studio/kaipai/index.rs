@@ -4,24 +4,6 @@ use concat_host::kaipai::library;
 use serde_json::Value;
 use std::fs;
 
-fn local_file(path: &str, folder: &str) -> bool {
-    let Some(root) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
-        return false;
-    };
-    let Ok(root) = root
-        .join("Meitu/Kaipai/UserData/Cache/Materials")
-        .join(folder)
-        .canonicalize()
-    else {
-        return false;
-    };
-    let p = Path::new(path);
-    !path.starts_with(r"\\")
-        && p.is_absolute()
-        && p.canonicalize()
-            .is_ok_and(|f| f.starts_with(root) && f.is_file())
-}
-
 fn parts(doc: &Doc, record: &Value, imported: bool) -> Vec<Part> {
     record["items"]
         .as_array()
@@ -43,18 +25,16 @@ fn parts(doc: &Doc, record: &Value, imported: bool) -> Vec<Part> {
                 return None;
             }
             let font = doc_view::title(&item)
-                .and_then(|title| {
-                    doc.fonts
-                        .iter()
-                        .find(|f| f.family == title.font_family && local_file(&f.path, "Fonts"))
-                })
-                .map(|f| (f.family.clone(), f.path.clone()));
-            let media = doc_view::media_of(doc, &item).cloned();
-            if media
-                .as_ref()
-                .is_some_and(|m| !local_file(&m.path, "Packages"))
-            {
-                return None;
+                .and_then(|title| doc.fonts.iter().find(|f| f.family == title.font_family))
+                .and_then(|f| {
+                    concat_host::kaipai::material(&f.path, "Fonts")
+                        .map(|p| (f.family.clone(), p.to_string_lossy().into_owned()))
+                });
+            let mut media = doc_view::media_of(doc, &item).cloned();
+            if let Some(m) = &mut media {
+                m.path = concat_host::kaipai::material(&m.path, "Packages")?
+                    .to_string_lossy()
+                    .into_owned();
             }
             Some(Part { item, media, font })
         })
@@ -69,7 +49,7 @@ fn value(path: &Path) -> Option<Value> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
-fn picture(path: &Path) -> Option<image::RgbaImage> {
+pub(super) fn picture(path: &Path) -> Option<image::RgbaImage> {
     if !fs::metadata(path).is_ok_and(|m| m.len() < 12 * 1024 * 1024) {
         return None;
     }
@@ -318,6 +298,34 @@ impl Index {
                 action: Action::Layers(sample),
                 image: None,
             });
+        }
+        // A material observed during a template switch is evidence of a look,
+        // never a replacement for a complete timeline or a verified sample.
+        for row in gallery::inventory() {
+            let code = &row.code;
+            let prefix = format!("dress:{code}:");
+            if self.assets.keys().any(|k| k.starts_with(&prefix)) {
+                continue;
+            }
+            if let Some(parts) = row.candidate.iter().find_map(|id| {
+                let asset = self.assets.get(&format!("text:{id}"))?;
+                if let Action::Layers(p) = &asset.action {
+                    Some(p.clone())
+                } else {
+                    None
+                }
+            }) {
+                self.assets.insert(
+                    format!("{prefix}inferred"),
+                    Asset {
+                        group: "dress",
+                        name: row.name,
+                        detail: format!("{} · {code}", t("kaipai.inferred")),
+                        action: Action::Layers(parts),
+                        image: None,
+                    },
+                );
+            }
         }
         for (id, (name, cover)) in &self.covers {
             let image = cover.as_ref().and_then(|p| picture(p));

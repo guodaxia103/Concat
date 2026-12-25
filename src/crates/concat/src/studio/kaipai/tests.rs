@@ -60,6 +60,31 @@ fn a_missing_file_never_leaves_half_a_template() {
 #[ignore = "requires installed KaiPai packages and local sample projects"]
 fn installed_assets_round_trip() {
     let assets = index::scan().unwrap();
+    let catalog = gallery::inventory();
+    if !catalog.is_empty() {
+        let mut inferred = 0;
+        let mut available = 0;
+        for row in &catalog {
+            if concat_host::kaipai::pack::STYLES
+                .iter()
+                .any(|s| s.0 == row.code)
+            {
+                continue;
+            }
+            if let Some(asset) = assets.iter().find(|a| {
+                a.group == "dress" && (a.name == row.name || a.detail.ends_with(&row.code))
+            }) {
+                available += 1;
+                inferred += usize::from(asset.detail.starts_with(&t("kaipai.inferred")));
+            } else {
+                println!("preview only: {}", row.code);
+            }
+        }
+        println!(
+            "Posters: {}, styles: {available}, inferred: {inferred}",
+            catalog.len()
+        );
+    }
     let mut counts = BTreeMap::new();
     let mut seen = HashSet::new();
     let mut failures = vec![];
@@ -148,6 +173,11 @@ fn installed_assets_round_trip() {
     assert!(apply::dress(&doc, looks[0], |_| true).is_err());
     let mut first = None;
     let count = (doc.items.len(), doc.lanes.len());
+    for look in &looks {
+        let edit = apply::dress(&doc, look, |_| false).unwrap();
+        let next = concat_doc::commands::made(&doc, &edit).unwrap().0;
+        assert_eq!(caption_data(&next), before);
+    }
     for asset in [looks[0], looks[1], looks[0]] {
         let now = std::time::Instant::now();
         let cmd = apply::dress(&doc, asset, |_| false).unwrap();
