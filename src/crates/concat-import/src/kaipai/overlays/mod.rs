@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Derive overlays after the picture and text windows have been resolved.
+//! Only translate recognised data. No external effect code is evaluated.
+use super::*;
+use concat_doc::model::{Cutout, CutoutMode, MediaCut, Speed, Subject, TimeMap};
+mod scenes;
+pub(super) use scenes::Aperture;
+
+pub(super) fn read(
+    t: &Value,
+    frame: &Frame,
+    doc: &mut Document<Model>,
+    entries: &mut Vec<Placement>,
+    audit: &mut Audit,
+    asset: &mut impl FnMut(u64, &str) -> Option<Media>,
+) -> Result<(), String> {
+    transitions(entries, audit)?;
+    foreground(doc, entries, audit)?;
+    scenes::read(t, frame, doc, entries, audit, asset)?;
+    stickers(t, frame, doc, entries, audit, asset)
+}
+
+fn transitions(entries: &mut [Placement], audit: &mut Audit) -> Result<(), String> {
+    let mut previous: Option<(usize, i64, i64)> = None;
+    for p in entries.iter_mut().filter(|p| p.group == Group::Video) {
+        if let Some((index, start, end)) = previous {
+            let rec = &mut audit.records[index];
+            if rec["transitionRef"] == "603000300"
+                && end == p.start
+                && let Some(ms_in) = int(&rec["transitionDurationMs"]).filter(|d| *d > 0)
+            {
+                let duration = ms_in.min(end - start).min(p.end - p.start);
+                p.look.cut_in = TickLen::new(ms(duration)?);
+                rec["transition"] = json!({"package":"concat.push","durationMs":duration,"atMs":end,"inferred":true});
+                audit.warn(
+                    "Left/right transition inferred from reference and duration; using native push",
+                );
+            }
+        }
+        previous = Some((p.record, p.start, p.end));
+    }
+    for r in &audit.records {
+        if !r["transitionRef"].is_null() && r["transition"].is_null() {
+            audit
+                .warnings
+                .insert("Unmatched transition reference kept as a hard cut".into());
+        }
+    }
+    Ok(())
+}
+
+// One muted clone per union of visible behind-text windows. Split again at
+// source cuts, with no inherited blur or transition on the extracted person.
+fn foreground(
+    doc: &Document<Model>,
+    entries: &mut Vec<Placement>,
+    audit: &mut Audit,
+) -> Result<(), String> {
+    let mut intervals: Vec<_> = entries
+        .iter()
+        .filter(|p| matches!(p.group, Group::BehindCaption | Group::BehindTitle))
+        .map(|p| (p.start, p.end))
+        .collect();
+    intervals.sort_unstable();
+    let mut windows: Vec<(i64, i64)> = vec![];
+    for (a, b) in intervals {
+        if let Some(last) = windows.last_mut()
+            && a <= last.1
+        {
+            last.1 = last.1.max(b)
+        } else {
+            windows.push((a, b))
+        }
+    }
+    let mut clones = Vec::new();
+    for (from, to) in windows {
+        let mut covered = 0;
+        for p in entries
+            .iter()
+            .filter(|p| p.group == Group::Video && p.start < to && from < p.end)
+        {
+            let Content::Media(cut) = &p.content else {
+                continue;
+            };
+            let Some(file) = doc.media.get(cut.media) else {
+                continue;
+            };
+            if file.kind != MediaKind::Video || file.size.is_none() {
+                continue;
+            }
+            let TimeMap::Linear { src_in, speed } = cut.time else {
+                continue;
+            };
+            if speed != Speed::NORMAL {
+                continue;
+            }
+            let (start, end) = (p.start.max(from), p.end.min(to));
+            let mut cut = cut.clone();
+            let at = src_in
+                .get()
+                .checked_add(ms(start - p.start)?)
+                .ok_or("Cutout source overflow")?;
+            cut.time = TimeMap::Linear {
+                src_in: Tick::new(at),
+                speed,
+            };
+            let mut look = Look {
+                picture: p.look.picture.clone(),
+                label: Some("人像前景".into()),
+                ..Default::default()
+            };
+            look.picture.background = None;
+            look.picture.cutout = Some(Cutout {
+                mode: CutoutMode::Auto,
+                subject: Subject::Person,
+                feather: 0.003,
+                strokes: Vec::new(),
+            });
+            look.sound.muted = true;
+            let source = json!({
+               "itemId":audit.records[p.record]["source"],"startTime":start,"endTime":end
+            });
+            let record = audit.record(&source, "foreground", "person-cutout");
+            audit.records[record]["sourceInMs"] = json!(at / ms(1)?);
+            clones.push(Placement {
+                record,
+                group: Group::Foreground,
+                layer: 0,
+                start,
+                end,
+                content: Content::Media(cut),
+                look,
+            });
+            covered += end - start;
+        }
+        if covered < to - from {
+            audit.warn("Some behind-person text lacks a matching normal-speed video");
+        }
+    }
+    entries.extend(clones);
+    Ok(())
+}
+
+fn still(doc: &mut Document<Model>, media: Media) -> Result<MediaId, String> {
+    command(doc, Command::AddMedia { media })?
+        .and_then(|id| id.typed())
+        .ok_or("No overlay media ID".into())
+}
+
+// The installed 160 package has 24 frames at 24 fps. Each pose is held
+// for six frames and the second half repeats the first.
+fn stickers(
+    t: &Value,
+    frame: &Frame,
+    doc: &mut Document<Model>,
+    entries: &mut Vec<Placement>,
+    audit: &mut Audit,
+    asset: &mut impl FnMut(u64, &str) -> Option<Media>,
+) -> Result<(), String> {
+    const RAYS: u64 = 606010088160;
+    let mut frames = None;
+    for b in list(t, "bubbles")? {
+        if int(&b["type"]) != Some(2) || b["clipEnabled"] == false || b["isBubbleShow"] == false {
+            continue;
+        }
+        let z = &b["bubbleFormula"];
+        if list(z, "textPieceFormulas")?.iter().any(|p| {
+            p["isVisible"] != false && p["text"].as_str().is_some_and(|s| !s.trim().is_empty())
+        }) {
+            continue;
+        }
+        let rec = audit.record(b, "sticker", "not-rendered");
+        audit.records[rec]["material"] = b["materialID"].clone();
+        if int(&b["materialID"]) != Some(RAYS as i64) {
+            audit.warn("Unsupported sticker");
+            continue;
+        }
+        let (start, end) = span(b)?;
+        if frames.is_none() {
+            let a = asset(RAYS, "ar/res/arp/160/160_00000.png");
+            let b = asset(RAYS, "ar/res/arp/160/160_00006.png");
+            frames = Some(match (a, b) {
+                (Some(a), Some(b)) if a.kind == MediaKind::Image && b.kind == MediaKind::Image => {
+                    Some([still(doc, a)?, still(doc, b)?])
+                }
+                _ => None,
+            });
+        }
+        let Some(Some(ids)) = frames else {
+            audit.warn("Missing local sticker frames");
+            continue;
+        };
+        let scale = (400. / frame.height.get().min(frame.width.get()) as f64
+            * num(&z["zoomScale"], 1.))
+        .clamp(0.001, 10.);
+        audit.records[rec]["status"] = json!("animated-sequence");
+        for (n, at) in (start..end).step_by(250).enumerate() {
+            if entries.len() >= 100_000 {
+                return Err("Too many sticker windows".into());
+            }
+            let mut look = Look {
+                label: Some("贴纸 · 光芒".into()),
+                ..Default::default()
+            };
+            let pic = &mut look.picture;
+            pic.offset_x.value = num(&z["relativeCenterX"], 0.5) - 0.5;
+            pic.offset_y.value = num(&z["relativeCenterY"], 0.5) - 0.5;
+            pic.opacity.value = num(&z["alpha"], 1.).clamp(0., 1.);
+            pic.flip_h = z["horizontalFliped"] == true;
+            pic.scale.value = scale;
+            entries.push(Placement {
+                record: rec,
+                group: Group::Sticker,
+                layer: int(&b["layerIndex"]).unwrap_or(0),
+                start: at,
+                end: (at + 250).min(end),
+                content: Content::Media(MediaCut::whole(ids[n % 2])),
+                look,
+            });
+        }
+    }
+    Ok(())
+}

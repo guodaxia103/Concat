@@ -4,6 +4,7 @@
 //! All positions on the source timeline are milliseconds, never frame indices.
 
 mod media;
+mod overlays;
 #[cfg(test)]
 mod tests;
 mod text;
@@ -76,10 +77,24 @@ impl Audit {
     }
 }
 
+// Bottom to top. Keep decorative rays below the lettering they accent.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Group {
+    Audio,
+    Video,
+    // Vignettes darken the footage, including the area behind a title.
+    Scene,
+    BehindCaption,
+    BehindTitle,
+    Foreground,
+    Sticker,
+    Caption,
+    Title,
+}
+
 struct Placement {
     record: usize,
-    // Bottom to top: sound, main picture, captions, decorative text.
-    group: u8,
+    group: Group,
     layer: i64,
     start: i64,
     end: i64,
@@ -91,6 +106,9 @@ struct Placement {
 struct Look {
     picture: concat_doc::model::Picture,
     sound: concat_doc::model::Sound,
+    cut_in: Option<TickLen>,
+    aperture: Option<overlays::Aperture>,
+    label: Option<String>,
 }
 
 fn command(doc: &mut Document<Model>, cmd: Command) -> Result<Option<concat_doc::AnyId>, String> {
@@ -137,7 +155,9 @@ fn populate(
     // would overwrite the individual positions and colours from the draft.
     let caption_slots: BTreeSet<_> = planned
         .iter()
-        .filter_map(|(slot, p)| (p.group == 2).then_some(*slot))
+        .filter_map(|(slot, p)| {
+            matches!(p.group, Group::Caption | Group::BehindCaption).then_some(*slot)
+        })
         .collect();
     for slot in caption_slots {
         command(
@@ -160,6 +180,21 @@ fn populate(
         };
         item.picture = p.look.picture;
         item.sound = p.look.sound;
+        if let Some(name) = p.look.label {
+            item.name = name;
+        }
+        if let Some(len) = p.look.cut_in {
+            let id = draft.mint().map_err(|_| "Too many effects")?;
+            item.cut_in = Some(concat_doc::model::CutIn {
+                len,
+                effect: concat_doc::model::Effect::new(id, "concat.push"),
+            });
+        }
+        if let Some(aperture) = p.look.aperture {
+            let id = draft.mint().map_err(|_| "Too many masks")?;
+            item.masks
+                .push(concat_doc::model::Entry::Known(aperture.mask(id)));
+        }
         let id = draft.mint::<ItemId>().map_err(|_| "Too many items")?;
         draft
             .items
@@ -237,7 +272,17 @@ pub fn plan(root: &Value, probe: impl FnMut(&str) -> Option<Media>) -> Result<Pl
 pub fn plan_with_fonts(
     root: &Value,
     probe: impl FnMut(&str) -> Option<Media>,
+    font: impl FnMut(&str) -> Option<(String, String)>,
+) -> Result<Plan, String> {
+    plan_with_assets(root, probe, font, |_, _| None)
+}
+
+/// Resolve known local asset frames by package ID and fixed relative filename.
+pub fn plan_with_assets(
+    root: &Value,
+    mut probe: impl FnMut(&str) -> Option<Media>,
     mut font: impl FnMut(&str) -> Option<(String, String)>,
+    mut asset: impl FnMut(u64, &str) -> Option<String>,
 ) -> Result<Plan, String> {
     let DraftV2 {
         timeline: t,
@@ -257,7 +302,7 @@ pub fn plan_with_fonts(
         materials,
         &mut doc,
         &mut frame,
-        probe,
+        &mut probe,
         &mut entries,
         &mut audit,
     )?;
@@ -270,8 +315,15 @@ pub fn plan_with_fonts(
     )?;
     let families = text::fonts(t, &mut doc, &mut font, &mut audit)?;
     text::read(t, &frame, &mut entries, &mut audit, &families)?;
+    overlays::read(
+        t,
+        &frame,
+        &mut doc,
+        &mut entries,
+        &mut audit,
+        &mut |id, path| probe(&asset(id, path)?),
+    )?;
     for key in [
-        "scenes",
         "pips",
         "imageMattingPips",
         "arStickers",
@@ -289,7 +341,7 @@ pub fn plan_with_fonts(
     }
     let duration = entries.iter().map(|p| p.end).max().unwrap_or_default();
     populate(&mut doc, seq, entries, &mut audit)?;
-    let report = json!({"version":2,"schema":2,"timeline":3,"sourceCanvas":t["size"],"durationMs":duration,"fonts":families,
+    let report = json!({"version":3,"schema":2,"timeline":3,"sourceCanvas":t["size"],"durationMs":duration,"fonts":families,
         "frame":{"width":frame.width.get(),"height":frame.height.get(),"rateNum":frame.rate.num(),"rateDen":frame.rate.den()},
         "mediaCount":doc.media.len(),"itemCount":doc.items.len(),"laneCount":doc.lanes.len(),
         "warnings":audit.warnings,"objects":audit.records});

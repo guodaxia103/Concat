@@ -242,11 +242,12 @@ pub(super) fn read(
             .filter(|s| !s.is_empty())
         {
             audit.records[rec]["transitionRef"] = json!(id);
-            audit.warn("Transition reference preserved as a hard cut");
+            audit.records[rec]["transitionDurationMs"] =
+                json!(int(&c["transition"]["eatDuration"]));
         }
         entries.push(Placement {
             record: rec,
-            group: 1,
+            group: Group::Video,
             layer: 0,
             start,
             end,
@@ -316,7 +317,7 @@ pub(super) fn read(
             }
             entries.push(Placement {
                 record: rec,
-                group: 0,
+                group: Group::Audio,
                 layer: 0,
                 start: at,
                 end: at + length,

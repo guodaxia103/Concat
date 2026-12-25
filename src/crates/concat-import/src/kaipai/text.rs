@@ -153,8 +153,11 @@ pub(super) fn read(
             })
             .collect();
         if parts.is_empty() {
+            if kind == 2 {
+                continue;
+            }
             audit.record(b, role, "not-rendered");
-            audit.warn("Stickers or textless bubbles are not rendered");
+            audit.warn("Textless bubble not rendered");
             continue;
         }
         let (start, end) = span(b)?;
@@ -162,9 +165,7 @@ pub(super) fn read(
         let rec = audit.record(b, role, "editable-static");
         audit.records[rec]["material"] = b["materialID"].clone();
         audit.records[rec]["formula"] = b["subtitleFormula"]["formulaID"].clone();
-        if b["isBehindHuman"] == true {
-            audit.warn("Behind-person text is placed in front");
-        }
+        audit.records[rec]["behindHuman"] = json!(b["isBehindHuman"] == true);
         audit.warn("Font metrics, glow and text motion are approximations.");
         audit.records[rec]["center"] = json!([z["relativeCenterX"], z["relativeCenterY"]]);
         audit.records[rec]["pieces"] = json!([]);
@@ -206,7 +207,12 @@ pub(super) fn read(
             }));
             out.push(Placement {
                 record: rec,
-                group: if caption { 2 } else { 3 },
+                group: match (b["isBehindHuman"] == true, caption) {
+                    (true, true) => Group::BehindCaption,
+                    (true, false) => Group::BehindTitle,
+                    (false, true) => Group::Caption,
+                    (false, false) => Group::Title,
+                },
                 layer: int(&b["layerIndex"]).unwrap_or(0),
                 start,
                 end,

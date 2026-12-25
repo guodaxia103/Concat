@@ -4,7 +4,7 @@
 //! filenames and family names are never passed to the filesystem.
 use std::path::{Path, PathBuf};
 
-fn roots() -> impl Iterator<Item = PathBuf> {
+pub(super) fn roots() -> impl Iterator<Item = PathBuf> {
     let app = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let home = std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("AppData/Local"));
     [app, home]
@@ -14,7 +14,7 @@ fn roots() -> impl Iterator<Item = PathBuf> {
         .map(|p| p.join("Meitu/Kaipai/UserData/Cache/Materials/Fonts"))
 }
 
-fn children(dir: &Path) -> Vec<PathBuf> {
+pub(super) fn children(dir: &Path) -> Vec<PathBuf> {
     let mut paths: Vec<_> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()

@@ -13,6 +13,7 @@ use std::{
 mod fonts;
 #[cfg(test)]
 mod tests;
+mod visuals;
 
 fn source(path: &Path) -> PathBuf {
     if path.is_file()
@@ -177,9 +178,19 @@ impl Prepared {
                 &self.plan.document,
             )
             .map_err(|e| e.to_string())?;
+            let mut report = self.plan.report.clone();
+            match visuals::masks(root, &self.plan.document) {
+                Ok(count) => report["portraitMasks"] = json!(count),
+                Err(e) => {
+                    log::warn!("Local portrait analysis incomplete: {e}");
+                    if let Some(w) = report["warnings"].as_array_mut() {
+                        w.push(json!("Portrait analysis incomplete; retry in editor"));
+                    }
+                }
+            }
             fs::write(
                 root.join("kaipai-import.json"),
-                serde_json::to_vec_pretty(self.report()).map_err(|e| e.to_string())?,
+                serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?,
             )
             .map_err(io)?;
             let reopened = Session::open_info(&info)?.document();
@@ -214,7 +225,7 @@ pub fn prepare(folder: &Path) -> Result<Prepared, String> {
         serde_json::from_slice(&bytes).map_err(|e| format!("Invalid KaiPai draft: {e}"))?;
     let mut files = Vec::new();
     let mut rejected = false;
-    let mut plan = kaipai::plan_with_fonts(
+    let mut plan = kaipai::plan_with_assets(
         &root,
         |s| {
             if !local(s) {
@@ -229,6 +240,7 @@ pub fn prepare(folder: &Path) -> Result<Prepared, String> {
             media.map(|m| m.to_new_media())
         },
         fonts::resolve,
+        visuals::resolve,
     )?;
     if rejected {
         return Err("Unsupported or non-local KaiPai media path".into());
