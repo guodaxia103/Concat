@@ -11,6 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 mod fonts;
+mod resources;
 #[cfg(test)]
 mod tests;
 mod visuals;
@@ -225,7 +226,7 @@ pub fn prepare(folder: &Path) -> Result<Prepared, String> {
         serde_json::from_slice(&bytes).map_err(|e| format!("Invalid KaiPai draft: {e}"))?;
     let mut files = Vec::new();
     let mut rejected = false;
-    let mut plan = kaipai::plan_with_assets(
+    let mut plan = kaipai::plan_with_resources(
         &root,
         |s| {
             if !local(s) {
@@ -241,6 +242,7 @@ pub fn prepare(folder: &Path) -> Result<Prepared, String> {
         },
         fonts::resolve,
         visuals::resolve,
+        &mut resources::Local::default(),
     )?;
     if rejected {
         return Err("Unsupported or non-local KaiPai media path".into());

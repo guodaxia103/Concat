@@ -222,7 +222,16 @@ pub(super) fn read(
                 p.background = Some(Background::Blur { amount: 0.5 });
                 audit.warn("Canvas blur approximated");
             }
-            Some(4) => audit.warn("Packaged background not rendered"),
+            Some(4) => {
+                let material = &edit["canvasItem"]["material"];
+                look.canvas = int(&material["materialID"])
+                    .or_else(|| int(&material["materialId"]))
+                    .and_then(|id| u64::try_from(id).ok())
+                    .filter(|id| *id > 0);
+                if look.canvas.is_none() {
+                    audit.warn("Missing canvas material ID");
+                }
+            }
             _ => {}
         }
         if num(&c["crop"]["cropRect"]["width"], 0.) > 0.
@@ -237,11 +246,19 @@ pub(super) fn read(
         audit.records[rec]["media"] = json!(media.to_string());
         audit.records[rec]["sourceInMs"] = json!(source);
         audit.records[rec]["inferred"] = json!(continuous && start > 0);
-        if let Some(id) = c["transition"]["subCategoryIDString"]
-            .as_str()
-            .filter(|s| !s.is_empty())
+        let tr = &c["transition"];
+        if tr["clipEnabled"] != false
+            && tr["isEnabled"] != false
+            && let Some(id) = int(&tr["material"]["materialID"])
+                .or_else(|| int(&tr["material"]["materialId"]))
+                .filter(|v| *v > 0)
+                .or_else(|| int(&tr["subCategoryIDString"]))
+                .filter(|v| *v > 0)
         {
-            audit.records[rec]["transitionRef"] = json!(id);
+            audit.records[rec]["transitionRef"] = json!(id.to_string());
+            audit.records[rec]["transitionInferred"] = json!(
+                tr["material"]["materialID"].is_null() && tr["material"]["materialId"].is_null()
+            );
             audit.records[rec]["transitionDurationMs"] =
                 json!(int(&c["transition"]["eatDuration"]));
         }

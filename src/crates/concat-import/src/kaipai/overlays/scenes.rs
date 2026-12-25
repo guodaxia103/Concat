@@ -7,6 +7,8 @@ pub(in crate::kaipai) struct Aperture {
     y: f64,
     diameter: f64,
     soft: bool,
+    track: Vec<(Tick, f64, f64)>,
+    bottom: Option<f64>,
 }
 
 impl Aperture {
@@ -15,6 +17,21 @@ impl Aperture {
         mask.invert = true;
         mask.x.value = self.x;
         mask.y.value = self.y;
+        for (at, x, y) in self.track {
+            mask.x.keys.push(Key::linear(at, x + self.x));
+            mask.y.keys.push(Key::linear(at, y + self.y));
+        }
+        if let Some(feather) = self.bottom {
+            mask.invert = false;
+            mask.feather.value = feather;
+            mask.source = MaskSource::Shape {
+                shape: MaskShape::Rectangle,
+                width: Animated::fixed(4.),
+                height: Animated::fixed(1.),
+                roundness: Animated::fixed(0.),
+            };
+            return mask;
+        }
         mask.feather.value = if self.soft { 0.48 } else { 0.035 };
         mask.source = MaskSource::Shape {
             shape: MaskShape::Circle,
@@ -41,14 +58,52 @@ pub(super) fn read(
     entries: &mut Vec<Placement>,
     audit: &mut Audit,
     asset: &mut impl FnMut(u64, &str) -> Option<Media>,
+    local: &mut dyn Resources,
 ) -> Result<(), String> {
     let aspect = frame.width.get() as f64 / frame.height.get() as f64;
     let mut cache = BTreeMap::new();
     for s in list(t, "scenes")? {
+        if s["clipEnabled"] != false && matches!(int(&s["sceneId"]), Some(604000600 | 604083079)) {
+            continue;
+        }
         let rec = audit.record(s, "scenes", "not-rendered");
         audit.records[rec]["material"] = s["sceneId"].clone();
         if s["clipEnabled"] == false {
             audit.records[rec]["status"] = json!("disabled");
+            continue;
+        }
+        if int(&s["sceneId"]) == Some(604049527) {
+            let (start, end) = span(s)?;
+            let mut look = Look {
+                label: Some("底部压暗".into()),
+                ..Default::default()
+            };
+            let depth = slider(s, "slider1", 0.12);
+            look.picture.opacity.value = slider(s, "slider3", 0.88);
+            look.aperture = Some(Aperture {
+                x: 0.,
+                y: 0.5 + aspect.min(1.) * 0.5 - depth,
+                diameter: 1.,
+                soft: true,
+                track: vec![],
+                bottom: Some(slider(s, "slider2", 0.38)),
+            });
+            let shape = ShapeStyle {
+                width: aspect,
+                height: 1.,
+                fill: Some(Color::BLACK),
+                ..Default::default()
+            };
+            entries.push(Placement {
+                record: rec,
+                group: Group::Scene,
+                layer: int(&s["layerIndex"]).unwrap_or(0),
+                start,
+                end,
+                content: Content::Shape(shape),
+                look,
+            });
+            audit.records[rec]["status"] = json!("bottom-shade");
             continue;
         }
         let soft = match int(&s["sceneId"]) {
@@ -128,8 +183,6 @@ pub(super) fn read(
         } else {
             if soft {
                 audit.warn("Focus matte missing; using a soft native mask")
-            } else {
-                audit.warn("Focus frame uses a native aperture without face tracking")
             }
             let shape = ShapeStyle {
                 width: source_aspect.min(aspect),
@@ -143,6 +196,8 @@ pub(super) fn read(
                 y: slider(s, "slider3", 0.5) - 0.5,
                 diameter: slider(s, "slider1", 0.75).max(0.05),
                 soft,
+                track: Vec::new(),
+                bottom: None,
             });
             let opacity = if soft { 0.52 } else { 0.85 };
             look.picture.opacity.value = opacity;
@@ -155,8 +210,49 @@ pub(super) fn read(
                     Key::linear(Tick::new(ms(end - start)?), 0.),
                 ];
             }
+            let matched = entries
+                .iter()
+                .find(|p| p.group == Group::Video && p.start <= start && end <= p.end);
+            let mut result = Content::Shape(shape);
             audit.records[rec]["status"] = json!("native-aperture");
-            Content::Shape(shape)
+            if !soft
+                && let Some(p) = matched
+                && let Content::Media(cut) = &p.content
+                && let Some(file) = doc.media.get(cut.media)
+                && file.kind == MediaKind::Video
+                && file.size.is_some()
+                && let TimeMap::Linear { src_in, speed } = cut.time
+                && speed == Speed::NORMAL
+            {
+                let from = src_in.get() / ms(1)? + start - p.start;
+                let mut clone = cut.clone();
+                clone.time = TimeMap::Linear {
+                    src_in: Tick::new(ms(from)?),
+                    speed,
+                };
+                result = Content::Media(clone);
+                look.sound.muted = true;
+                look.blur = true;
+                if let Some(mask) = &mut look.aperture {
+                    for (dt, x, y) in local.track(file, from, end - start) {
+                        if dt >= 0 && dt < end - start && x.is_finite() && y.is_finite() {
+                            let at = Tick::new(ms(dt)?);
+                            if mask.track.last().is_none_or(|k| k.0 < at) {
+                                mask.track
+                                    .push((at, x.clamp(0., 1.) - 0.5, y.clamp(0., 1.) - 0.5));
+                            }
+                        }
+                    }
+                    audit.records[rec]["faceSamples"] = json!(mask.track.len());
+                    if mask.track.is_empty() {
+                        audit.warn("No reliable face; blur uses saved centre");
+                    }
+                    audit.records[rec]["status"] = json!("masked-blur");
+                }
+            } else if !soft {
+                audit.warn("No single normal-speed source for focus; using a static aperture");
+            }
+            result
         };
         entries.push(Placement {
             record: rec,

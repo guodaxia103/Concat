@@ -81,6 +81,7 @@ impl Audit {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Group {
     Audio,
+    Canvas,
     Video,
     // Vignettes darken the footage, including the area behind a title.
     Scene,
@@ -88,6 +89,7 @@ enum Group {
     BehindTitle,
     Foreground,
     Sticker,
+    Card,
     Caption,
     Title,
 }
@@ -108,6 +110,8 @@ struct Look {
     sound: concat_doc::model::Sound,
     cut_in: Option<TickLen>,
     aperture: Option<overlays::Aperture>,
+    canvas: Option<u64>,
+    blur: bool,
     label: Option<String>,
 }
 
@@ -195,6 +199,17 @@ fn populate(
             item.masks
                 .push(concat_doc::model::Entry::Known(aperture.mask(id)));
         }
+        if p.look.blur {
+            use concat_doc::model::{Effect, Entry, Param};
+            for (name, key, value) in [
+                ("concat.gaussian-blur", "radius", 14.),
+                ("concat.exposure", "stops", -1.35),
+            ] {
+                let mut fx = Effect::new(draft.mint().map_err(|_| "Too many effects")?, name);
+                fx.params.insert(key.into(), Param::fixed(Some(value)));
+                item.effects.push(Entry::Known(fx));
+            }
+        }
         let id = draft.mint::<ItemId>().map_err(|_| "Too many items")?;
         draft
             .items
@@ -280,9 +295,42 @@ pub fn plan_with_fonts(
 /// Resolve known local asset frames by package ID and fixed relative filename.
 pub fn plan_with_assets(
     root: &Value,
+    probe: impl FnMut(&str) -> Option<Media>,
+    font: impl FnMut(&str) -> Option<(String, String)>,
+    asset: impl FnMut(u64, &str) -> Option<String>,
+) -> Result<Plan, String> {
+    plan_with_resources(root, probe, font, asset, &mut ())
+}
+
+/// Layout metadata from a local text package, in its design units.
+#[derive(Clone, Copy, Debug)]
+pub struct LineMetric {
+    /// Reference font size.
+    pub size: f64,
+    /// Centre of the editable rectangle.
+    pub center: [f64; 2],
+}
+
+/// Optional host services. Pure conversion and offline drafts can omit both.
+pub trait Resources {
+    /// Resolve a known local text package, without running its scripts.
+    fn lines(&mut self, _id: u64) -> Vec<LineMetric> {
+        Vec::new()
+    }
+    /// Samples as (relative ms, normalised x, normalised y) in the source frame.
+    fn track(&mut self, _media: &Media, _from: i64, _len: i64) -> Vec<(i64, f64, f64)> {
+        Vec::new()
+    }
+}
+impl Resources for () {}
+
+/// Convert a draft using optional local geometry and tracking.
+pub fn plan_with_resources(
+    root: &Value,
     mut probe: impl FnMut(&str) -> Option<Media>,
     mut font: impl FnMut(&str) -> Option<(String, String)>,
     mut asset: impl FnMut(u64, &str) -> Option<String>,
+    local: &mut dyn Resources,
 ) -> Result<Plan, String> {
     let DraftV2 {
         timeline: t,
@@ -314,7 +362,7 @@ pub fn plan_with_assets(
         },
     )?;
     let families = text::fonts(t, &mut doc, &mut font, &mut audit)?;
-    text::read(t, &frame, &mut entries, &mut audit, &families)?;
+    text::read(t, &frame, &mut entries, &mut audit, &families, local)?;
     overlays::read(
         t,
         &frame,
@@ -322,6 +370,7 @@ pub fn plan_with_assets(
         &mut entries,
         &mut audit,
         &mut |id, path| probe(&asset(id, path)?),
+        local,
     )?;
     for key in [
         "pips",
@@ -341,7 +390,7 @@ pub fn plan_with_assets(
     }
     let duration = entries.iter().map(|p| p.end).max().unwrap_or_default();
     populate(&mut doc, seq, entries, &mut audit)?;
-    let report = json!({"version":3,"schema":2,"timeline":3,"sourceCanvas":t["size"],"durationMs":duration,"fonts":families,
+    let report = json!({"version":4,"schema":2,"timeline":3,"sourceCanvas":t["size"],"durationMs":duration,"fonts":families,
         "frame":{"width":frame.width.get(),"height":frame.height.get(),"rateNum":frame.rate.num(),"rateDen":frame.rate.den()},
         "mediaCount":doc.media.len(),"itemCount":doc.items.len(),"laneCount":doc.lanes.len(),
         "warnings":audit.warnings,"objects":audit.records});

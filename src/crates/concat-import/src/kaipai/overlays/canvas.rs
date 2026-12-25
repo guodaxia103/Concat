@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Canvas packages and source-relative camera moves, independent of template ID.
+use super::*;
+use concat_doc::model::Key;
+
+pub(super) fn read(
+    frame: &Frame,
+    doc: &mut Document<Model>,
+    entries: &mut Vec<Placement>,
+    audit: &mut Audit,
+    asset: &mut impl FnMut(u64, &str) -> Option<Media>,
+) -> Result<(), String> {
+    let aspect = frame.width.get() as f64 / frame.height.get() as f64;
+    let mut cache = BTreeMap::new();
+    let mut layers = Vec::new();
+    for p in entries.iter().filter(|p| p.group == Group::Video) {
+        let Some(id) = p.look.canvas else { continue };
+        let source =
+            json!({"startTime":p.start,"endTime":p.end,"itemId":audit.records[p.record]["source"]});
+        let rec = audit.record(&source, "canvas", "not-rendered");
+        audit.records[rec]["material"] = json!(id);
+        if let std::collections::btree_map::Entry::Vacant(slot) = cache.entry(id) {
+            if doc.media.len() >= 4096 {
+                return Err("Too many media references".into());
+            }
+            let mut paths = ["mvar/res/169/169_00000.png", "mvar/res/916/916_00000.png"];
+            if aspect < 1. {
+                paths.swap(0, 1);
+            }
+            let media = paths.iter().find_map(|path| {
+                asset(id, path).filter(|m| m.kind == MediaKind::Image && m.size.is_some())
+            });
+            slot.insert(media.map(|m| still(doc, m)).transpose()?);
+        }
+        let Some(media) = cache[&id] else {
+            audit.warn("Missing local canvas texture");
+            continue;
+        };
+        let size = doc
+            .media
+            .get(media)
+            .and_then(|m| m.size)
+            .ok_or("Missing canvas dimensions")?;
+        let ratio = size.width.get() as f64 / size.height.get() as f64;
+        let mut look = Look {
+            label: Some("画布背景".into()),
+            ..Default::default()
+        };
+        look.picture.scale.value = (ratio / aspect).max(aspect / ratio).min(10.);
+        audit.records[rec]["status"] = json!("local-canvas");
+        layers.push(Placement {
+            record: rec,
+            group: Group::Canvas,
+            layer: 0,
+            start: p.start,
+            end: p.end,
+            content: Content::Media(MediaCut::whole(media)),
+            look,
+        });
+    }
+    entries.extend(layers);
+    Ok(())
+}
+
+// Sample in scene time, then rebase to each cut's local time. A cut inside a
+// zoom or an extracted foreground must not restart the animation.
+pub(super) fn motion(
+    t: &Value,
+    entries: &mut [Placement],
+    audit: &mut Audit,
+) -> Result<(), String> {
+    let mut moves = Vec::new();
+    for s in list(t, "scenes")? {
+        if s["clipEnabled"] == false || !matches!(int(&s["sceneId"]), Some(604000600 | 604083079)) {
+            continue;
+        }
+        let (a, b) = span(s)?;
+        let rec = audit.record(s, "scenes", "not-rendered");
+        audit.records[rec]["material"] = s["sceneId"].clone();
+        moves.push((a, b, rec, int(&s["sceneId"]) == Some(604083079)));
+    }
+    if moves.is_empty() {
+        return Ok(());
+    }
+    moves.sort_unstable();
+    let mut count = 0;
+    for p in entries
+        .iter_mut()
+        .filter(|p| matches!(p.group, Group::Video | Group::Foreground))
+    {
+        let pic = &mut p.look.picture;
+        let mut scale = BTreeMap::new();
+        let mut offset = BTreeMap::new();
+        for &(a, b, rec, small) in &moves {
+            if a >= p.end {
+                break;
+            }
+            if b <= p.start {
+                continue;
+            }
+            count += 1;
+            if count > 100000 {
+                return Err("Too many camera windows".into());
+            }
+            let start = a.max(p.start);
+            let end = b.min(p.end);
+            let len = b - a;
+            let ramp = (len / 3).clamp(1, 360);
+            let mut points = vec![start, end];
+            if a > p.start {
+                points.push(a - 1);
+            }
+            if !small && b - start > 1 && b <= p.end {
+                points.push(b - 1);
+            }
+            for n in 0..=8 {
+                points.push(a + len * n / 8);
+                if small {
+                    points.extend([a + ramp * n / 8, b - ramp * n / 8]);
+                }
+            }
+            for time in points {
+                if time < p.start || time > p.end || (time != a - 1 && (time < start || time > end))
+                {
+                    continue;
+                }
+                let phase = if time < a || time >= b {
+                    0.
+                } else if small {
+                    ((time - a).min(b - time) as f64 / ramp as f64).min(1.)
+                } else {
+                    (time - a) as f64 / len as f64
+                };
+                let ease = if small {
+                    phase * phase * (3. - 2. * phase)
+                } else {
+                    shrink(phase)
+                };
+                let at = ms(time - p.start)?;
+                scale.insert(
+                    at,
+                    pic.scale.value * (1. - (if small { 0.78 } else { 0.15 }) * ease),
+                );
+                if small {
+                    offset.insert(at, pic.offset_y.value + 0.255 * ease);
+                }
+            }
+            if p.group == Group::Video {
+                let r = &mut audit.records[rec];
+                r["status"] = json!(if small {
+                    "picture-window"
+                } else {
+                    "scale-down"
+                });
+                if !r["appliedTo"].is_array() {
+                    r["appliedTo"] = json!([]);
+                }
+                if let Some(arr) = r["appliedTo"].as_array_mut() {
+                    arr.push(json!(p.record));
+                }
+            }
+        }
+        let keys = |map: BTreeMap<i64, f64>| {
+            map.into_iter()
+                .map(|(t, v)| Key::linear(Tick::new(t), v))
+                .collect()
+        };
+        if !scale.is_empty() {
+            pic.scale.keys = keys(scale);
+        }
+        if !offset.is_empty() {
+            pic.offset_y.keys = keys(offset);
+        }
+    }
+    audit.warn(
+        "Camera moves use editable scale and position curves; package borders are approximated",
+    );
+    Ok(())
+}
+
+// The zoom package declares a (0.66, 0, 0.34, 1) timing curve. Invert
+// the horizontal component before sampling the vertical component.
+fn shrink(phase: f64) -> f64 {
+    if phase == 0. || phase == 1. || phase == 0.5 {
+        return phase;
+    }
+    let (mut lo, mut hi) = (0., 1.);
+    for _ in 0..20 {
+        let u = (lo + hi) / 2.;
+        let x = u * u * u + 3. * u * (1. - u) * (0.66 * (1. - u) + 0.34 * u);
+        if x < phase {
+            lo = u;
+        } else {
+            hi = u;
+        }
+    }
+    let u = (lo + hi) / 2.;
+    u * u * (3. - 2. * u)
+}

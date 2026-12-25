@@ -71,6 +71,15 @@ pub(super) fn apply(
         if d > 0 {
             opening = d;
             let effect = match id {
+                610000016 | 610006519 | 610016503 | 610045832 => {
+                    let start = pic.offset_y.value + 0.046;
+                    enter(&mut pic.offset_y, d, start)?;
+                    enter(&mut pic.opacity, d, 0.)?;
+                    if id == 610045832 {
+                        enter(&mut pic.scale, d, 0.8)?;
+                    }
+                    "rise-approx"
+                }
                 610000001 | 610000004 | 610090873 => {
                     let s = if id == 610000004 { 1.65 } else { 0.72 };
                     enter(&mut pic.scale, d, s)?;

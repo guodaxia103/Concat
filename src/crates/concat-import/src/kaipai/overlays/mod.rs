@@ -4,6 +4,7 @@
 //! Only translate recognised data. No external effect code is evaluated.
 use super::*;
 use concat_doc::model::{Cutout, CutoutMode, MediaCut, Speed, Subject, TimeMap};
+mod canvas;
 mod scenes;
 pub(super) use scenes::Aperture;
 
@@ -14,10 +15,13 @@ pub(super) fn read(
     entries: &mut Vec<Placement>,
     audit: &mut Audit,
     asset: &mut impl FnMut(u64, &str) -> Option<Media>,
+    local: &mut dyn Resources,
 ) -> Result<(), String> {
     transitions(entries, audit)?;
+    canvas::read(frame, doc, entries, audit, asset)?;
     foreground(doc, entries, audit)?;
-    scenes::read(t, frame, doc, entries, audit, asset)?;
+    canvas::motion(t, entries, audit)?;
+    scenes::read(t, frame, doc, entries, audit, asset, local)?;
     stickers(t, frame, doc, entries, audit, asset)
 }
 
@@ -32,10 +36,11 @@ fn transitions(entries: &mut [Placement], audit: &mut Audit) -> Result<(), Strin
             {
                 let duration = ms_in.min(end - start).min(p.end - p.start);
                 p.look.cut_in = TickLen::new(ms(duration)?);
-                rec["transition"] = json!({"package":"concat.push","durationMs":duration,"atMs":end,"inferred":true});
-                audit.warn(
-                    "Left/right transition inferred from reference and duration; using native push",
-                );
+                let inferred = rec["transitionInferred"] == true;
+                rec["transition"] = json!({"package":"concat.push","durationMs":duration,"atMs":end,"inferred":inferred,"approximate":true});
+                if inferred {
+                    audit.warn("Left/right transition inferred from reference and duration; using native push");
+                }
             }
         }
         previous = Some((p.record, p.start, p.end));

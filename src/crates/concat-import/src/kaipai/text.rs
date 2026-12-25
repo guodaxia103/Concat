@@ -4,6 +4,7 @@
 //! the next title's onset: two or three phrases may be visible together.
 use super::*;
 use concat_doc::model::{Color, TimedWord, Title};
+mod layout;
 mod motion;
 mod style;
 #[cfg(test)]
@@ -102,6 +103,7 @@ pub(super) fn read(
     out: &mut Vec<Placement>,
     audit: &mut Audit,
     families: &BTreeMap<String, String>,
+    local: &mut dyn Resources,
 ) -> Result<(), String> {
     let all = list(t, "bubbles")?;
     let mut children = BTreeSet::new();
@@ -166,9 +168,15 @@ pub(super) fn read(
         audit.records[rec]["material"] = b["materialID"].clone();
         audit.records[rec]["formula"] = b["subtitleFormula"]["formulaID"].clone();
         audit.records[rec]["behindHuman"] = json!(b["isBehindHuman"] == true);
+        audit.records[rec]["autoPosition"] = json!(b["needAutoAjustPosition"] == true);
         audit.warn("Font metrics, glow and text motion are approximations.");
         audit.records[rec]["center"] = json!([z["relativeCenterX"], z["relativeCenterY"]]);
         audit.records[rec]["pieces"] = json!([]);
+        let lines = int(&b["materialID"])
+            .and_then(|id| u64::try_from(id).ok())
+            .map(|id| local.lines(id))
+            .unwrap_or_default();
+        audit.records[rec]["packageLines"] = json!(lines.len());
         for (row, (idx, p)) in parts.iter().enumerate() {
             if out.len() >= 100_000 {
                 return Err("Too many KaiPai pieces".into());
@@ -196,6 +204,7 @@ pub(super) fn read(
                 ..Title::default()
             };
             style::style(b, p, row, parts.len(), frame, &mut title, &mut look);
+            style::package(b, p, *idx, frame, &lines, &mut title, &mut look);
             style::highlights(p, &mut title, audit)?;
             let stages = motion::apply(b, p, &mut title, &mut look.picture, end - start, audit)?;
             if stages.as_array().is_some_and(|a| !a.is_empty()) {
@@ -211,6 +220,7 @@ pub(super) fn read(
                     (true, true) => Group::BehindCaption,
                     (true, false) => Group::BehindTitle,
                     (false, true) => Group::Caption,
+                    (false, false) if kind == 12 => Group::Card,
                     (false, false) => Group::Title,
                 },
                 layer: int(&b["layerIndex"]).unwrap_or(0),
@@ -221,5 +231,5 @@ pub(super) fn read(
             });
         }
     }
-    Ok(())
+    layout::arrange(out, audit)
 }

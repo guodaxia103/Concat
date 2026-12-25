@@ -310,3 +310,106 @@ fn scene_fallbacks_are_editable_masks_and_unknown_scenes_stay_out() {
     assert_eq!(result.report["objects"][4]["status"], "not-rendered");
     assert_eq!(result.report["objects"][5]["status"], "disabled");
 }
+
+#[test]
+fn canvas_chooses_orientation_and_camera_motion_crosses_the_cut() {
+    let mut v = fixture();
+    v["timeline"]["size"] = json!({"width":1080,"height":1920});
+    for clip in v["timeline"]["medias"].as_array_mut().unwrap() {
+        clip["edit"] = json!({"canvasItem":{"canvasType":4,"material":{"materialID":"613123456"}}});
+    }
+    v["timeline"]["scenes"] = json!([{"sceneId":"604000600","startTime":6873,"endTime":7873}]);
+    let mut probes = 0;
+    let result = plan_with_assets(
+        &v,
+        |path| {
+            path.ends_with(".png").then(|| Media {
+                path: path.into(),
+                name: "grid".into(),
+                kind: MediaKind::Image,
+                size: concat_doc::model::Size::new(1080, 1920),
+                ..Default::default()
+            })
+        },
+        |_| None,
+        |id, path| {
+            assert_eq!(id, 613123456);
+            assert_eq!(path, "mvar/res/916/916_00000.png");
+            probes += 1;
+            Some(path.into())
+        },
+    )
+    .unwrap();
+    assert_eq!(probes, 1);
+    assert_eq!(result.document.media.len(), 2);
+    let mut boundary = vec![];
+    for (_, i) in result.document.items.iter() {
+        for key in &i.picture.scale.keys {
+            if key.at.get() + i.start.get() == ms(7373).unwrap() {
+                boundary.push(key.value);
+            }
+        }
+    }
+    assert_eq!(boundary, vec![0.925, 0.925]);
+}
+
+#[test]
+fn tracked_aperture_blurs_only_a_muted_copy_in_source_time() {
+    struct Local;
+    impl Resources for Local {
+        fn track(&mut self, _: &Media, from: i64, len: i64) -> Vec<(i64, f64, f64)> {
+            assert_eq!((from, len), (7500, 520));
+            vec![
+                (0, 0.4, 0.35),
+                (100, 0.45, 0.35),
+                (100, 0., 0.),
+                (520, 0., 0.),
+            ]
+        }
+    }
+    let mut v = fixture();
+    v["timeline"]["scenes"] = json!([{"sceneId":"604000627","startTime":7500,"endTime":8020}]);
+    let p = plan_with_resources(
+        &v,
+        |path| {
+            Some(Media {
+                path: path.into(),
+                name: "source".into(),
+                kind: MediaKind::Video,
+                size: concat_doc::model::Size::new(1080, 1920),
+                ..Default::default()
+            })
+        },
+        |_| None,
+        |_, _| None,
+        &mut Local,
+    )
+    .unwrap();
+    let i = p
+        .document
+        .items
+        .iter()
+        .find(|(_, i)| !i.masks.is_empty())
+        .unwrap()
+        .1;
+    assert!(i.sound.muted);
+    assert_eq!(i.effects.len(), 2);
+    assert_eq!(p.report["objects"][2]["faceSamples"], 2);
+}
+
+#[test]
+fn only_explicit_auto_labels_reflow_and_disabled_transitions_stay_off() {
+    let mut v = fixture();
+    v["timeline"]["medias"][0]["transition"] =
+        json!({"clipEnabled":false,"subCategoryIDString":"603000300","eatDuration":1000});
+    let word = |auto: bool| {
+        json!({"type":1,"needAutoAjustPosition":auto,"startTime":0,"endTime":1000,
+        "bubbleFormula":{"relativeCenterX":0.2,"relativeCenterY":0.3,"textPieceFormulas":[{"text":"标题"}]}})
+    };
+    v["timeline"]["bubbles"] = json!([word(false), word(false), word(true)]);
+    let p = plan(&v, |_| None).unwrap();
+    let pos = |i: usize| p.report["objects"][i]["pieces"][0]["center"].clone();
+    assert_eq!(pos(2), pos(3));
+    assert_ne!(pos(2), pos(4));
+    assert!(p.document.items.iter().all(|(_, i)| i.cut_in.is_none()));
+}

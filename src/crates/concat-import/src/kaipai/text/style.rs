@@ -92,6 +92,159 @@ pub(super) fn style(
     }
 }
 
+// The saved single-line position is authoritative. Use the package's relative
+// line boxes only within a multi-line group; hidden pieces keep their indices.
+pub(super) fn package(
+    b: &Value,
+    p: &Value,
+    index: usize,
+    frame: &Frame,
+    lines: &[LineMetric],
+    title: &mut Title,
+    look: &mut Look,
+) {
+    let z = &b["bubbleFormula"];
+    let aspect = frame.width.get() as f64 / frame.height.get() as f64;
+    let zoom = num(&z["zoomScale"], 1.).clamp(0.1, 5.) * aspect.min(1.);
+    let id = int(&b["materialID"]).unwrap_or(0);
+    let vertical = p["isVertical"] == true;
+    let ratio = if vertical { 0.00091 } else { 0.00081 };
+    let mut size = title.font_size;
+    if let Some(line) = lines.get(index) {
+        if !matches!(
+            id,
+            605176156 | 605000997 | 605000998 | 605095077 | 605033451
+        ) {
+            size = (line.size * zoom * ratio).clamp(0.012, 0.22);
+            if lines.len() > 1 {
+                let anchor = |axis: usize| {
+                    lines.iter().map(|l| l.center[axis]).sum::<f64>() / lines.len() as f64
+                };
+                let dx = (line.center[0] - anchor(0)) * ratio * zoom / aspect;
+                let dy = (line.center[1] - anchor(1)) * ratio * zoom;
+                look.picture.offset_x.value += (dx).clamp(-0.12, 0.12);
+                look.picture.offset_y.value =
+                    num(&z["relativeCenterY"], 0.5) - 0.5 + dy.clamp(-0.27, 0.27);
+            }
+        }
+    }
+    if vertical {
+        let count = title
+            .content
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .count()
+            .max(1);
+        title.content = title
+            .content
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .map(|c| c.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        title.words.clear();
+        size = size.min(0.37 / count as f64);
+    }
+    if vertical && id == 605103380 {
+        size *= 0.84;
+        look.picture.offset_y.value -= 0.065;
+        title.plate = Some(if index == 0 {
+            Color {
+                r: 6,
+                g: 169,
+                b: 236,
+                a: 225,
+            }
+        } else {
+            Color {
+                r: 255,
+                g: 255,
+                b: 255,
+                a: 215,
+            }
+        });
+        title.plate_padding_x = size * 0.12;
+        title.plate_padding_y = size * 0.24;
+    }
+    if id == 605098554 && p["showTextColorBackground"] != true {
+        title.plate = Some(Color {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 90,
+        });
+        title.plate_padding_x = size * 0.32;
+        title.plate_padding_y = size * 0.25;
+    }
+    if id == 605188926 {
+        size = if index == 0 { 0.079 } else { 0.067 } * zoom;
+        look.picture.offset_y.value =
+            num(&z["relativeCenterY"], 0.5) - 0.5 + if index == 0 { -0.065 } else { 0.025 } * zoom;
+        look.picture.offset_x.value = num(&z["relativeCenterX"], 0.5) - 0.5
+            + if index == 0 {
+                0.
+            } else {
+                0.075 * zoom / aspect
+            };
+    }
+    if id == 605064237 || id == 605092472 {
+        if id == 605064237 {
+            size *= 0.86;
+        }
+        title.stroke_width = title.stroke_width.max(0.004);
+        if let Some((first, _)) = title.content.split_once('\n') {
+            let end = first.chars().count() as u32;
+            if end > 0
+                && p["isTextColorChangedByUser"] != true
+                && p["highlightTexts"].as_array().is_none_or(Vec::is_empty)
+            {
+                let fill = if id == 605064237 {
+                    "#20cdff"
+                } else {
+                    "#67edb8"
+                };
+                title.runs.push(TextRun {
+                    start: 0,
+                    end: if id == 605092472 { end.min(2) } else { end },
+                    color: color(&json!(fill)),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    if !matches!(
+        id,
+        605176156 | 605000997 | 605000998 | 605095077 | 605033451
+    ) {
+        let units = title
+            .content
+            .lines()
+            .map(|s| {
+                s.chars()
+                    .map(|c| if c.is_ascii() { 0.65 } else { 1. })
+                    .sum::<f64>()
+            })
+            .fold(1., f64::max);
+        let tracking = (num(&p["textWordSpacing"], 0.) / 1000.).clamp(-0.15, 0.3);
+        let units = (units + (units - 1.) * tracking).max(1.);
+        let x = look.picture.offset_x.value;
+        let free =
+            if int(&b["type"]) == Some(9) && int(&b["fixedPositionType"]).is_some_and(|v| v > 0) {
+                let edge = num(&b["fixedPosition"], 0.) - 0.5;
+                (x - edge).abs().max(0.03).min(0.49 - x.abs())
+            } else {
+                0.49 - x.abs()
+            };
+        title.font_size = size.min((2. * free.max(0.095) * aspect / units).max(0.012));
+        title.tracking = tracking * title.font_size;
+        let half = title.font_size * units / (2. * aspect);
+        let bound = (0.49 - half).max(0.);
+        if !matches!(int(&b["type"]), Some(9 | 4)) {
+            look.picture.offset_x.value = x.clamp(-bound, bound);
+        }
+    }
+}
+
 pub(super) fn highlights(p: &Value, title: &mut Title, audit: &mut Audit) -> Result<(), String> {
     let chars = title.content.chars().count();
     for mark in list(p, "highlightTexts")? {

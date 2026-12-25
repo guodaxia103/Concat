@@ -66,7 +66,14 @@ pub(super) fn masks(project: &Path, doc: &concat_doc::model::Model) -> Result<us
                     let Some(frame) = decoder.next_frame().map_err(|e| e.to_string())? else {
                         break;
                     };
-                    store.put(ms, &model.mask(&frame)?)?;
+                    let mut mask = model.mask(&frame)?;
+                    // Suppress low-confidence halos without cutting away the
+                    // partially transparent boundary around fine hair.
+                    for byte in mask.bytes_mut() {
+                        let x = ((*byte as f32 - 10.) / 235.).clamp(0., 1.);
+                        *byte = (255. * x * x * (3. - 2. * x)).round() as u8;
+                    }
+                    store.put(ms, &mask)?;
                     count += 1;
                 }
             }
