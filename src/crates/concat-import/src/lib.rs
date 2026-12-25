@@ -36,6 +36,7 @@
 
 mod build;
 mod clip;
+pub mod kaipai;
 mod look;
 mod media;
 mod read;

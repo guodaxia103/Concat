@@ -1,0 +1,291 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Read-only KaiPai desktop draft conversion. File I/O belongs to the host.
+//! All positions on the source timeline are milliseconds, never frame indices.
+
+mod media;
+#[cfg(test)]
+mod tests;
+mod text;
+
+use concat_doc::commands::{self, Command};
+use concat_doc::model::{
+    Content, Frame, Item, ItemId, LaneId, Media, MediaId, MediaKind, Model, SequenceId,
+};
+use concat_doc::{Document, Origin, Rate, Tick, TickDur, TickLen};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A checked, independent project. No file has been written yet.
+pub struct Plan {
+    /// Suggested project name, before collision handling.
+    pub name: String,
+    /// The same frame as the document's sequence.
+    pub frame: Frame,
+    /// Editable items, not a flattened preview.
+    pub document: Document<Model>,
+    /// Audit information containing no original task responses.
+    pub report: Value,
+}
+
+fn list<'a>(v: &'a Value, key: &str) -> Result<&'a [Value], String> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(&[]),
+        Some(Value::Array(a)) if a.len() <= 100_000 => Ok(a),
+        _ => Err(format!("Invalid or oversized {key}")),
+    }
+}
+fn num(v: &Value, default: f64) -> f64 {
+    v.as_f64()
+        .or_else(|| v.as_str()?.parse().ok())
+        .filter(|x| x.is_finite())
+        .unwrap_or(default)
+}
+fn int(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| v.as_str()?.parse().ok())
+}
+fn ms(n: i64) -> Result<i64, String> {
+    TickDur::from_millis(n)
+        .filter(|_| n >= 0)
+        .map(|x| x.get())
+        .ok_or_else(|| format!("Invalid time: {n} ms"))
+}
+fn span(v: &Value) -> Result<(i64, i64), String> {
+    let a = int(&v["startTime"]).ok_or("Missing startTime")?;
+    let b = int(&v["endTime"]).ok_or("Missing endTime")?;
+    if a < 0 || b <= a {
+        return Err(format!("Invalid interval [{a},{b})"));
+    }
+    ms(b)?;
+    Ok((a, b))
+}
+
+#[derive(Default)]
+struct Audit {
+    warnings: BTreeSet<String>,
+    records: Vec<Value>,
+}
+impl Audit {
+    fn warn(&mut self, message: &str) {
+        self.warnings.insert(message.to_owned());
+    }
+    fn record(&mut self, v: &Value, kind: &str, action: &str) -> usize {
+        let index = self.records.len();
+        self.records.push(json!({"kind":kind, "source":v["itemId"],"startMs":v["startTime"],"endMs":v["endTime"],"status":action,"items":[]}));
+        index
+    }
+}
+
+struct Placement {
+    record: usize,
+    // Bottom to top: sound, main picture, captions, decorative text.
+    group: u8,
+    layer: i64,
+    start: i64,
+    end: i64,
+    content: Content,
+    look: Look,
+}
+
+#[derive(Default)]
+struct Look {
+    picture: concat_doc::model::Picture,
+    sound: concat_doc::model::Sound,
+}
+
+fn command(doc: &mut Document<Model>, cmd: Command) -> Result<Option<concat_doc::AnyId>, String> {
+    let (next, result) = commands::made(doc, &cmd).map_err(|e| e.to_string())?;
+    *doc = next;
+    Ok(result.created)
+}
+
+fn populate(
+    doc: &mut Document<Model>,
+    seq: SequenceId,
+    mut placements: Vec<Placement>,
+    audit: &mut Audit,
+) -> Result<(), String> {
+    placements.sort_by_key(|p| (p.group, p.layer, p.start));
+    let mut ends: Vec<i64> = Vec::new();
+    let mut previous = None;
+    let mut first = 0;
+    let mut planned = Vec::with_capacity(placements.len());
+    for p in placements {
+        let group = (p.group, p.layer);
+        if previous != Some(group) {
+            first = ends.len();
+            previous = Some(group);
+        }
+        let slot = (first..ends.len())
+            .find(|&i| ends[i] <= p.start)
+            .unwrap_or(ends.len());
+        if slot == ends.len() {
+            if slot >= 512 {
+                return Err("Too many overlapping layers".into());
+            }
+            ends.push(0);
+        }
+        ends[slot] = p.end;
+        planned.push((slot, p));
+    }
+    let existing = doc.lanes.index().of(seq).count();
+    for _ in existing..ends.len() {
+        command(doc, Command::AddTrack { bottom: false })?;
+    }
+    let lanes: Vec<LaneId> = doc.lanes.index().of(seq).map(|(id, _)| id).collect();
+    // Register caption lanes before adding items. Restyling populated lanes
+    // would overwrite the individual positions and colours from the draft.
+    let caption_slots: BTreeSet<_> = planned
+        .iter()
+        .filter_map(|(slot, p)| (p.group == 2).then_some(*slot))
+        .collect();
+    for slot in caption_slots {
+        command(
+            doc,
+            Command::SetCaptionLook {
+                lane: lanes[slot],
+                look: Some(Default::default()),
+            },
+        )?;
+    }
+    let mut draft = doc.begin("Import KaiPai", Origin(0));
+    for (slot, p) in planned {
+        let start = Tick::new(ms(p.start)?);
+        let len = TickLen::new(ms(p.end - p.start)?).ok_or("Empty item")?;
+        let mut item = Item::new(lanes[slot], start, len, p.content);
+        item.name = match &item.content {
+            Content::Media(c) => doc.media.get(c.media).ok_or("Unknown media")?.name.clone(),
+            Content::Title(t) => t.content.lines().next().unwrap_or_default().to_string(),
+            _ => String::new(),
+        };
+        item.picture = p.look.picture;
+        item.sound = p.look.sound;
+        let id = draft.mint::<ItemId>().map_err(|_| "Too many items")?;
+        draft
+            .items
+            .insert(id, item)
+            .map_err(|e| format!("Insert failed: {e:?}"))?;
+        audit.records[p.record]["items"]
+            .as_array_mut()
+            .ok_or("Bad record")?
+            .push(json!({"id":id.to_string(),"lane":slot,"startMs":p.start,"endMs":p.end}));
+    }
+    *doc = draft
+        .commit()
+        .map_err(|e| format!("Invalid project: {e:?}"))?
+        .into_document();
+    Ok(())
+}
+
+// Keep the schema boundary separate from native document construction.
+// The leaf records are borrowed to avoid cloning large caption payloads.
+struct DraftV2<'a> {
+    timeline: &'a Value,
+    materials: &'a [Value],
+    name: String,
+    frame: Frame,
+}
+impl<'a> DraftV2<'a> {
+    fn read(root: &'a Value) -> Result<Self, String> {
+        let t = &root["timeline"];
+        if root["format"] != "actionstudio.kpfTimeline"
+            || root["type"] != "kpfTimelineDraft"
+            || int(&root["schemaVersion"]) != Some(2)
+            || int(&t["timelineVersion"]) != Some(3)
+        {
+            return Err("Unsupported KaiPai draft (expected schema 2, timeline 3)".into());
+        }
+        let name = root
+            .pointer("/app/draftName")
+            .and_then(Value::as_str)
+            .or_else(|| t["draftName"].as_str())
+            .unwrap_or("KaiPai")
+            .to_owned();
+        let dim = |k: &str| -> Result<std::num::NonZeroU32, String> {
+            let x = num(&t["size"][k], 0.);
+            if !(1.0..=16384.0).contains(&x) {
+                return Err(format!("Invalid canvas {k}"));
+            }
+            std::num::NonZeroU32::new((x / 2.).round() as u32 * 2).ok_or("Invalid canvas".into())
+        };
+        let frame = Frame {
+            width: dim("width")?,
+            height: dim("height")?,
+            ..Frame::hd()
+        };
+        let materials = list(&root["app"], "projectMaterials")?;
+        if materials.len() > 4096 {
+            return Err("Oversized KaiPai media library".into());
+        }
+        Ok(Self {
+            timeline: t,
+            materials,
+            name,
+            frame,
+        })
+    }
+}
+
+/// Convert a v2 draft. The caller supplies a local resolver for media metadata.
+/// A resolver failure leaves an offline file in the bin, with a warning.
+pub fn plan(root: &Value, probe: impl FnMut(&str) -> Option<Media>) -> Result<Plan, String> {
+    let DraftV2 {
+        timeline: t,
+        materials,
+        name,
+        mut frame,
+    } = DraftV2::read(root)?;
+    let mut audit = Audit::default();
+    let mut doc = Document::<Model>::new();
+    let seq: SequenceId = command(&mut doc, Command::AddTimeline)?
+        .and_then(|id| id.typed())
+        .ok_or("Missing sequence")?;
+    command(&mut doc, Command::SelectTimeline { sequence: seq })?;
+    let mut entries = Vec::new();
+    media::read(
+        t,
+        materials,
+        &mut doc,
+        &mut frame,
+        probe,
+        &mut entries,
+        &mut audit,
+    )?;
+    command(
+        &mut doc,
+        Command::SetTimelineVideo {
+            sequence: seq,
+            frame: frame.clone(),
+        },
+    )?;
+    text::read(t, &frame, &mut entries, &mut audit)?;
+    for key in [
+        "scenes",
+        "pips",
+        "imageMattingPips",
+        "arStickers",
+        "mosaics",
+        "replaceMusics",
+    ] {
+        for v in list(t, key)? {
+            let id = audit.record(v, key, "not-rendered");
+            audit.records[id]["material"] = json!(v.get("sceneId").or(v.get("materialID")));
+            audit.warn(&format!("Not rendered in P1: {key}"));
+        }
+    }
+    if entries.is_empty() {
+        return Err("No supported visible or audible items".into());
+    }
+    let duration = entries.iter().map(|p| p.end).max().unwrap_or_default();
+    populate(&mut doc, seq, entries, &mut audit)?;
+    let report = json!({"version":1,"schema":2,"timeline":3,"sourceCanvas":t["size"],"durationMs":duration,
+        "frame":{"width":frame.width.get(),"height":frame.height.get(),"rateNum":frame.rate.num(),"rateDen":frame.rate.den()},
+        "mediaCount":doc.media.len(),"itemCount":doc.items.len(),"laneCount":doc.lanes.len(),
+        "warnings":audit.warnings,"objects":audit.records});
+    Ok(Plan {
+        name,
+        frame,
+        document: doc,
+        report,
+    })
+}

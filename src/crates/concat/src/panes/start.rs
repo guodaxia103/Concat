@@ -433,7 +433,11 @@ impl StartPane {
         }
         if let Some(folder) = paths
             .iter()
-            .find(|path| projects::is_project(path) || concat_host::capcut::is_draft(path))
+            .find(|path| {
+                projects::is_project(path)
+                    || concat_host::capcut::is_draft(path)
+                    || concat_host::kaipai::is_draft(path)
+            })
         {
             self.dropped.clear();
             self.composing = false;
@@ -546,6 +550,16 @@ impl StartPane {
         let path = folder.to_string_lossy().into_owned();
         if !projects::is_project(folder) && concat_host::capcut::is_draft(folder) {
             Self::import_capcut(folder, location, studio);
+            return;
+        }
+        if !projects::is_project(folder) && concat_host::kaipai::is_draft(folder) {
+            let result = concat_host::kaipai::prepare(folder)
+                .and_then(|draft| draft.publish(location, None))
+                .and_then(|project| studio.open_project(project));
+            match result {
+                Ok(_) => studio.notify("开拍工程已导入，兼容性详情见 kaipai-import.json", false),
+                Err(error) => studio.notify(&error, true),
+            }
             return;
         }
         if !projects::is_project(folder) {
