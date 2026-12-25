@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
 
 import { I18n } from "../i18n.slint";
+import { KpSource, KpShelf } from "kaipai.slint";
 import { Theme, Fmt, Glyph, Icon, Payload, Tip, ThinScrollbar } from "../primitives/primitives.slint";
 import { Pane, PaneScroll } from "pane.slint";
 import { HairlineSplitter } from "splitter.slint";
@@ -1529,6 +1530,9 @@ component Empty inherits VerticalLayout {
 }
 
 export component MediaPane inherits Rectangle {
+    property <bool> kp-active;
+    property <bool> kp-supported: (root.tab >= 1 && root.tab <= 4) || root.tab == 6 || root.tab == 8 || root.tab == 9;
+    property <bool> kp-open: root.kp-supported && root.kp-active;
     /// Both navigation styles address the same pages. The id is stable even
     /// when a preset puts a page in a different place.
     in property <bool> task-rail;
@@ -1550,7 +1554,7 @@ export component MediaPane inherits Rectangle {
     // show the same list on demand rather than squeezing a third column in.
     property <bool> has-shelves: root.tab != 10
         && (!root.task-rail || (root.tab != 6 && root.tab != 9 && root.tab != 2));
-    property <bool> folded: root.task-rail && root.has-shelves && root.page-w < 340px;
+    property <bool> folded: !root.kp-open && root.task-rail && root.has-shelves && root.page-w < 340px;
     property <bool> browse;
     changed folded => { root.browse = false; }
     /// The bin, already narrowed to `filter`. Filtering happens on the Rust
@@ -1590,7 +1594,7 @@ export component MediaPane inherits Rectangle {
     }
     /// The Captions page is up: Rust lists the clips with sound and the
     /// languages only while it is, as it does for the phone's sheet.
-    property <bool> showing-captions: root.tab == 9;
+    property <bool> showing-captions: root.tab == 9 && !root.kp-open;
     changed showing-captions => { root.captions-shown(self.showing-captions); }
     init => {
         if (root.showing-captions) { root.captions-shown(true); }
@@ -2002,7 +2006,9 @@ export component MediaPane inherits Rectangle {
         // hand for the reason the workspace is — the sidebar is a fixed column
         // and the rest is the remainder, and saying that directly is shorter
         // than a layout plus the stretch factors that would express it.
-        body := Rectangle {
+        if root.kp-supported: KpSource { active <=> root.kp-active; }
+        if root.kp-open: KpShelf { page: root.tab; vertical-stretch: 1; }
+        if !root.kp-open: Rectangle {
             vertical-stretch: 1;
 
             // The divider is the grab handle, exactly as it is between the

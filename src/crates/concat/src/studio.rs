@@ -77,6 +77,7 @@ mod edit;
 mod gestures;
 mod inspector;
 mod keyboard;
+pub(crate) mod kaipai;
 mod keyframes;
 mod menus;
 #[cfg(test)]

@@ -96,6 +96,20 @@ python -B scripts/kaipai/catalog.py "$projects" "$projects/开拍素材库 · P4
 
 当前账号实测只有 SKM0011 的 /parameter/material_id 提供远端候选，返回编号、名称和预览。SKM0009 为视频处理任务。若将来开放素材包导出，需要独立校验文件类型、版本、资源依赖及可用范围，再把包交给本地转换器。不要把算法任务编号或封面地址用作包下载地址。
 
+## P5 原生素材面板
+
+参见[本地同步与一键包装设计](kaipai-packaging.md)。桌面端无需运行 Python，只有主动切到开拍来源才会启动本地扫描。界面接线只经过 `lib.rs`、`studio.rs`、`app.slint` 和 `media-pane.slint`。解析、扫描和受控预览在 `concat-host/src/kaipai/library*`，编辑逻辑和中英文资源位于 `concat/src/studio/kaipai/`。与原生文字卡片共用标题样式映射。运行时只保留当前窗口的索引，重新同步用新结果替换旧结果。
+
+自动测试从 src 运行。最后一条是本机验收，要求开拍缓存、P4 导入样本和系统视频目录下的 `Concat/P4 · 轻透雅粉`，只对临时内存文档做命令和序列化往返。
+
+```powershell
+cargo test --locked -p concat-host --lib kaipai
+cargo test --locked -p concat --lib
+cargo test --locked -p concat --lib studio::kaipai::tests::installed_assets_round_trip -- --ignored --nocapture
+```
+
+手工验收使用工程副本。选模板、开拍、换装，预览并应用两个不同 STM，切回第一个，检查原文、时间、位置与轨道数量。撤销一次应还原上次效果。样例、贴纸和文字走插入路径，另测一次撤销。仅封面无应用按钮。切回 Concat 时原生功能仍然可用。
+
 ## 回归与复现
 
 在配置好 Concat 原生构建环境后从 `src` 执行。无目标路径仅向标准输出打印 JSON。指定目标父目录会创建真实工程。

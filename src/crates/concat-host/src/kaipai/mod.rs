@@ -11,6 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 mod fonts;
+pub mod library;
 mod resources;
 #[cfg(test)]
 mod tests;

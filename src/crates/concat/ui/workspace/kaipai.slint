@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+import { I18n } from "../i18n.slint";
+import { Theme } from "../theme/theme.slint";
+import { PaneScroll } from "pane.slint";
+import { MotionPose } from "../inspector/motion-picker.slint";
+
+export struct KpCard {
+    frames: [MotionPose],
+    key: int, name: string, detail: string, cover: image, has-image: bool, enabled: bool,
+}
+export struct KpSection { kind: string, label: string, cards: [KpCard] }
+export struct KpPage { sections: [KpSection] }
+
+export global KaiPai {
+    pure callback translate(string, string) -> string;
+    public pure function tr(key: string) -> string { return KaiPai.translate(I18n.lang, key); }
+    in-out property <[KpPage]> pages;
+    in-out property <bool> busy;
+    in-out property <string> error;
+    callback sync();
+    callback choose(int, bool);
+}
+
+component Chip inherits Rectangle {
+    in property <string> label;
+    in property <bool> current;
+    in property <bool> disabled;
+    callback picked();
+    height: 28px;
+    border-radius: Theme.r;
+    background: root.current ? Theme.accent-soft : touch.has-hover && !root.disabled ? Theme.field-hover : Theme.field;
+    Text {
+        text: root.label;
+        color: root.disabled ? Theme.fg-dim : root.current ? Theme.accent : Theme.fg;
+        font-size: Theme.fs;
+        font-weight: root.current ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    touch := TouchArea {
+        enabled: !root.disabled;
+        mouse-cursor: pointer;
+        clicked => { root.picked(); }
+    }
+}
+
+export component KpSource inherits Rectangle {
+    in-out property <bool> active;
+    height: 40px;
+    HorizontalLayout {
+        padding: 6px;
+        spacing: 4px;
+        Chip { label: "Concat"; current: !root.active; picked => { root.active = false; } }
+        Chip {
+            label: KaiPai.tr("kaipai.source");
+            current: root.active;
+            picked => {
+                root.active = true;
+                if (!KaiPai.busy && KaiPai.pages.length == 0) { KaiPai.sync(); }
+            }
+        }
+        if root.active: Chip {
+            label: KaiPai.busy ? KaiPai.tr("kaipai.busy") : KaiPai.tr("kaipai.sync");
+            disabled: KaiPai.busy;
+            picked => { KaiPai.sync(); }
+        }
+    }
+}
+
+component Tile inherits Rectangle {
+    in property <KpCard> card;
+    in property <bool> audio;
+    in-out property <int> selected;
+    property <bool> open: root.selected == root.card.key;
+    property <int> frame;
+    property <bool> playing: root.open && root.card.frames.length > 0;
+    property <MotionPose> pose: root.card.frames[root.frame];
+    changed open => { root.frame = 0; }
+    Timer {
+        interval: 50ms;
+        running: root.playing;
+        triggered => { root.frame = root.frame + 1 >= root.card.frames.length ? 0 : root.frame + 1; }
+    }
+    height: root.open && root.card.has-image ? Math.min(320px, root.width * 0.94) : 68px;
+    background: root.open ? Theme.accent-soft : hit.has-hover ? Theme.field-hover : Theme.field;
+    border-radius: Theme.r;
+    clip: true;
+    hit := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.selected = root.open ? -1 : root.card.key;
+            if (root.audio) { KaiPai.choose(root.card.key, false); }
+        }
+    }
+    if root.card.has-image: Rectangle {
+        clip: true;
+        x: 5px; y: 5px;
+        width: root.open ? root.width - 10px : Math.min(90px, root.width * 0.36);
+        height: root.open ? root.height - 58px : root.height - 10px;
+        Image {
+            source: root.card.cover;
+            image-fit: contain;
+            width: parent.width * (root.playing ? Math.max(0, root.pose.scale * root.pose.sx) : 1);
+            height: parent.height * (root.playing ? Math.max(0, root.pose.scale * root.pose.sy) : 1);
+            x: (parent.width - self.width) / 2 + (root.playing ? root.pose.dx * parent.width : 0px);
+            y: (parent.height - self.height) / 2 + (root.playing ? root.pose.dy * parent.height : 0px);
+            transform-rotation: root.playing ? root.pose.rotation * 1deg : 0deg;
+            opacity: root.playing ? Math.max(0,Math.min(1,root.pose.opacity)) : 1;
+        }
+    }
+    HorizontalLayout {
+        x: !root.open && root.card.has-image ? Math.min(90px, root.width * 0.36) + 10px : 9px;
+        y: root.open && root.card.has-image ? root.height - 52px : 0px;
+        height: root.height - self.y;
+        width: root.width - self.x - 7px;
+        spacing: 4px;
+        VerticalLayout {
+            alignment: center;
+            spacing: 4px;
+            Text { text: root.card.name; font-size: Theme.fs; color: Theme.fg; overflow: elide; }
+            Text { text: root.card.detail; font-size: Theme.fs-sm; color: Theme.fg-muted; overflow: elide; }
+        }
+        if root.card.enabled: VerticalLayout {
+            alignment: center;
+            Chip {
+                width: 44px;
+                label: KaiPai.tr("kaipai.add");
+                current: true;
+                picked => { KaiPai.choose(root.card.key, true); }
+            }
+        }
+    }
+}
+
+export component KpShelf inherits Rectangle {
+    in property <int> page;
+    property <int> section: 0;
+    property <int> selected: -1;
+    property <[KpSection]> groups: KaiPai.pages.length > root.page ? KaiPai.pages[root.page].sections : [];
+    changed page => { root.section = 0; root.selected = -1; }
+    changed groups => { root.section = 0; root.selected = -1; }
+    clip: true;
+    VerticalLayout {
+        padding: 6px;
+        spacing: 6px;
+        if root.groups.length > 0: HorizontalLayout {
+            spacing: 4px;
+            for group[i] in root.groups: Chip {
+                label: group.label + (root.width < 205px && root.groups.length >= 3 ? "" : " " + group.cards.length);
+                current: root.section == i;
+                picked => { root.section = i; root.selected = -1; }
+            }
+        }
+        Text {
+            color: Theme.fg-muted;
+            font-size: Theme.fs-sm;
+            wrap: word-wrap;
+            text: KaiPai.error != "" ? KaiPai.tr(KaiPai.error)
+                : root.groups.length == 0 ? (KaiPai.busy ? KaiPai.tr("kaipai.busy") : KaiPai.tr("kaipai.empty"))
+                : root.page == 8 ? KaiPai.tr("kaipai.audioHint")
+                : root.page == 3 ? KaiPai.tr("kaipai.cutHint")
+                : root.page == 6 ? (root.groups[root.section].kind == "dress" ? KaiPai.tr("kaipai.dressHint") : root.groups[root.section].kind == "template" ? KaiPai.tr("kaipai.templateHint") : KaiPai.tr("kaipai.only"))
+                : root.page == 1 || root.page == 9 ? KaiPai.tr("kaipai.textHint") : KaiPai.tr("kaipai.insertHint");
+        }
+        for group[i] in root.groups: VerticalLayout {
+            vertical-stretch: root.section == i ? 1 : 0;
+            if root.section == i: PaneScroll {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    spacing: 5px;
+                    for card in group.cards: Tile { card: card; selected <=> root.selected; audio: root.page == 8; }
+                }
+            }
+        }
+        if root.groups.length == 0: Rectangle { vertical-stretch: 1; }
+    }
+}

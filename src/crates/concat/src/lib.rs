@@ -966,6 +966,11 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
 
     let editor = app.global::<Editor>();
 
+    let shelf = studio::kaipai::connect(&app);
+    app.global::<ui::KaiPai>().on_choose(on_window!(|state, key: i32, apply: bool| {
+        shelf.choose(&mut state, key, apply);
+    }));
+
     // ── the launch screen ──
     app.on_start_compose(on_window!(|state| {
         state.handle(Msg::Start(StartMsg::Compose));
