@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+use super::*;
+use concat_doc::model::WordMotionKind;
+
+fn sample() -> Value {
+    json!({"format":"actionstudio.kpfTimeline","type":"kpfTimelineDraft","schemaVersion":2,
+    "timeline":{"timelineVersion":3,"size":{"width":1920,"height":1080},
+    "bubbles":[{"type":9,"startTime":2000,"endTime":2900,"fixedPositionType":1,"fixedPosition":0.1,
+     "animation":{"openingAnimation":{"materialId":610000022,"duration":417}},
+     "bubbleFormula":{"relativeCenterX":0.21,"relativeCenterY":0.674,"textPieceFormulas":[
+         {"fontID":"101","text":"山海","textColor":"#ff92b0ff","highlightTexts":[{"start":1,"length":1,"textColor":"#f5f390"}]}]},
+     "subtitleFormula":{"splitSentence":{"showWordList":[
+         {"word":"山","showStartTime":2000,"showEndTime":2400},
+         {"word":"海","showStartTime":2400,"showEndTime":2900}]}}
+    }]}})
+}
+
+#[test]
+fn spoken_highlights_keep_unicode_ranges_and_relative_times() {
+    let result = plan_with_fonts(
+        &sample(),
+        |_| None,
+        |_| Some(("TestFont".into(), "test.ttf".into())),
+    )
+    .unwrap();
+    let doc = result.document;
+    let item = doc.items.iter().next().unwrap().1;
+    let Content::Title(t) = &item.content else {
+        panic!()
+    };
+    assert_eq!(t.font_family, "TestFont");
+    assert_eq!(t.color.r, 255);
+    assert_eq!(t.runs[0].start, 1);
+    assert_eq!(t.runs[0].end, 2);
+    assert_eq!(t.runs[0].color.unwrap().g, 243);
+    assert_eq!(t.words[1].start, 0.4);
+    assert!(t.words[1].keyword && !t.words[0].keyword);
+    let looks = t.word_looks.as_ref().unwrap();
+    assert_eq!(looks.upcoming.opacity, Some(0.));
+    assert_eq!(looks.motion.as_ref().unwrap().kind, WordMotionKind::Rise);
+    assert!((item.picture.offset_x.value + 0.29).abs() < 1e-6);
+    assert!((item.picture.offset_y.value - 0.174).abs() < 1e-6);
+}
+
+#[test]
+fn template_title_uses_two_distinct_boxes() {
+    let mut v = sample();
+    v["timeline"]["bubbles"][0] = json!({"type":6,"startTime":0,"endTime":3000,"materialID":605176156,
+        "bubbleFormula":{"relativeCenterX":0.5,"relativeCenterY":0.196,
+        "textPieceFormulas":[{"text":"第一行"},{"text":"第二行"}]}});
+    let result = plan(&v, |_| None).unwrap();
+    let pieces = &result.report["objects"][0]["pieces"];
+    let y = |i: usize| pieces[i]["center"][1].as_f64().unwrap();
+    assert!((y(0) - 0.079).abs() < 1e-6);
+    assert!((y(1) - 0.195).abs() < 1e-6);
+    assert!(pieces[0]["size"].as_f64().unwrap() > pieces[1]["size"].as_f64().unwrap());
+}
+
+#[test]
+fn bounded_motion_settles_at_original_anchor() {
+    for id in [
+        610076118, 610000001, 610000003, 610000004, 610056465, 610064519, 610053550,
+    ] {
+        let mut v = sample();
+        v["timeline"]["bubbles"][0]["animation"]["openingAnimation"] =
+            json!({"materialId":id,"duration":1200});
+        let result = plan(&v, |_| None).unwrap();
+        let item = result.document.items.iter().next().unwrap().1;
+        let pic = &item.picture;
+        let mut keyed = false;
+        for channel in [&pic.offset_x, &pic.offset_y, &pic.scale, &pic.opacity] {
+            if let Some(last) = channel.keys.last() {
+                keyed = true;
+                assert!(last.at.get() <= ms(900).unwrap());
+                assert_eq!(last.value, channel.value);
+                assert!(channel.keys.windows(2).all(|k| k[0].at < k[1].at));
+            }
+        }
+        assert!(keyed);
+    }
+}
+
+#[test]
+fn absent_alignment_falls_back_to_fade_and_no_fabricated_keywords() {
+    let mut v = sample();
+    let b = &mut v["timeline"]["bubbles"][0];
+    b["subtitleFormula"] = Value::Null;
+    b["bubbleFormula"]["textPieceFormulas"][0]["highlightTexts"] = json!([]);
+    let result = plan(&v, |_| None).unwrap();
+    let item = result.document.items.iter().next().unwrap().1;
+    let Content::Title(title) = &item.content else {
+        panic!()
+    };
+    assert!(title.runs.is_empty() && title.words.is_empty() && title.word_looks.is_none());
+    assert_eq!(item.picture.opacity.keys.len(), 2);
+}

@@ -229,6 +229,16 @@ impl<'a> DraftV2<'a> {
 /// Convert a v2 draft. The caller supplies a local resolver for media metadata.
 /// A resolver failure leaves an offline file in the bin, with a warning.
 pub fn plan(root: &Value, probe: impl FnMut(&str) -> Option<Media>) -> Result<Plan, String> {
+    plan_with_fonts(root, probe, |_| None)
+}
+
+/// Resolve each local font ID at most once. The host returns its real family
+/// name and path. Without a package, the document keeps a system fallback.
+pub fn plan_with_fonts(
+    root: &Value,
+    probe: impl FnMut(&str) -> Option<Media>,
+    mut font: impl FnMut(&str) -> Option<(String, String)>,
+) -> Result<Plan, String> {
     let DraftV2 {
         timeline: t,
         materials,
@@ -258,7 +268,8 @@ pub fn plan(root: &Value, probe: impl FnMut(&str) -> Option<Media>) -> Result<Pl
             frame: frame.clone(),
         },
     )?;
-    text::read(t, &frame, &mut entries, &mut audit)?;
+    let families = text::fonts(t, &mut doc, &mut font, &mut audit)?;
+    text::read(t, &frame, &mut entries, &mut audit, &families)?;
     for key in [
         "scenes",
         "pips",
@@ -270,7 +281,7 @@ pub fn plan(root: &Value, probe: impl FnMut(&str) -> Option<Media>) -> Result<Pl
         for v in list(t, key)? {
             let id = audit.record(v, key, "not-rendered");
             audit.records[id]["material"] = json!(v.get("sceneId").or(v.get("materialID")));
-            audit.warn(&format!("Not rendered in P1: {key}"));
+            audit.warn(&format!("Not rendered: {key}"));
         }
     }
     if entries.is_empty() {
@@ -278,7 +289,7 @@ pub fn plan(root: &Value, probe: impl FnMut(&str) -> Option<Media>) -> Result<Pl
     }
     let duration = entries.iter().map(|p| p.end).max().unwrap_or_default();
     populate(&mut doc, seq, entries, &mut audit)?;
-    let report = json!({"version":1,"schema":2,"timeline":3,"sourceCanvas":t["size"],"durationMs":duration,
+    let report = json!({"version":2,"schema":2,"timeline":3,"sourceCanvas":t["size"],"durationMs":duration,"fonts":families,
         "frame":{"width":frame.width.get(),"height":frame.height.get(),"rateNum":frame.rate.num(),"rateDen":frame.rate.den()},
         "mediaCount":doc.media.len(),"itemCount":doc.items.len(),"laneCount":doc.lanes.len(),
         "warnings":audit.warnings,"objects":audit.records});

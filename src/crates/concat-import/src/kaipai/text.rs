@@ -4,6 +4,49 @@
 //! the next title's onset: two or three phrases may be visible together.
 use super::*;
 use concat_doc::model::{Color, TimedWord, Title};
+mod motion;
+mod style;
+#[cfg(test)]
+mod tests;
+
+pub(super) fn fonts(
+    t: &Value,
+    doc: &mut Document<Model>,
+    resolve: &mut impl FnMut(&str) -> Option<(String, String)>,
+    audit: &mut Audit,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut seen = BTreeSet::new();
+    let mut families = BTreeMap::new();
+    for b in list(t, "bubbles")? {
+        if !visible(b) {
+            continue;
+        }
+        for p in pieces(b)? {
+            let Some(id) = p["fontID"].as_str().filter(|s| !s.is_empty() && *s != "0") else {
+                continue;
+            };
+            if !seen.insert(id) {
+                continue;
+            }
+            if seen.len() > 128 {
+                return Err("Too many fonts".into());
+            }
+            if let Some((family, path)) = resolve(id) {
+                command(
+                    doc,
+                    Command::AddFont {
+                        family: family.clone(),
+                        path,
+                    },
+                )?;
+                families.insert(id.to_owned(), family);
+            } else {
+                audit.warn("Missing local font, using system fallback");
+            }
+        }
+    }
+    Ok(families)
+}
 
 fn color(v: &Value) -> Option<Color> {
     let hex = v.as_str()?.strip_prefix('#')?;
@@ -58,6 +101,7 @@ pub(super) fn read(
     frame: &Frame,
     out: &mut Vec<Placement>,
     audit: &mut Audit,
+    families: &BTreeMap<String, String>,
 ) -> Result<(), String> {
     let all = list(t, "bubbles")?;
     let mut children = BTreeSet::new();
@@ -121,12 +165,9 @@ pub(super) fn read(
         if b["isBehindHuman"] == true {
             audit.warn("Behind-person text is placed in front");
         }
-        audit.warn("Text styles are approximate. Animation is not rendered.");
-        let zoom = num(&z["zoomScale"], 1.).clamp(0.1, 5.);
-        let aspect = frame.width.get() as f64 / frame.height.get() as f64;
-        // P1 fallback when the external art-font package has no native metrics.
-        let size =
-            ((if caption { 0.073 } else { 0.082 }) * zoom * aspect.min(1.)).clamp(0.015, 0.2);
+        audit.warn("Font metrics, glow and text motion are approximations.");
+        audit.records[rec]["center"] = json!([z["relativeCenterX"], z["relativeCenterY"]]);
+        audit.records[rec]["pieces"] = json!([]);
         for (row, (idx, p)) in parts.iter().enumerate() {
             if out.len() >= 100_000 {
                 return Err("Too many KaiPai pieces".into());
@@ -142,44 +183,27 @@ pub(super) fn read(
             if timed.is_none() && kind == 9 {
                 audit.warn("Some words lack matching timing. Kept static text.");
             }
-            let font = p["fontName"].as_str().unwrap_or_default();
-            let serif = font.contains("Song") || font.contains("Serif") || font.contains("FZQK");
             let mut look = Look::default();
-            let x = num(&z["relativeCenterX"], 0.5);
-            let y = num(&z["relativeCenterY"], 0.5);
-            let shift = (row as f64 - (parts.len() - 1) as f64 / 2.) * size * 1.48;
-            look.picture.offset_x.value = x - 0.5;
-            look.picture.offset_y.value = y - 0.5 + shift;
-            look.picture.opacity.value = num(&z["alpha"], 1.).clamp(0., 1.);
-            let max_chars = text
-                .lines()
-                .map(|line| line.chars().count())
-                .max()
-                .unwrap_or(1)
-                .max(1);
-            let fit = 1.88 * x.min(1. - x).max(0.12) * aspect / (max_chars as f64 * 1.38);
-            let title = Title {
+            let family = families
+                .get(p["fontID"].as_str().unwrap_or_default())
+                .map(String::as_str)
+                .unwrap_or("Microsoft YaHei");
+            let mut title = Title {
                 content: text.to_owned(),
                 words: timed.unwrap_or_default(),
-                font_family: if serif && !caption {
-                    "SimSun"
-                } else {
-                    "Microsoft YaHei"
-                }
-                .into(),
-                font_size: size.min(fit.max(0.012)),
-                color: color(&p["textColor"])
-                    .or_else(|| color(&p["textOriginColor"]))
-                    .unwrap_or(Color::WHITE),
-                opacity: num(&p["textAlpha"], 1.).clamp(0., 1.),
-                stroke_width: if p["showStroke"] == true {
-                    0.003
-                } else {
-                    0.002
-                },
-                shadow: true,
+                font_family: family.to_owned(),
                 ..Title::default()
             };
+            style::style(b, p, row, parts.len(), frame, &mut title, &mut look);
+            style::highlights(p, &mut title, audit)?;
+            let stages = motion::apply(b, p, &mut title, &mut look.picture, end - start, audit)?;
+            if stages.as_array().is_some_and(|a| !a.is_empty()) {
+                audit.records[rec]["status"] = json!("editable-animated");
+            }
+            audit.records[rec]["pieces"].as_array_mut().ok_or("Missing text report")?.push(json!({
+                "index":idx,"family":family,"size":title.font_size,"words":title.words.len(),"highlights":title.runs.len(),
+                "center":[look.picture.offset_x.value+0.5,look.picture.offset_y.value+0.5],"motion":stages
+            }));
             out.push(Placement {
                 record: rec,
                 group: if caption { 2 } else { 3 },

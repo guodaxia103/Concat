@@ -10,6 +10,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
 };
+mod fonts;
 #[cfg(test)]
 mod tests;
 
@@ -213,18 +214,22 @@ pub fn prepare(folder: &Path) -> Result<Prepared, String> {
         serde_json::from_slice(&bytes).map_err(|e| format!("Invalid KaiPai draft: {e}"))?;
     let mut files = Vec::new();
     let mut rejected = false;
-    let mut plan = kaipai::plan(&root, |s| {
-        if !local(s) {
-            rejected = true;
-            return None;
-        }
-        let media = Path::new(s)
-            .is_file()
-            .then(|| crate::media::probe(s).ok())
-            .flatten();
-        files.push(json!({"name":Path::new(s).file_name().and_then(|n|n.to_str()),"online":media.is_some()}));
-        media.map(|m| m.to_new_media())
-    })?;
+    let mut plan = kaipai::plan_with_fonts(
+        &root,
+        |s| {
+            if !local(s) {
+                rejected = true;
+                return None;
+            }
+            let media = Path::new(s)
+                .is_file()
+                .then(|| crate::media::probe(s).ok())
+                .flatten();
+            files.push(json!({"name":Path::new(s).file_name().and_then(|n|n.to_str()),"online":media.is_some()}));
+            media.map(|m| m.to_new_media())
+        },
+        fonts::resolve,
+    )?;
     if rejected {
         return Err("Unsupported or non-local KaiPai media path".into());
     }
