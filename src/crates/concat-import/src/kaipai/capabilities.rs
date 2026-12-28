@@ -319,8 +319,8 @@ pub static BUILTIN_CAPABILITIES: &[Capability] = &[
         evidence: Evidence::Measured,
         fidelity: Fidelity::NativeApprox,
         fallback: Fallback::HardCut,
-        handler: "concat.transition.push",
-        note: "Native push transition with source duration; easing may differ.",
+        handler: "concat.transition.hard-cut",
+        note: "KaiPai FilterMix transition is preserved as an editable hard cut because native push changes the reference motion.",
     },
     Capability {
         package_id: 603093539,
@@ -607,7 +607,7 @@ mod tests {
         assert_eq!(value["material"], "603000300");
         assert_eq!(value["startMs"], 100);
         assert_eq!(value["endMs"], 350);
-        assert_eq!(value["handler"], "concat.transition.push");
+        assert_eq!(value["handler"], "concat.transition.hard-cut");
         assert_eq!(value["fidelity"], "native-approx");
         assert_eq!(value["evidence"], "measured");
     }

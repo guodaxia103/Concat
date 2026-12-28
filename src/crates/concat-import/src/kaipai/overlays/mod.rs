@@ -33,10 +33,23 @@ fn transitions(entries: &mut [Placement], audit: &mut Audit) -> Result<(), Strin
     for p in entries.iter_mut().filter(|p| p.group == Group::Video) {
         if let Some((index, start, end)) = previous {
             let rec = &mut audit.records[index];
-            if matches!(
-                rec["transitionRef"].as_str(),
-                Some("603000300" | "603000001")
-            ) && end == p.start
+            if rec["transitionRef"] == "603000300" && end == p.start {
+                // KaiPai's 603000300 package is a FilterMix shader transition
+                // ("左右切换"), not the same operation as Concat's native push.
+                // Mapping it to push produced a one-second pre-cut blur/slide
+                // that is absent in the reference export. Keep the cut
+                // editable and record the conservative fallback explicitly.
+                rec["transition"] = json!({
+                    "package":"concat.hard-cut",
+                    "durationMs":0,
+                    "atMs":end,
+                    "fallback":"hard-cut",
+                    "sourcePackage":"603000300",
+                    "reason":"KaiPai FilterMix transition has no equivalent native push semantics"
+                });
+                audit.warn("603000300 FilterMix transition kept as an editable hard cut");
+            } else if rec["transitionRef"] == "603000001"
+                && end == p.start
                 && let Some(ms_in) = int(&rec["transitionDurationMs"]).filter(|d| *d > 0)
             {
                 let duration = ms_in.min(end - start).min(p.end - p.start);

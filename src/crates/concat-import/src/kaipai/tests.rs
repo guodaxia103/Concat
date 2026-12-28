@@ -160,35 +160,13 @@ fn constant_speed_is_native_but_unmapped_retiming_is_rejected() {
 }
 
 #[test]
-fn native_transition_needs_a_positive_duration_and_an_adjacent_cut() {
+fn filter_mix_transition_falls_back_to_an_editable_hard_cut() {
     let mut v = fixture();
     v["timeline"]["medias"][0]["transition"] =
         json!({"subCategoryIDString":"603000300","eatDuration":1000});
     let result = plan(&v, |_| None).unwrap();
-    let incoming = result
-        .document
-        .items
-        .iter()
-        .find(|(_, i)| i.cut_in.is_some())
-        .unwrap()
-        .1;
-    assert_eq!(incoming.start.get(), ms(7373).unwrap());
-    assert_eq!(
-        incoming.cut_in.as_ref().unwrap().len.get(),
-        ms(1000).unwrap()
-    );
-    for (end, duration) in [(7373, 0), (7370, 1000)] {
-        v["timeline"]["medias"][0]["endTime"] = json!(end);
-        v["timeline"]["medias"][0]["transition"]["eatDuration"] = json!(duration);
-        let result = plan(&v, |_| None).unwrap();
-        assert!(
-            result
-                .document
-                .items
-                .iter()
-                .all(|(_, i)| i.cut_in.is_none())
-        );
-    }
+    assert!(result.document.items.iter().all(|(_, i)| i.cut_in.is_none()));
+    assert_eq!(result.report["objects"][0]["transition"]["fallback"], "hard-cut");
 }
 
 #[test]

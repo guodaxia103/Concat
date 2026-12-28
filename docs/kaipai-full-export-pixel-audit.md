@@ -114,3 +114,19 @@ P14 全片比较仍为 1,978 帧，最佳对齐为丢弃开拍前 3 帧。MAE �
 4. 保留当前 P9/P10 指标作为回归基线，字幕包围盒、关键帧时间和全帧统计必须一起复核。
 
 本报告使用的开拍文件来自本机当前草稿。素材文件、模板包和视频成片只作为本机审计证据，没有复制到仓库。
+
+## P15 剩余转场修正与复验
+
+P15 核对了开拍本地 `603000300` 包的 `configuration.plist` 和 `mvar/ar/configuration.plist`。该包是 1 秒 `FilterMix`“左右切换”，与 Concat 原生 `push` 的预切位移语义不同。此前的映射会在约 7.2 秒处产生开拍原片没有的强推入和模糊。适配器现在保留原始包 ID 和时长审计，落盘为可编辑的 `concat.hard-cut`，并只对本地配置和逐帧结果均支持的 `603000001` 继续使用 240ms 原生左移。
+
+字幕位置和 604000562 放大场景使用原始 `relativeCenterX/Y`、本地包曲线和三画幅边界测试复核。没有发现新的整体坐标翻转或场景曲线偏差，因此没有添加无证据的全局偏移。字幕字体栅格化、英文内容和部分开拍动画仍会造成像素差异，报告继续单独标记为近似。
+
+- Rust 开拍导入测试：32 passed，退出码 0。
+- Python 归档测试：5 passed，退出码 0。
+- 完整构建：`.codex/build-full.cmd` 成功，退出码 0。
+- 完整导出：`C:/Users/gsy/concat-sec0054-p15.mp4`，1,978 帧，1918×1080，30fps。
+- 逐帧统计：[full-sec0054-p15.json](F:/Project_AI/Concat/.concat-local/qa5/pixel-compare/full-sec0054-p15.json)。
+- 全片接触表：[full-sec0054-p15-contact.jpg](F:/Project_AI/Concat/.concat-local/qa5/pixel-compare/full-sec0054-p15-contact.jpg)。
+- 转场窗口接触表：[targeted-sec0054-p15-aligned.jpg](F:/Project_AI/Concat/.concat-local/qa5/pixel-compare/targeted-sec0054-p15-aligned.jpg)。
+
+P15 全片比较仍为 1,978 帧，最佳对齐为丢弃开拍前 3 帧。MAE 均值从 P14 的 `7.9175` 降到 `7.6342`，中位数 `6.5878`，P95 `14.6890`，RMSE 均值 `22.5143`，P95 `36.6552`，差异像素比例均值 `67.20%`。MAE 超过 16 的帧从 `64` 降到 `37`，超过 32 的帧从 `20` 降到 `12`。7.2 秒和 7.4 秒的错误运动已消除，字幕边界和 604000562 放大场景未回归。全片逐像素同款仍未通过，剩余差异主要来自字幕字形与内容、开拍 FilterMix/GLSL 转场和导出时基，不能宣称已逐像素同款。
