@@ -191,3 +191,11 @@ Python 归档测试覆盖了目录归档与恢复的基本不变量。
 - `.concat-local/qa5/Cargo.toml` 与当前源码 119×3 helper（从 `.concat-local/qa5` 工作目录执行）
 
 本报告生成时尚未执行提交和推送，本轮未调用付费 API。
+
+## P9/P10 追加复测（2026-12-28）
+
+在上游 `origin/main` 合并后，开拍适配器完成字幕基线、字形级 typewriter、场景曲线采样和转场审计修正。当前工作树的 `concat-import` 开拍测试为 31 passed，Python 归档测试为 5 passed。基于当前适配器重新生成 `qa-wide-SEC0054-p10/project.concat`，使用 headless MCP 导出后完成 1,978 帧全帧比较。
+
+P10 的 MAE 均值为 7.9166，P95 为 14.8810，RMSE 均值为 22.9578，P95 为 37.1472，最佳对齐仍为丢弃开拍前 3 帧。该结果比 P8 的 MAE 和 RMSE 均值略有下降，但接触表仍显示字幕逐帧动画、场景特效和高斯模糊转场存在可见差异，逐像素同款验收仍未通过。
+
+本轮 `cargo build --locked -p concat-mcp` 因本机缺少 `libclang.dll` 退出码 101，P10 成片由已有 headless MCP 二进制导出。当前代码回归有效，完整源码重编译和最终像素验收需在补齐 LLVM/FFmpeg/Whisper 开发依赖后复跑。
