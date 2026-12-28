@@ -35,9 +35,13 @@ pub(super) fn apply(entries: &mut [Placement], audit: &mut Audit) -> Result<(), 
         let mut radius = Param::fixed(Some(0.));
         let pic = &mut p.look.picture;
         let standalone = !pic.scale.is_keyed() && !pic.offset_x.is_keyed();
-        let mut point = |t: i64, strength: f64, x: f64| -> Result<(), String> {
+        // The package's Lottie snapshot uses a 156.1px Gaussian at the
+        // first incoming key, with the picture entering from -0.165 of the
+        // frame width and an 11 degree clockwise turn. Keep the same
+        // keyframe shape in Concat's editable native parameters.
+        let mut point = |t: i64, strength: f64, x: f64, rotation: f64| -> Result<(), String> {
             let at = Tick::new(ms(t)?);
-            radius.keys.push(Key::linear(at, strength * 14.));
+            radius.keys.push(Key::linear(at, strength * 156.1));
             // Do not replace a previously reconstructed camera move.
             if standalone {
                 pic.scale
@@ -46,23 +50,24 @@ pub(super) fn apply(entries: &mut [Placement], audit: &mut Audit) -> Result<(), 
                 pic.offset_x
                     .keys
                     .push(Key::linear(at, pic.offset_x.value + x));
+                pic.rotation.keys.push(Key::linear(at, rotation));
             }
             Ok(())
         };
         if incoming > 0 {
-            point(0, 1., -0.035)?;
-            point(incoming / 3, 0.65, 0.022)?;
-            point(2 * incoming / 3, 0.28, -0.008)?;
-            point(incoming, 0., 0.)?;
+            point(0, 1., -0.165, 11.)?;
+            point(incoming / 3, 0.65, -0.100, 7.)?;
+            point(2 * incoming / 3, 0.28, -0.040, 3.)?;
+            point(incoming, 0., 0., 0.)?;
         }
         if outgoing > 0 {
             let end = p.end - p.start;
             if end - outgoing > incoming {
-                point(end - outgoing, 0., 0.)?;
+                point(end - outgoing, 0., 0., 0.)?;
             }
-            point(end - 2 * outgoing / 3, 0.28, 0.008)?;
-            point(end - outgoing / 3, 0.65, -0.022)?;
-            point(end, 1., 0.035)?;
+            point(end - 2 * outgoing / 3, 0.28, -0.012, -2.7)?;
+            point(end - outgoing / 3, 0.65, -0.072, -5.3)?;
+            point(end, 1., -0.108, -8.)?;
         }
         p.look.shake = Some(radius);
     }

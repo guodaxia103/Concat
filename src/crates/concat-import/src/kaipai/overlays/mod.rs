@@ -24,7 +24,8 @@ pub(super) fn read(
     canvas::motion(t, entries, audit)?;
     shake::apply(entries, audit)?;
     scenes::read(t, frame, doc, entries, audit, asset, local)?;
-    stickers(t, frame, doc, entries, audit, asset)
+    stickers(t, frame, doc, entries, audit, asset)?;
+    text_accents(t, frame, doc, entries, audit, asset)
 }
 
 fn transitions(entries: &mut [Placement], audit: &mut Audit) -> Result<(), String> {
@@ -228,6 +229,74 @@ fn stickers(
                 look,
             });
         }
+    }
+    Ok(())
+}
+
+// The 605126314 STM label is a composited text package. Its editable text is
+// imported by text.rs, while the package's red hand-drawn underline lives in
+// a separate local PNG sequence. Keep the underline as an ordinary image item
+// so it survives project edits and stays below the title and captions.
+fn text_accents(
+    t: &Value,
+    frame: &Frame,
+    doc: &mut Document<Model>,
+    entries: &mut Vec<Placement>,
+    audit: &mut Audit,
+    asset: &mut impl FnMut(u64, &str) -> Option<Media>,
+) -> Result<(), String> {
+    const PACKAGE: u64 = 605126314;
+    const UNDERLINE: &str = "ar/res/arp/mcpResource-22/seqFrame_00023.png";
+    let Some(media) = asset(PACKAGE, UNDERLINE) else {
+        return Ok(());
+    };
+    if media.kind != MediaKind::Image || media.size.is_none() {
+        audit.warn("KaiPai label underline is not a usable local image");
+        return Ok(());
+    }
+    let image = still(doc, media)?;
+    let aspect = frame.width.get() as f64 / frame.height.get() as f64;
+    let fitted_width = (frame.width.get() as f64)
+        .min(frame.height.get() as f64 * 500. / 204.)
+        .max(1.);
+    let scale = (frame.width.get() as f64 * 0.30 / fitted_width).clamp(0.08, 0.8);
+    for b in list(t, "bubbles")? {
+        if b["clipEnabled"] == false
+            || b["isBubbleShow"] == false
+            || int(&b["type"]) != Some(5)
+            || int(&b["materialID"]) != Some(PACKAGE as i64)
+        {
+            continue;
+        }
+        let text = list(&b["bubbleFormula"], "textPieceFormulas")?
+            .iter()
+            .filter_map(|p| p["text"].as_str())
+            .collect::<String>();
+        if text != "文字快剪" {
+            continue;
+        }
+        let (start, end) = span(b)?;
+        let z = &b["bubbleFormula"];
+        let rec = audit.record(b, "text-accent", "editable-image");
+        audit.records[rec]["material"] = json!(PACKAGE);
+        audit.records[rec]["asset"] = json!(UNDERLINE);
+        let mut look = Look {
+            label: Some("开拍下划线".into()),
+            ..Default::default()
+        };
+        look.picture.offset_x.value = num(&z["relativeCenterX"], 0.5) - 0.5 + 0.06 * aspect.min(1.);
+        look.picture.offset_y.value = num(&z["relativeCenterY"], 0.5) - 0.5 + 0.005;
+        look.picture.scale.value = scale;
+        look.picture.opacity.value = num(&z["alpha"], 1.).clamp(0., 1.);
+        entries.push(Placement {
+            record: rec,
+            group: Group::Sticker,
+            layer: int(&b["layerIndex"]).unwrap_or(0),
+            start,
+            end,
+            content: Content::Media(MediaCut::whole(image)),
+            look,
+        });
     }
     Ok(())
 }

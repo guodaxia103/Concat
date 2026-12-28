@@ -265,8 +265,11 @@ fn rays_reuse_local_poses_and_stop_at_the_exact_end() {
         },
         |_| None,
         |id, path| {
-            assert_eq!(id, 606010088160);
-            Some(path.into())
+            if id == 606010088160 {
+                Some(path.into())
+            } else {
+                None
+            }
         },
     )
     .unwrap();
@@ -363,10 +366,13 @@ fn canvas_chooses_orientation_and_camera_motion_crosses_the_cut() {
         },
         |_| None,
         |id, path| {
-            assert_eq!(id, 613123456);
-            assert_eq!(path, "mvar/res/916/916_00000.png");
-            probes += 1;
-            Some(path.into())
+            if id == 613123456 {
+                assert_eq!(path, "mvar/res/916/916_00000.png");
+                probes += 1;
+                Some(path.into())
+            } else {
+                None
+            }
         },
     )
     .unwrap();
