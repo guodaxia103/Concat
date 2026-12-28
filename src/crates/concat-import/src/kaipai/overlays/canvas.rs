@@ -79,6 +79,8 @@ pub(super) fn motion(
         let (a, b) = span(s)?;
         let rec = audit.record(s, "scenes", "not-rendered");
         audit.records[rec]["material"] = s["sceneId"].clone();
+        audit.records[rec]["effectID"] = s["effectID"].clone();
+        audit.records[rec]["actionRange"] = s["actionRange"].clone();
         moves.push((a, b, rec, int(&s["sceneId"])));
     }
     if moves.is_empty() {
@@ -117,10 +119,15 @@ pub(super) fn motion(
             if !small && b - start > 1 && b <= p.end {
                 points.push(b - 1);
             }
-            for n in 0..=8 {
-                points.push(a + len * n / 8);
+            // The KaiPai scene is sampled on the render clock, rather than
+            // at only eight control points. This keeps the editable curve
+            // close to the source motion at 30fps and avoids visible kinks
+            // when a scene crosses a media cut.
+            let steps = ((len as f64 / 33.333_333).ceil() as i64).clamp(8, 240);
+            for n in 0..=steps {
+                points.push(a + len * n / steps);
                 if small {
-                    points.extend([a + ramp * n / 8, b - ramp * n / 8]);
+                    points.extend([a + ramp * n / steps, b - ramp * n / steps]);
                 }
             }
             for time in points {

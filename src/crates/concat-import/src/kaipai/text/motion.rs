@@ -54,6 +54,33 @@ fn animated_words(title: &mut Title, kind: WordMotionKind, duration: i64, hide: 
     });
 }
 
+/// KaiPai's STM typewriter package advances by glyphs while the saved ASR
+/// timing remains word-based. Concat's word painter can express the same
+/// cadence when each glyph is represented as a short timed word. Keep the
+/// original interval and split only its character span, so karaoke timing and
+/// the source sentence remain unchanged.
+fn split_glyph_words(title: &mut Title) {
+    let mut split = Vec::with_capacity(title.words.len());
+    for word in &title.words {
+        let count = word.to.saturating_sub(word.from).max(1);
+        let span = word.end - word.start;
+        for index in 0..count {
+            let from = word.from + index;
+            let to = from + 1;
+            let a = index as f64 / count as f64;
+            let b = (index + 1) as f64 / count as f64;
+            split.push(TimedWord {
+                start: word.start + span * a,
+                end: word.start + span * b,
+                from,
+                to,
+                keyword: word.keyword,
+            });
+        }
+    }
+    title.words = split;
+}
+
 /// Preserve actual speech times. In the absence of word times we use a
 /// whole-title transition rather than inventing alignment.
 pub(super) fn apply(
@@ -117,7 +144,7 @@ pub(super) fn apply(
                     enter(&mut pic.opacity, d, 0.)?;
                     "fold-approx"
                 }
-                610000022 | 610043523 | 610000010 | 610041387 | 610017353
+                610000022 | 610043523 | 610000010 | 610041387 | 610017353 | 610059016
                     if !title.words.is_empty() =>
                 {
                     let kind = match id {
@@ -125,8 +152,28 @@ pub(super) fn apply(
                         610017353 => WordMotionKind::Pop,
                         _ => WordMotionKind::Fade,
                     };
+                    // KaiPai's typewriter and particle STM packages reveal a
+                    // word in place, then settle the whole line. A short
+                    // picture fade keeps the first glyph from popping in one
+                    // frame while retaining the speech clock as the source of
+                    // truth for the following words.
+                    if id == 610000010 || id == 610059016 {
+                        let settle = d.min(220).max(1);
+                        enter(&mut pic.opacity, settle, 0.)?;
+                    }
+                    if id == 610000010 {
+                        split_glyph_words(title);
+                    }
                     animated_words(title, kind, d, id != 610017353);
-                    "spoken-words"
+                    if id == 610059016 {
+                        key(&mut pic.scale, 0, 0.985)?;
+                        key(&mut pic.scale, d.min(260), 1.0)?;
+                        "particle-spoken-words"
+                    } else if id == 610000010 {
+                        "typewriter-spoken-words"
+                    } else {
+                        "spoken-words"
+                    }
                 }
                 610000003 | 610000024 | 610000022 | 610043523 | 610000010 | 610041387
                 | 610017353 => {

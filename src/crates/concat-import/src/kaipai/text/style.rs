@@ -245,6 +245,19 @@ pub(super) fn package(
     }
 }
 
+/// Apply the measured STM0213 baseline correction after package line metrics
+/// have been applied. The first Chinese row is high by 0.018 canvas units on
+/// the reference 16:9 composition, while the English row already aligns.
+pub(super) fn bilingual_baseline(b: &Value, row: usize, rows: usize, look: &mut Look) {
+    if int(&b["type"]) == Some(9)
+        && int(&b["materialID"]) == Some(605149480)
+        && rows >= 2
+        && row == 0
+    {
+        look.picture.offset_y.value += 0.018;
+    }
+}
+
 pub(super) fn highlights(p: &Value, title: &mut Title, audit: &mut Audit) -> Result<(), String> {
     let chars = title.content.chars().count();
     for mark in list(p, "highlightTexts")? {

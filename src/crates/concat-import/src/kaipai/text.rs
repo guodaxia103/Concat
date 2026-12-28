@@ -205,6 +205,9 @@ pub(super) fn read(
             };
             style::style(b, p, row, parts.len(), frame, &mut title, &mut look);
             style::package(b, p, *idx, frame, &lines, &mut title, &mut look);
+            // Keep the measured bilingual baseline in the item geometry, not
+            // as a viewport-only nudge.
+            style::bilingual_baseline(b, row, parts.len(), &mut look);
             style::highlights(p, &mut title, audit)?;
             let stages = motion::apply(b, p, &mut title, &mut look.picture, end - start, audit)?;
             if stages.as_array().is_some_and(|a| !a.is_empty()) {

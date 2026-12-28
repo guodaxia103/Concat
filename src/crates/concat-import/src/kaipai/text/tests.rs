@@ -159,3 +159,56 @@ fn visible_type_nine_child_suppresses_covered_type_four_parent() {
     assert!(statuses.contains(&"parent-only"));
     assert!(statuses.contains(&"editable-static"));
 }
+
+#[test]
+fn stm0213_corrects_only_the_first_bilingual_row_baseline() {
+    let mut v = sample();
+    v["timeline"]["bubbles"][0]["materialID"] = json!(605149480);
+    v["timeline"]["bubbles"][0]["bubbleFormula"]["relativeCenterY"] = json!(0.7583333);
+    v["timeline"]["bubbles"][0]["bubbleFormula"]["textPieceFormulas"] = json!([
+        {"text":"大家好"},
+        {"text":"Hello everyone"}
+    ]);
+    v["timeline"]["bubbles"][0]["subtitleFormula"] = Value::Null;
+    let result = plan(&v, |_| None).unwrap();
+    let mut items: Vec<_> = result
+        .document
+        .items
+        .iter()
+        .filter_map(|(_, item)| matches!(item.content, Content::Title(_)).then_some(item))
+        .collect();
+    items.sort_by_key(|item| match &item.content {
+        Content::Title(title) if title.content == "大家好" => 0,
+        _ => 1,
+    });
+    assert_eq!(items.len(), 2);
+    let row_gap = 0.075 * 1.35;
+    assert!(
+        (items[0].picture.offset_y.value - (0.7583333 - 0.5 - row_gap / 2. + 0.018)).abs() < 1e-6
+    );
+    assert!((items[1].picture.offset_y.value - (0.7583333 - 0.5 + row_gap / 2.)).abs() < 1e-6);
+}
+
+#[test]
+fn typewriter_motion_splits_timed_words_into_glyphs() {
+    let mut v = sample();
+    v["timeline"]["bubbles"][0]["animation"]["openingAnimation"] =
+        json!({"materialId":610000010,"duration":200});
+    v["timeline"]["bubbles"][0]["bubbleFormula"]["textPieceFormulas"][0]["text"] = json!("hello");
+    v["timeline"]["bubbles"][0]["subtitleFormula"]["splitSentence"]["showWordList"] =
+        json!([{"word":"hello","showStartTime":2000,"showEndTime":2900}]);
+    let result = plan(&v, |_| None).unwrap();
+    let item = result.document.items.iter().next().unwrap().1;
+    let Content::Title(title) = &item.content else {
+        panic!("expected title")
+    };
+    assert_eq!(title.words.len(), 5);
+    assert_eq!(title.words[0].from, 0);
+    assert_eq!(title.words[4].to, 5);
+    assert!(
+        title
+            .words
+            .windows(2)
+            .all(|pair| pair[0].end <= pair[1].start)
+    );
+}

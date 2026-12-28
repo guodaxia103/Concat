@@ -32,14 +32,23 @@ fn transitions(entries: &mut [Placement], audit: &mut Audit) -> Result<(), Strin
     for p in entries.iter_mut().filter(|p| p.group == Group::Video) {
         if let Some((index, start, end)) = previous {
             let rec = &mut audit.records[index];
-            if rec["transitionRef"] == "603000300"
-                && end == p.start
+            if matches!(
+                rec["transitionRef"].as_str(),
+                Some("603000300" | "603000001")
+            ) && end == p.start
                 && let Some(ms_in) = int(&rec["transitionDurationMs"]).filter(|d| *d > 0)
             {
                 let duration = ms_in.min(end - start).min(p.end - p.start);
                 p.look.cut_in = TickLen::new(ms(duration)?);
                 let inferred = rec["transitionInferred"] == true;
-                rec["transition"] = json!({"package":"concat.push","durationMs":duration,"atMs":end,"inferred":inferred,"approximate":true});
+                rec["transition"] = json!({
+                    "package":"concat.push",
+                    "durationMs":duration,
+                    "atMs":end,
+                    "direction": if rec["transitionRef"] == "603000001" { "left" } else { "default" },
+                    "inferred":inferred,
+                    "approximate":true
+                });
                 if inferred {
                     audit.warn("Left/right transition inferred from reference and duration; using native push");
                 }
