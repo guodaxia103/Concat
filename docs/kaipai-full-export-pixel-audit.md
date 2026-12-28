@@ -2,7 +2,7 @@
 
 ## 结论
 
-本报告保留 P8 基线，并追加 P9/P10 修正后的复测结果。工程导入、字幕边界、镜头曲线和导出链路检查通过。像素对照显示主体画面和主要文案时序保持接近，字幕基线、逐字片头动画、场景特效和转场仍有可见差异，因此当前结论是“工程回归通过，逐像素同款验收未通过”。
+本报告保留 P8 基线，并追加 P9/P10/P13 修正后的复测结果。工程导入、字幕边界、镜头曲线和导出链路检查通过。P13 已补齐开拍字体解析，并校准 605126314「文字快剪」标签的红色衬线样式和尺寸。像素对照显示主体画面和主要文案时序保持接近，字幕逐字曲线、下划线素材、场景纹理和部分转场仍有可见差异，因此当前结论是“工程回归通过，逐像素同款验收未通过”。
 
 ## P9/P10 修正与复测
 
@@ -15,9 +15,22 @@
 - 当前适配器重新生成的工程：[qa-wide-SEC0054-p10](F:/Project_AI/Concat/.concat-local/qa5/qa-wide-SEC0054-p10/project.concat)。
 - 最新逐帧统计：[full-sec0054-p10.json](F:/Project_AI/Concat/.concat-local/qa5/pixel-compare/full-sec0054-p10.json)，[接触表](F:/Project_AI/Concat/.concat-local/qa5/pixel-compare/full-sec0054-p10-contact.jpg)，[转场接触表](F:/Project_AI/Concat/.concat-local/qa5/pixel-compare/transition-p10-contact.jpg)。
 
-P10 全帧结果为 `1978` 帧，最佳对齐仍为丢弃开拍前 `3` 帧。MAE 均值 `7.9166`，中位数 `6.6163`，P95 `14.8810`。RMSE 均值 `22.9578`，P95 `37.1472`。相对于 P8，MAE 均值下降约 `0.41%`，RMSE 均值下降约 `1.16%`。差异像素比例均值为 `67.64%`，说明编码、字体栅格化、贴图和转场仍然影响逐像素结果，不能据此宣称同款。
+P10 全帧结果为 `1978` 帧，最佳对齐仍为丢弃开拍前 `3` 帧。P10 的 MAE 均值 `7.9166`，中位数 `6.6163`，P95 `14.8810`。P13 使用补齐字体和标签样式的当前源码重编译二进制重新导出，MAE 均值 `7.9093`，中位数 `6.6201`，P95 `14.8687`，RMSE 均值 `22.9093`，P95 `37.1491`，差异像素比例均值 `67.55%`。相对于 P10，P13 的 MAE 均值下降约 `0.09%`，RMSE 均值下降约 `0.21%`。差异像素比例仍受编码、字幕栅格化、下划线贴图和转场实现影响，不能据此宣称同款。
 
-本次 P10 成片使用当前适配器生成的工程，并通过现有 headless MCP 渲染器完成导出。由于本机缺少 `libclang.dll`，`cargo build --locked -p concat-mcp` 退出码为 `101`，因此本次成片渲染器仍是已有二进制，不能作为“当前源码完整重编译”的证据。当前代码级回归和导入结果有效，最终像素验收应在补齐编译依赖并重编译 Concat 后再次执行。
+P13 成片使用当前适配器生成的工程，并通过补齐 LLVM 18.1.0、FFmpeg 9.0 shared 开发包和动态 Whisper/ggml 运行库后重新编译的 `concat-mcp` 完成导出。`cargo build --locked -p concat-mcp` 退出码为 `0`。MCP `export_wait` 返回 `state=done`，完整输出为 `C:/Users/gsy/concat-sec0054-p13.mp4`。进程结束时 headless MCP 提示桌面窗口未开启自动化服务，这是 MCP 进程收尾提示，不影响已完成的导出结果。
+
+## P13 工具链与回归证据
+
+- LLVM：`F:/toolchain/LLVM/bin/libclang.dll`，用于 `ffmpeg-sys-the-third` 和 Whisper 绑定生成。
+- FFmpeg：`F:/toolchain/ffmpeg-sdk2/include`、`lib`、`bin`，使用 MSVC shared 开发包。
+- Rust 开拍导入测试：32 passed，退出码 0。
+- Python 归档测试：5 passed，退出码 0。
+- Python 脚本编译：退出码 0。
+- 完整导出：`C:/Users/gsy/concat-sec0054-p13.mp4`，1,978 帧，1918×1080，30fps。
+- 逐帧统计：[full-sec0054-p13.json](F:/Project_AI/Concat/.concat-local/qa5/pixel-compare/full-sec0054-p13.json)。
+- 接触表：[full-sec0054-p13-contact.jpg](F:/Project_AI/Concat/.concat-local/qa5/pixel-compare/full-sec0054-p13-contact.jpg)。
+
+P13 通过工程导入、完整导出、字幕边界和回归测试验收。逐像素同款验收仍未通过，接触表中 7.2 秒、7.4 秒、45.6 秒和 61.6 秒附近仍能看到转场曲线和开拍下划线贴图的差异。
 
 ## 对照对象
 

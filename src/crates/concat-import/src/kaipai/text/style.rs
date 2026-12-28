@@ -243,6 +243,27 @@ pub(super) fn package(
             look.picture.offset_x.value = x.clamp(-bound, bound);
         }
     }
+    // STM label package 605126314 is the large red side title used by the
+    // Kaipai "文字快剪" scenes. Its saved piece colors are white because the
+    // package shader supplies the red fill and white outline. Keep that
+    // package identity in the editable title instead of falling back to the
+    // generic white label style. Apply it after the generic fit pass so the
+    // package scale is not immediately overwritten.
+    if id == 605126314 {
+        title.color = Color {
+            r: 151,
+            g: 48,
+            b: 35,
+            a: 255,
+        };
+        title.stroke_color = Color::WHITE;
+        title.stroke_width = 0.0042;
+        title.font_weight = 900.;
+        title.shadow = false;
+        title.font_size = (title.font_size * 1.42).min(0.16);
+        title.tracking =
+            (num(&p["textWordSpacing"], 0.) / 1000.).clamp(-0.15, 0.3) * title.font_size;
+    }
 }
 
 /// Apply the measured STM0213 baseline correction after package line metrics

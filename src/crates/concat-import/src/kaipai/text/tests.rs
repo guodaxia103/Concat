@@ -212,3 +212,41 @@ fn typewriter_motion_splits_timed_words_into_glyphs() {
             .all(|pair| pair[0].end <= pair[1].start)
     );
 }
+
+#[test]
+fn text_quick_cut_label_keeps_red_package_style() {
+    let mut v = sample();
+    v["timeline"]["bubbles"][0] = json!({
+        "type": 5,
+        "startTime": 0,
+        "endTime": 1200,
+        "materialID": 605126314,
+        "bubbleFormula": {
+            "relativeCenterX": 0.2,
+            "relativeCenterY": 0.45,
+            "textPieceFormulas": [{"fontID":"100100086","text":"文字快剪"}]
+        }
+    });
+    let result = plan_with_fonts(
+        &v,
+        |_| None,
+        |_| Some(("HYRuiYiSongW".into(), "test.ttf".into())),
+    )
+    .unwrap();
+    let item = result.document.items.iter().next().unwrap().1;
+    let Content::Title(title) = &item.content else {
+        panic!("expected label title")
+    };
+    assert_eq!(
+        title.color,
+        concat_doc::model::Color {
+            r: 151,
+            g: 48,
+            b: 35,
+            a: 255
+        }
+    );
+    assert_eq!(title.stroke_color, concat_doc::model::Color::WHITE);
+    assert!(title.font_size > 0.1);
+    assert!((item.picture.offset_x.value + 0.3).abs() < 1e-6);
+}
