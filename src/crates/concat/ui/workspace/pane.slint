@@ -123,8 +123,22 @@ export component PaneScroll inherits Rectangle {
     // The same bar the track stack uses, rather than a second hand-rolled one
     // a pixel narrower. This offset runs negative — the content is moved up to
     // scroll down — so it is flipped on the way in and back on the way out.
+    // Keep a single edge rule under the thumb. This makes the scroll lane
+    // readable in dense pages such as Captions, where the cards reach the
+    // bottom and a transparent gutter otherwise looks detached from the pane.
+    Rectangle {
+        x: root.width - 1px;
+        y: 0;
+        width: 1px;
+        height: root.height;
+        background: Theme.page;
+    }
+
     ThinScrollbar {
-        x: parent.width - self.width - 1px;
+        // Keep the gutter flush with the pane's right edge.  The category
+        // column has its own divider, so the previous one-pixel inset made
+        // the thumb read as if it belonged to the content beside the pane.
+        x: root.width - self.width;
         y: 0;
         height: root.height;
         viewport: root.height;

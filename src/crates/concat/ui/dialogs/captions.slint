@@ -49,20 +49,31 @@ export global CaptionStyles {
     callback picked(id: string);
 }
 
-/// A caption style's card: its picture, its name under it, and an accent
-/// ring while it is the one picked.
+/// A caption style's card, laid out like KaiPai's subtitle shelf. The preview
+/// stays on the left, the name and kind sit in the middle, and the action is
+/// kept at the right edge so every row has the same scan path.
 component CaptionStyleTile inherits Rectangle {
     in property <CaptionStyleCard> card;
     in property <bool> picked;
     callback clicked();
 
-    property <length> frame-h: self.width * 9 / 16;
-    height: self.frame-h + 24px;
+    property <length> preview-w: Math.min(136px, Math.max(96px, root.width * 0.28));
+    property <length> preview-h: Math.max(64px, root.height - 12px);
+    height: 92px;
+    border-radius: Theme.r;
+    border-width: root.picked ? 2px : 1px;
+    border-color: root.picked ? Theme.accent
+        : apply.has-hover ? Theme.line-strong : Theme.line;
+    background: root.picked ? Theme.accent-soft
+        : apply.has-hover ? Theme.field-hover : Theme.field;
+    clip: true;
+
+    animate background, border-color { duration: 100ms; }
 
     // Pointed at, the card says its line: a word each beat, each word
     // coming in as the style brings it, from the first word again after
     // the last.
-    property <bool> playing: touch.has-hover && root.card.frames.length > 0;
+    property <bool> playing: apply.has-hover && root.card.frames.length > 0;
     property <int> step;
     property <duration> since;
     changed playing => {
@@ -98,80 +109,114 @@ component CaptionStyleTile inherits Rectangle {
         : 0;
     property <float> shown: root.card.motion == "rise" || root.card.motion == "fade" ? root.ease-out(root.p) : 1;
 
-    frame := Rectangle {
-        y: 0;
-        height: root.frame-h;
-        border-radius: Theme.r;
-        clip: true;
-        background: #0c0c0e;
+    HorizontalLayout {
+        padding: 6px;
+        spacing: 10px;
 
-        Image {
-            width: parent.width;
-            height: parent.height;
-            source: root.playing ? root.now.base : root.card.preview;
-            image-fit: cover;
+        frame := Rectangle {
+            width: root.preview-w;
+            height: root.preview-h;
+            border-radius: Theme.r-sm;
+            clip: true;
+            background: #0c0c0e;
+
+            Image {
+                width: parent.width;
+                height: parent.height;
+                source: root.playing ? root.now.base : root.card.preview;
+                image-fit: contain;
+            }
+
+            // The spoken word, grown about its own centre and dropped as the
+            // style moves it.
+            if root.playing && root.now.moving: Image {
+                property <length> cx: (root.now.fx + root.now.fw / 2) * parent.width;
+                property <length> cy: (root.now.fy + root.now.fh / 2) * parent.height;
+                x: self.cx * (1 - root.grow);
+                y: self.cy * (1 - root.grow) + root.drop * root.now.fh * parent.height;
+                width: parent.width * root.grow;
+                height: parent.height * root.grow;
+                source: root.now.word;
+                image-fit: fill;
+                opacity: root.shown;
+            }
         }
 
-        // The spoken word, grown about its own centre and dropped as the
-        // style moves it.
-        if root.playing && root.now.moving: Image {
-            property <length> cx: (root.now.fx + root.now.fw / 2) * parent.width;
-            property <length> cy: (root.now.fy + root.now.fh / 2) * parent.height;
-            x: self.cx * (1 - root.grow);
-            y: self.cy * (1 - root.grow) + root.drop * root.now.fh * parent.height;
-            width: parent.width * root.grow;
-            height: parent.height * root.grow;
-            source: root.now.word;
-            image-fit: fill;
-            opacity: root.shown;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+
+            Text {
+                text: root.card.name;
+                color: root.picked ? Theme.fg : Theme.fg-muted;
+                font-size: Theme.fs;
+                font-weight: root.picked ? 600 : 400;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            Text {
+                text: root.card.motion == "" ? "静态 · \{root.card.id}"
+                    : "动画 · \{root.card.id}";
+                color: Theme.fg-dim;
+                font-size: Theme.fs-sm;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        Rectangle {
+            width: 58px;
+            height: 32px;
+            border-radius: Theme.r-sm;
+            background: Theme.accent-soft;
+
+            Text {
+                text: I18n.t("common.apply");
+                color: Theme.on-accent;
+                font-size: Theme.fs;
+                font-weight: Theme.weight-title;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
         }
     }
 
-    // The ring sits over the picture so the picture is never shrunk.
-    Rectangle {
+    // The whole row applies the style, including the visual action button.
+    // Keeping one hit target avoids a nested control stealing the preview's
+    // hover animation while preserving the KaiPai-style affordance.
+    apply := TouchArea {
+        x: 0;
         y: 0;
-        height: root.frame-h;
-        border-radius: Theme.r;
-        border-width: root.picked ? 2px : 1px;
-        border-color: root.picked ? Theme.accent : touch.has-hover ? Theme.fg-dim : Theme.line;
-        animate border-color { duration: 100ms; }
-    }
-
-    Text {
-        y: root.frame-h + 6px;
         width: parent.width;
-        text: root.card.name;
-        color: root.picked ? Theme.fg : Theme.fg-muted;
-        font-size: Theme.fs-sm;
-        font-weight: root.picked ? 600 : 400;
-        overflow: elide;
-    }
-
-    touch := TouchArea {
+        height: parent.height;
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
 }
 
-/// The caption styles as a grid of their cards, as many to a row as fit
-/// at a readable size.
+/// The caption styles as a KaiPai-style vertical shelf. One row per style
+/// gives the preview, name, metadata and action enough room at narrow widths.
 export component CaptionStyleGrid inherits Rectangle {
-    property <length> gap: 10px;
-    property <int> columns: Math.max(2, Math.floor((self.width + self.gap) / (104px + self.gap)));
-    property <length> tile-w: (self.width - (self.columns - 1) * self.gap) / self.columns;
-    property <length> tile-h: self.tile-w * 9 / 16 + 24px;
-    property <int> rows: Math.ceil(CaptionStyles.cards.length / self.columns);
+    property <length> gap: 8px;
+    property <length> tile-h: 92px;
 
     horizontal-stretch: 1;
-    height: self.rows * (self.tile-h + self.gap) - self.gap;
+    height: CaptionStyles.cards.length > 0
+        ? CaptionStyles.cards.length * (root.tile-h + root.gap) - root.gap : 0px;
 
-    for card[index] in CaptionStyles.cards: CaptionStyleTile {
-        x: Math.mod(index, root.columns) * (root.tile-w + root.gap);
-        y: Math.floor(index / root.columns) * (root.tile-h + root.gap);
-        width: root.tile-w;
-        card: card;
-        picked: card.id == CaptionStyles.picked-id;
-        clicked => { CaptionStyles.picked(card.id); }
+    VerticalLayout {
+        width: parent.width;
+        spacing: root.gap;
+
+        for card[index] in CaptionStyles.cards: CaptionStyleTile {
+            horizontal-stretch: 1;
+            height: root.tile-h;
+            card: card;
+            picked: card.id == CaptionStyles.picked-id;
+            clicked => { CaptionStyles.picked(card.id); }
+        }
     }
 }
 
