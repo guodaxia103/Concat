@@ -48,7 +48,10 @@ export component ThinScrollbar inherits Rectangle {
     visible: root.overflow > 0px;
 
     thumb := Rectangle {
-        x: 2px;
+        // Keep the visible thumb on the pane's outer edge. The 8px track
+        // remains the hit target, while the 4px mark matches KaiPai's
+        // right-edge scrollbar instead of appearing inset from the panel.
+        x: 4px;
         y: root.thumb-y;
         width: 4px;
         height: root.thumb-h;

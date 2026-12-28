@@ -264,7 +264,10 @@ component Gallery inherits Rectangle {
     VerticalLayout {
         spacing: 9px;
         if !root.saved-only && root.query == "" && KaiPai.categories.length > 1: Rectangle {
-            height: 34px;
+            // Match the category strip's visual weight to Kaipai. The old
+            // 34px strip left unused vertical room while rendering labels at
+            // the 12px body size, which made template types look undersized.
+            height: 42px;
             Rectangle {
                 width: parent.width;
                 height: 1px;
@@ -287,7 +290,7 @@ component Gallery inherits Rectangle {
                         visible: i >= root.first && i < root.first + root.visible-count;
                         caption := Text {
                             text: label;
-                            font-size: Theme.fs;
+                            font-size: Theme.fs-input;
                             color: root.tab == i || target.has-hover ? Theme.fg : Theme.fg-muted;
                             font-weight: root.tab == i ? 600 : 400;
                             horizontal-alignment: center;
@@ -368,7 +371,9 @@ component Gallery inherits Rectangle {
         }
     }
     if grid.content-height>grid.height: Rectangle {
-        x: parent.width - 4px; width: 3px; border-radius:1.5px;
+        // Gallery is the scroll viewport. Keep its thumb on the outer pane
+        // edge, as in Kaipai, instead of leaving a second right gutter.
+        x: parent.width - self.width; width: 3px; border-radius:1.5px;
         height: Math.max(22px,grid.height*grid.height/grid.content-height);
         y: grid.y + (-grid.content-y)*(grid.height - self.height)/Math.max(1px,grid.content-height - grid.height);
         background: Theme.line-strong;
@@ -385,6 +390,10 @@ component KpList inherits Rectangle {
     clip: true;
     VerticalLayout {
         padding: 6px;
+        // Keep the shared shelf scroller on the outer edge of the pane. The
+        // left inset gives the cards breathing room, while a right inset
+        // makes the KaiPai-style scrollbar visibly drift inward.
+        padding-right: 0px;
         spacing: 6px;
         if root.groups.length > 0: HorizontalLayout {
             spacing: 4px;
@@ -426,7 +435,14 @@ export component KpShelf inherits Rectangle {
     callback use-template(string);
     in property <int> page;
     VerticalLayout {
-        padding: 6px;
+        // The source chips already occupy the row above. Keep the category
+        // strip close to them instead of adding another empty top gutter.
+        padding-left: 6px;
+        // The gallery owns the right-edge scrollbar, so its viewport must not
+        // reserve another 6px beside that thumb.
+        padding-right: 0px;
+        padding-bottom: 6px;
+        padding-top: 0px;
         if root.page==6: Gallery {
             saved-only:root.saved-only;
             native-only: root.native-only;

@@ -387,7 +387,7 @@ export component TrackHeaders inherits Rectangle {
         // row would otherwise draw a thumb the length of the column, and a mark
         // that long stops reading as something you can take hold of.
         ThinScrollbar {
-            x: parent.width - self.width - 1px;
+            x: parent.width - self.width;
             y: root.ruler-height + 4px;
             height: Math.max(0px, root.height - root.ruler-height - 8px);
             viewport: self.height;
