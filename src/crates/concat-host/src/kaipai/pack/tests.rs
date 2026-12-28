@@ -233,3 +233,88 @@ fn invalid_codes_are_not_paths() {
         assert_eq!(err.to_string(), "Invalid template code");
     }
 }
+
+#[test]
+fn zero_scene_evidence_beats_sound_count_and_side_position() {
+    let p: Profile =
+        serde_json::from_str(r#"{"scenes":0,"behind":3,"roles":[{"x":0.2,"y":0.7,"count":35}]}"#)
+            .unwrap();
+    assert_eq!(p.layout(), 4);
+}
+
+#[test]
+fn placement_translates_stacked_lines_with_their_keys() {
+    let p: Profile = serde_json::from_str(r#"{"roles":[{"x":0.76,"y":0.58,"count":30}]}"#).unwrap();
+    let mut a = Item::new(
+        "t1".parse().unwrap(),
+        Tick::ZERO,
+        TickDur::from_millis(900).unwrap().to_len().unwrap(),
+        Content::Title(Title::default()),
+    );
+    a.picture.offset_y.value = 0.2;
+    a.picture.offset_y.keys.push(Key::linear(Tick::ZERO, 0.23));
+    let mut b = a.clone();
+    b.picture.offset_y.value = 0.3;
+    let cues = [("c1".parse().unwrap(), &a), ("c2".parse().unwrap(), &b)];
+    let placed = placement::positions(&cues, placement::Anchors::observed(&p), 1.78);
+    let y = &placed[0].1.item.picture.offset_y;
+    assert!((y.value - 0.03).abs() < 1e-6);
+    assert!((y.keys[0].value - 0.06).abs() < 1e-6);
+    assert!((placed[1].1.item.picture.offset_y.value - y.value - 0.10).abs() < 1e-6);
+    let portrait = placement::positions(&cues, placement::Anchors::observed(&p), 9. / 16.);
+    assert!(portrait[0].1.item.picture.offset_x.value <= 0.18);
+}
+
+#[test]
+fn narrower_canvas_compacts_only_separate_rows() {
+    let p: Profile = serde_json::from_str(r#"{"roles":[{"x":0.5,"y":0.7,"count":30}]}"#).unwrap();
+    let mut a = Item::new(
+        "t1".parse().unwrap(),
+        Tick::ZERO,
+        TickDur::from_millis(900).unwrap().to_len().unwrap(),
+        Content::Title(Title::default()),
+    );
+    a.picture.offset_x.value = -0.25;
+    let mut b = a.clone();
+    b.picture.offset_x.value = 0.25;
+    for (y, expected) in [(0.1, 0.16), (0., 0.5)] {
+        b.picture.offset_y.value = y;
+        let cues = [("c1".parse().unwrap(), &a), ("c2".parse().unwrap(), &b)];
+        let poses = placement::positions(&cues, placement::Anchors::observed(&p), 1.);
+        let dx = poses[1].1.item.picture.offset_x.value - poses[0].1.item.picture.offset_x.value;
+        assert!((dx - expected).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn progressive_lines_follow_speech_order_and_keep_the_shared_end() {
+    let p: Profile = serde_json::from_str(r#"{"roles":[{"x":0.49,"y":0.67,"count":10}]}"#).unwrap();
+    let make = |ms: i64, y: f64| {
+        let mut item = Item::new(
+            "t1".parse().unwrap(),
+            Tick::ZERO + TickDur::from_millis(ms).unwrap(),
+            TickDur::from_millis(2000 - ms).unwrap().to_len().unwrap(),
+            Content::Title(Title::default()),
+        );
+        item.picture.offset_y.value = y;
+        item
+    };
+    let (a, b, c) = (make(0, 0.12), make(550, 0.21), make(1160, 0.15));
+    let cues = [
+        ("c1".parse().unwrap(), &a),
+        ("c2".parse().unwrap(), &b),
+        ("c3".parse().unwrap(), &c),
+    ];
+    let poses = placement::positions(&cues, placement::Anchors::observed(&p), 9. / 16.);
+    assert!(
+        poses.windows(2).all(
+            |p| p[0].1.item.picture.offset_y.value + 0.065 < p[1].1.item.picture.offset_y.value
+        )
+    );
+    for ((_, original), (_, pose)) in cues.iter().zip(poses) {
+        assert_eq!(
+            (pose.item.start, pose.item.end()),
+            (original.start, original.end())
+        );
+    }
+}

@@ -71,13 +71,15 @@ pub(super) fn motion(
 ) -> Result<(), String> {
     let mut moves = Vec::new();
     for s in list(t, "scenes")? {
-        if s["clipEnabled"] == false || !matches!(int(&s["sceneId"]), Some(604000600 | 604083079)) {
+        if s["clipEnabled"] == false
+            || !matches!(int(&s["sceneId"]), Some(604000562 | 604000600 | 604083079))
+        {
             continue;
         }
         let (a, b) = span(s)?;
         let rec = audit.record(s, "scenes", "not-rendered");
         audit.records[rec]["material"] = s["sceneId"].clone();
-        moves.push((a, b, rec, int(&s["sceneId"]) == Some(604083079)));
+        moves.push((a, b, rec, int(&s["sceneId"])));
     }
     if moves.is_empty() {
         return Ok(());
@@ -91,7 +93,9 @@ pub(super) fn motion(
         let pic = &mut p.look.picture;
         let mut scale = BTreeMap::new();
         let mut offset = BTreeMap::new();
-        for &(a, b, rec, small) in &moves {
+        for &(a, b, rec, package) in &moves {
+            let small = package == Some(604083079);
+            let zoom = package == Some(604000562);
             if a >= p.end {
                 break;
             }
@@ -139,7 +143,15 @@ pub(super) fn motion(
                 let at = ms(time - p.start)?;
                 scale.insert(
                     at,
-                    pic.scale.value * (1. - (if small { 0.78 } else { 0.15 }) * ease),
+                    pic.scale.value
+                        * (1.
+                            + (if small {
+                                -0.78
+                            } else if zoom {
+                                0.25
+                            } else {
+                                -0.15
+                            }) * ease),
                 );
                 if small {
                     offset.insert(at, pic.offset_y.value + 0.255 * ease);
@@ -149,6 +161,8 @@ pub(super) fn motion(
                 let r = &mut audit.records[rec];
                 r["status"] = json!(if small {
                     "picture-window"
+                } else if zoom {
+                    "scale-up"
                 } else {
                     "scale-down"
                 });

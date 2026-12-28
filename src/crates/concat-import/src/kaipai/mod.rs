@@ -3,6 +3,7 @@
 //! Read-only KaiPai desktop draft conversion. File I/O belongs to the host.
 //! All positions on the source timeline are milliseconds, never frame indices.
 
+mod capabilities;
 mod media;
 mod overlays;
 #[cfg(test)]
@@ -72,9 +73,38 @@ impl Audit {
     }
     fn record(&mut self, v: &Value, kind: &str, action: &str) -> usize {
         let index = self.records.len();
-        self.records.push(json!({"kind":kind, "source":v["itemId"],"startMs":v["startTime"],"endMs":v["endTime"],"status":action,"items":[]}));
+        let mut record = json!({
+            "kind":kind,
+            "source":v["itemId"],
+            "startMs":v["startTime"],
+            "endMs":v["endTime"],
+            "status":action,
+            "items":[]
+        });
+        if let Some(package_id) = package_id(v) {
+            let resolution = capabilities::CapabilityRegistry::default().resolve(package_id);
+            record["capability"] = json!({
+                "packageId": package_id,
+                "kind": resolution.kind.as_str(),
+                "evidence": resolution.evidence.as_str(),
+                "fidelity": resolution.fidelity.as_str(),
+                "fallback": resolution.fallback.as_str(),
+                "handler": resolution.handler,
+                "known": resolution.known,
+            });
+            if !resolution.known {
+                self.warn("Unknown package capability kept unsupported");
+            }
+        }
+        self.records.push(record);
         index
     }
+}
+
+fn package_id(v: &Value) -> Option<u64> {
+    ["sceneId", "materialID", "materialId", "subCategoryIDString"]
+        .into_iter()
+        .find_map(|key| int(&v[key]).filter(|id| *id >= 0).map(|id| id as u64))
 }
 
 // Bottom to top. Keep decorative rays below the lettering they accent.
@@ -112,6 +142,7 @@ struct Look {
     aperture: Option<overlays::Aperture>,
     canvas: Option<u64>,
     blur: bool,
+    shake: Option<concat_doc::model::Param>,
     label: Option<String>,
 }
 
@@ -198,6 +229,15 @@ fn populate(
             let id = draft.mint().map_err(|_| "Too many masks")?;
             item.masks
                 .push(concat_doc::model::Entry::Known(aperture.mask(id)));
+        }
+        if let Some(radius) = p.look.shake {
+            use concat_doc::model::{Effect, Entry};
+            let mut fx = Effect::new(
+                draft.mint().map_err(|_| "Too many effects")?,
+                "concat.gaussian-blur",
+            );
+            fx.params.insert("radius".into(), radius);
+            item.effects.push(Entry::Known(fx));
         }
         if p.look.blur {
             use concat_doc::model::{Effect, Entry, Param};

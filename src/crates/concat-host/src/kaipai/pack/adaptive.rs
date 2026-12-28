@@ -81,7 +81,13 @@ pub(super) fn fit_caption(t: &mut Title, aspect: f64, item: &Item, height: f64) 
         .iter()
         .map(|k| k.value.abs())
         .fold(x.value.abs(), f64::max);
-    let width = (0.91 - 2. * offset).clamp(0.05, 0.87);
+    let scale = &item.picture.scale;
+    let peak = scale
+        .keys
+        .iter()
+        .map(|k| k.value.abs())
+        .fold(scale.value.abs().max(1.), f64::max);
+    let width = (0.91 - 2. * offset).clamp(0.05, 0.87) / peak;
     let before = t.font_size;
     fit(t, aspect, width);
     let y = &item.picture.offset_y;
@@ -92,7 +98,7 @@ pub(super) fn fit_caption(t: &mut Title, aspect: f64, item: &Item, height: f64) 
         .fold(y.value.abs(), f64::max);
     let vertical_limit = ((0.48 - edge) * 1.55).clamp(0.018, 0.16);
     let rows = t.content.lines().count().max(1) as f64;
-    t.font_size = t.font_size.min(height.min(vertical_limit) / rows);
+    t.font_size = t.font_size.min(height.min(vertical_limit) / (rows * peak));
     let ratio = t.font_size / before;
     t.tracking *= ratio;
     t.stroke_width *= ratio;
@@ -144,6 +150,47 @@ fn phrase(text: &str, limit: usize) -> String {
         .take(limit)
         .collect()
 }
+// Rebase reference keys to the target caption's content clock. A short
+// caption must settle before its end. Keep hand-keyed channels intact.
+fn transfer(sample: &Item, target: &mut Item) -> bool {
+    let mut copied = false;
+    for (src, dst) in [
+        (&sample.picture.scale, &mut target.picture.scale),
+        (&sample.picture.opacity, &mut target.picture.opacity),
+    ] {
+        if !src.is_keyed() || dst.is_keyed() || src.value <= 0. || dst.value != 1. {
+            continue;
+        }
+        let mut keys = Vec::new();
+        for key in &src.keys {
+            if key.at < sample.offset {
+                continue;
+            }
+            let phase =
+                (key.at - sample.offset).display_seconds() / sample.len.dur().display_seconds();
+            if !(0.0..=1.0).contains(&phase) {
+                continue;
+            }
+            let Some(delta) =
+                TickDur::from_display_seconds(phase * target.len.dur().display_seconds())
+            else {
+                continue;
+            };
+            let mut k = key.clone();
+            k.at = target.offset + delta;
+            if keys.last().is_some_and(|prev: &Key<f64>| prev.at >= k.at) {
+                continue;
+            }
+            keys.push(k);
+        }
+        if keys.len() >= 2 {
+            dst.keys = keys;
+            copied = true;
+        }
+    }
+    copied
+}
+
 fn motion(item: &mut Item, amount: f64) {
     if !item.picture.scale.is_keyed() {
         let at = item.offset;
@@ -273,7 +320,11 @@ pub(super) fn arrange(
     let mut headings = Vec::new();
     let mut next = 0.;
     let mut prev = 0.;
-    for ((id, item), height) in cues.iter().zip(line_limits(&cues)) {
+    let anchors = r
+        .anchors
+        .or_else(|| placement::Anchors::reference(&presets));
+    let poses = placement::positions(&cues, anchors, aspect);
+    for ((id, item), (_, position)) in cues.iter().zip(poses) {
         let t = title(item).ok_or("No words")?;
         let at = item.start.display_seconds();
         let count = t.content.chars().count();
@@ -293,7 +344,7 @@ pub(super) fn arrange(
             next = at + [8., 6., 11.][style];
         }
         prev = item.end().ok_or("Caption overflow")?.display_seconds();
-        let sample = presets
+        let (reference_item, sample) = presets
             .iter()
             .filter_map(|i| Some((i, title(i)?)))
             .min_by_key(|(i, s)| {
@@ -303,8 +354,7 @@ pub(super) fn arrange(
                     s.content.chars().count().abs_diff(count),
                 )
             })
-            .ok_or("Missing style")?
-            .1;
+            .ok_or("Missing style")?;
         let mut look = Title {
             content: t.content.clone(),
             words: t.words.clone(),
@@ -312,19 +362,22 @@ pub(super) fn arrange(
             ..sample.clone()
         };
         look.word_looks = None;
-        let mut pose = (*item).clone();
-        // Fit against the final anchor, not the editor's pre-placement centre.
-        if !pose.picture.offset_y.is_keyed() && pose.picture.offset_y.value.abs() < 0.001 {
-            pose.picture.offset_y.value = r.baseline.unwrap_or([0.235, 0.225, 0.185][style]);
+        // The chosen reference may already have been shrunk to fit its
+        // original line. Fit the replacement text afresh on narrow frames.
+        if aspect <= 1. && count <= 12 {
+            look.font_size = look.font_size.max(0.040);
         }
-        fit_caption(&mut look, aspect, &pose, height);
-        if strong || !look.words.is_empty() {
-            highlight(&mut look, accent)
+        let mut pose = position.item;
+        if !transfer(reference_item, &mut pose) && !pose.picture.opacity.is_keyed() {
+            motion(&mut pose, if strong { 0.82 } else { 0.94 });
+        }
+        fit_caption(&mut look, aspect, &pose, position.height);
+        if r.highlights != Some(0) && (strong || !look.words.is_empty()) {
+            highlight(&mut look, accent);
         }
         d.items.update(ids[id], |out| {
             out.content = Content::Title(look);
-            out.picture.offset_y = pose.picture.offset_y;
-            motion(out, if strong { 0.82 } else { 0.94 });
+            out.picture = pose.picture;
         })?;
     }
     if headings.is_empty()
@@ -407,38 +460,50 @@ pub(super) fn arrange(
         if m.kind == MediaKind::Audio {
             music = true
         }
-        if m.kind != MediaKind::Video
+        if r.scenes == Some(0)
+            || m.kind != MediaKind::Video
             || locked.contains(&item.lane)
             || item.picture.scale.is_keyed()
             || item.picture.scale.value != 1.0
         {
             continue;
         }
-        let Some(stop) = item.end() else { continue };
-        let mut keys = Vec::new();
-        for (at, _) in &headings {
-            if *at < item.start || *at >= stop {
-                continue;
-            }
-            let span = (stop - *at).display_seconds().min(2.4);
-            if span < 0.5 {
-                continue;
-            }
-            for (phase, scale) in [
-                (0., 1.),
-                (0.16, [1.09, 1.13, 0.82][style]),
-                (0.85, [1.09, 1.13, 0.82][style]),
-                (1., 1.),
-            ] {
-                let pos = item.offset
-                    + (*at - item.start)
-                    + TickDur::from_display_seconds(span * phase).ok_or("Motion")?;
-                keys.push(Key::linear(pos, scale));
-            }
-        }
+        let keys = camera(
+            item,
+            headings
+                .iter()
+                .take(r.scenes.unwrap_or(usize::MAX))
+                .map(|h| h.0),
+            [1.09, 1.13, 0.82][style],
+        )?;
         d.items.update(ids[&id], |i| {
             i.picture.scale.keys = keys;
         })?;
     }
     if !music { sound(d, r, seq, end) } else { Ok(0) }
+}
+
+pub(super) fn camera(
+    item: &Item,
+    starts: impl Iterator<Item = Tick>,
+    peak: f64,
+) -> Result<Vec<Key<f64>>> {
+    let stop = item.end().ok_or("Invalid clip duration")?;
+    let mut keys = Vec::new();
+    for at in starts {
+        if at < item.start || at >= stop {
+            continue;
+        }
+        let span = (stop - at).display_seconds().min(2.4);
+        if span < 0.5 {
+            continue;
+        }
+        for (phase, scale) in [(0., 1.), (0.16, peak), (0.85, peak), (1., 1.)] {
+            let pos = item.offset
+                + (at - item.start)
+                + TickDur::from_display_seconds(span * phase).ok_or("Motion")?;
+            keys.push(Key::linear(pos, scale));
+        }
+    }
+    Ok(keys)
 }

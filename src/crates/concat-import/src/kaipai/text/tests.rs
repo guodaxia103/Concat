@@ -94,3 +94,68 @@ fn absent_alignment_falls_back_to_fade_and_no_fabricated_keywords() {
     assert!(title.runs.is_empty() && title.words.is_empty() && title.word_looks.is_none());
     assert_eq!(item.picture.opacity.keys.len(), 2);
 }
+
+#[test]
+fn mismatched_show_word_list_falls_back_to_static_caption() {
+    let mut v = sample();
+    // The saved word units do not concatenate to the displayed text.  Import
+    // must keep the caption editable while avoiding incorrect per-word timing.
+    v["timeline"]["bubbles"][0]["subtitleFormula"]["splitSentence"]["showWordList"] = json!([
+        {"word":"山","showStartTime":2000,"showEndTime":2400},
+        {"word":"山","showStartTime":2400,"showEndTime":2900}
+    ]);
+    let result = plan(&v, |_| None).unwrap();
+    let item = result.document.items.iter().next().unwrap().1;
+    let Content::Title(title) = &item.content else {
+        panic!("expected caption title")
+    };
+    assert!(title.words.is_empty());
+    assert!(
+        result.report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning == "Some words lack matching timing. Kept static text.")
+    );
+}
+
+#[test]
+fn relative_center_is_converted_from_top_left_normalized_coordinates_on_three_aspects() {
+    for (width, height) in [(1920, 1080), (1080, 1920), (1080, 1080)] {
+        let mut v = sample();
+        v["timeline"]["size"] = json!({"width":width,"height":height});
+        let result = plan(&v, |_| None).unwrap();
+        let item = result.document.items.iter().next().unwrap().1;
+        // KaiPai stores the center from the top-left in [0,1]. Concat's
+        // Picture offset is center-origin, hence x/y minus one half.
+        assert!((item.picture.offset_x.value - (0.21 - 0.5)).abs() < 1e-6);
+        assert!((item.picture.offset_y.value - (0.674 - 0.5)).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn visible_type_nine_child_suppresses_covered_type_four_parent() {
+    let mut v = sample();
+    v["timeline"]["bubbles"] = json!([
+        {"itemId":"parent","type":4,"startTime":0,"endTime":900,
+         "bubbleFormula":{"textPieceFormulas":[{"text":"父句"}]}},
+        {"itemId":"child","type":9,"bubbleMapIDs":["parent"],"startTime":0,"endTime":900,
+         "bubbleFormula":{"textPieceFormulas":[{"text":"子句"}]}}
+    ]);
+    let result = plan(&v, |_| None).unwrap();
+    let titles = result
+        .document
+        .items
+        .iter()
+        .filter(|(_, item)| matches!(item.content, Content::Title(_)))
+        .count();
+    assert_eq!(titles, 1);
+    let statuses: Vec<_> = result.report["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|object| object["status"].as_str())
+        .collect();
+    assert!(statuses.contains(&"parent-only"));
+    assert!(statuses.contains(&"editable-static"));
+}

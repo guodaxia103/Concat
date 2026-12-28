@@ -12,6 +12,7 @@ use std::{
 
 mod adaptive;
 mod catalog;
+mod placement;
 pub use adaptive::fitted_captions;
 pub use catalog::{Palette, Profile};
 #[cfg(test)]
@@ -25,7 +26,7 @@ pub const STYLES: [(&str, &str, &str); 6] = [
     ("SEC0134", "专业绿", "P4 · 专业绿 AI 画中画"),
     ("SEC0129", "极简绿", "P4 · 原稿 SEC0129"),
     ("SEC0140", "漫味粗标", "P4 · 网感模板 SEC0140"),
-    ("SEC0054", "SEC0054", "P7 · SEC0054"),
+    ("SEC0054", "高级红·双语", "P7 · SEC0054"),
 ];
 #[derive(Serialize, Deserialize, PartialEq)]
 struct Binding {
@@ -90,7 +91,9 @@ struct Recipe {
     seq: SequenceId,
     roles: BTreeMap<String, String>,
     accent: Option<Color>,
-    baseline: Option<f64>,
+    anchors: Option<placement::Anchors>,
+    scenes: Option<usize>,
+    highlights: Option<usize>,
 }
 fn local(root: &Path, name: &str) -> Result<PathBuf> {
     let path = root.join(name);
@@ -103,7 +106,11 @@ fn local(root: &Path, name: &str) -> Result<PathBuf> {
 impl Recipe {
     fn load(root: &Path, style: usize) -> Result<Self> {
         let (code, _, folder) = STYLES[style];
-        let path = root.join(folder).canonicalize()?;
+        Self::read(root, &root.join(folder), code)
+    }
+
+    fn read(root: &Path, path: &Path, code: &str) -> Result<Self> {
+        let path = path.canonicalize()?;
         if !path.starts_with(root.canonicalize()?) {
             return Err("Invalid template directory".into());
         }
@@ -130,7 +137,11 @@ impl Recipe {
             seq,
             roles,
             accent: None,
-            baseline: None,
+            anchors: None,
+            scenes: report["objects"]
+                .as_array()
+                .map(|objects| objects.iter().filter(|o| o["kind"] == "scenes").count()),
+            highlights: None,
         })
     }
 
@@ -357,9 +368,22 @@ fn build(
     let from = origin(doc).ok_or("Missing original timeline")?;
     let &(code, label, _) = STYLES.get(style).ok_or("Unknown template")?;
     let (code, label) = custom.map_or((code, label), |(p, _)| (p.code.as_str(), p.name.as_str()));
-    let mut version = signature(doc, from, locked);
+    // Only use explicitly published imports, never arbitrary open projects.
+    // A new capture supersedes the old approximation without overwriting edits.
+    let captured = root.join("开拍配方").join(code);
+    let mut version = format!("p8:{}", signature(doc, from, locked));
+    let has_capture = captured.try_exists()?;
+    if has_capture {
+        if !captured.canonicalize()?.starts_with(root.canonicalize()?) {
+            return Err("Invalid capture directory".into());
+        }
+        for file in ["kaipai-import.json", "project.concat"] {
+            let meta = local(&captured, file)?.metadata()?;
+            version.push_str(&format!(":{}:{:?}", meta.len(), meta.modified()?));
+        }
+    }
     if let Some(inputs) = custom {
-        version.push_str(&format!(":{:x}", Sha256::digest(format!("p7:{inputs:?}"))));
+        version.push_str(&format!(":{:x}", Sha256::digest(format!("{inputs:?}"))));
     }
     let key = Binding {
         source: from.to_string(),
@@ -373,7 +397,11 @@ fn build(
     {
         return Ok(Plan::Select(id));
     }
-    let mut recipe = Recipe::load(root, style)?;
+    let mut recipe = if has_capture {
+        Recipe::read(root, &captured, code)?
+    } else {
+        Recipe::load(root, style)?
+    };
     let mut exact = recipe.matches(doc, from);
     if !exact
         && rows(doc, from).any(|(_, i)| doc.lanes.get(i.lane).is_some_and(|l| l.captions.is_some()))
@@ -391,7 +419,7 @@ fn build(
     if !exact && !rows(doc, from).any(|(_, i)| adaptive::caption(doc, i, locked)) {
         return Ok(Plan::Captions);
     }
-    if let Some((p, palette)) = custom {
+    if !has_capture && let Some((p, palette)) = custom {
         catalog::customize(root, &mut recipe, p, palette)?;
     }
     let mut draft = doc.begin(format!("一键包装 · {label}"), Origin(0));
@@ -466,7 +494,7 @@ fn build(
         }
         // The P4 two-line blue opening covers the speaker at 16:9. Move only
         // that heading into the space above the face, leaving captions alone.
-        if style == 1 {
+        if style == 1 && !has_capture {
             for (old, new) in copies {
                 if recipe
                     .roles
@@ -499,7 +527,7 @@ fn build(
     }
     Ok(Plan::Create(
         Box::new(draft),
-        exact && custom.is_none(),
+        exact && (custom.is_none() || has_capture),
         missing,
     ))
 }

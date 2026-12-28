@@ -6,6 +6,7 @@ use super::*;
 use concat_doc::model::{Cutout, CutoutMode, MediaCut, Speed, Subject, TimeMap};
 mod canvas;
 mod scenes;
+mod shake;
 pub(super) use scenes::Aperture;
 
 pub(super) fn read(
@@ -21,6 +22,7 @@ pub(super) fn read(
     canvas::read(frame, doc, entries, audit, asset)?;
     foreground(doc, entries, audit)?;
     canvas::motion(t, entries, audit)?;
+    shake::apply(entries, audit)?;
     scenes::read(t, frame, doc, entries, audit, asset, local)?;
     stickers(t, frame, doc, entries, audit, asset)
 }
@@ -44,13 +46,6 @@ fn transitions(entries: &mut [Placement], audit: &mut Audit) -> Result<(), Strin
             }
         }
         previous = Some((p.record, p.start, p.end));
-    }
-    for r in &audit.records {
-        if !r["transitionRef"].is_null() && r["transition"].is_null() {
-            audit
-                .warnings
-                .insert("Unmatched transition reference kept as a hard cut".into());
-        }
     }
     Ok(())
 }

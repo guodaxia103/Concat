@@ -63,7 +63,9 @@ pub(super) fn read(
     let aspect = frame.width.get() as f64 / frame.height.get() as f64;
     let mut cache = BTreeMap::new();
     for s in list(t, "scenes")? {
-        if s["clipEnabled"] != false && matches!(int(&s["sceneId"]), Some(604000600 | 604083079)) {
+        if s["clipEnabled"] != false
+            && matches!(int(&s["sceneId"]), Some(604000562 | 604000600 | 604083079))
+        {
             continue;
         }
         let rec = audit.record(s, "scenes", "not-rendered");

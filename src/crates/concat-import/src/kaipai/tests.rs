@@ -312,6 +312,36 @@ fn scene_fallbacks_are_editable_masks_and_unknown_scenes_stay_out() {
 }
 
 #[test]
+fn audit_records_keep_capability_resolution_for_known_and_unknown_packages() {
+    let mut v = fixture();
+    v["timeline"]["scenes"] = json!([
+        {"sceneId":604000528,"startTime":500,"endTime":700},
+        {"sceneId":42,"startTime":1000,"endTime":1200}
+    ]);
+    let result = plan(&v, |_| None).unwrap();
+    let objects = result.report["objects"].as_array().unwrap();
+    let known = objects
+        .iter()
+        .find(|object| object["capability"]["packageId"] == 604000528)
+        .unwrap();
+    assert_eq!(known["capability"]["fidelity"], "native-approx");
+    assert_eq!(known["capability"]["known"], true);
+    let unknown = objects
+        .iter()
+        .find(|object| object["capability"]["packageId"] == 42)
+        .unwrap();
+    assert_eq!(unknown["capability"]["fidelity"], "unsupported");
+    assert_eq!(unknown["capability"]["known"], false);
+    assert!(
+        result.report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning == "Unknown package capability kept unsupported")
+    );
+}
+
+#[test]
 fn canvas_chooses_orientation_and_camera_motion_crosses_the_cut() {
     let mut v = fixture();
     v["timeline"]["size"] = json!({"width":1080,"height":1920});
@@ -437,4 +467,29 @@ fn non_looping_effect_uses_only_the_available_window() {
         .unwrap();
     assert_eq!(effect["playableMs"], 836);
     assert_eq!(effect["items"][0]["endMs"], 956);
+}
+
+#[test]
+fn split_zoom_and_non_overlapping_shake_preserve_cut_and_camera() {
+    let mut v = fixture();
+    v["timeline"]["medias"][0]["transition"] =
+        json!({"subCategoryIDString":"603093539","eatDuration":0});
+    v["timeline"]["scenes"] = json!([{"sceneId":"604000562","startTime":6373,"endTime":8373}]);
+    let result = plan(&v, |_| None).unwrap();
+    let cut = &result.report["objects"][0]["transition"];
+    assert_eq!(
+        (cut["outMs"].as_i64(), cut["inMs"].as_i64()),
+        (Some(125), Some(167))
+    );
+    for (_, i) in result.document.items.iter() {
+        let keys = &i.picture.scale.keys;
+        assert!(i.cut_in.is_none());
+        assert_eq!(i.effects.len(), 1);
+        let at_cut = if i.start == Tick::ZERO {
+            keys.last()
+        } else {
+            keys.first()
+        };
+        assert_eq!(at_cut.unwrap().value, 1.125);
+    }
 }

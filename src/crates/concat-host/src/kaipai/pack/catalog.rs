@@ -18,6 +18,10 @@ pub struct Profile {
     pub candidate: Vec<String>,
     /// Observed behind-subject count.
     pub behind: usize,
+    /// Count from a timeline snapshot. None means unobserved.
+    pub scenes: Option<usize>,
+    /// Explicitly highlighted ranges in a snapshot.
+    pub highlights: Option<usize>,
     /// Local scene package identifiers.
     pub effects: Vec<String>,
     /// Sound cue start and duration in milliseconds.
@@ -46,13 +50,16 @@ pub struct Palette {
 }
 
 impl Profile {
-    fn primary(&self) -> Option<&Role> {
+    pub(super) fn primary(&self) -> Option<&Role> {
         self.roles
             .iter()
             .filter(|r| (0.05..=0.95).contains(&r.y) && (0.05..=0.95).contains(&r.x))
             .max_by_key(|r| r.count)
     }
     pub(super) fn layout(&self) -> usize {
+        if self.scenes == Some(0) {
+            return 4;
+        }
         if self.name.contains("双语") {
             return 5;
         }
@@ -66,6 +73,14 @@ impl Profile {
         }
         if self.name.contains("画中画") || self.effects.iter().any(|s| s == "613063572") {
             return 2;
+        }
+        if self.scenes.is_some() && self.behind == 0 {
+            // Prefer a reference without foreground cutouts.
+            return if self.effects.iter().any(|s| s == "604083079") {
+                2
+            } else {
+                4
+            };
         }
         if self.beats.len() >= 6 {
             return if self.roles.len() > 1 || self.name.contains("综艺") {
@@ -118,13 +133,47 @@ pub(super) fn family(style: usize) -> usize {
     }
 }
 
-/// Keep relative line spacing when moving a block. Coordinates in the
-/// catalogue are top-left fractions; Picture offsets are centre-relative.
-fn shift(curve: &mut Animated<f64>, delta: f64) {
-    curve.value += delta;
-    for key in &mut curve.keys {
-        key.value += delta;
+// Keep a numeral together with its unit when the reference supplied a
+// plain, two-part heading. Do not invalidate word timings or style ranges.
+fn heading_lines(recipe: &Recipe) -> BTreeMap<ItemId, String> {
+    let mut lines: Vec<_> = rows(&recipe.doc, recipe.seq)
+        .filter_map(|(id, item)| {
+            let Content::Title(t) = &item.content else {
+                return None;
+            };
+            (recipe
+                .roles
+                .get(&id.to_string())
+                .is_some_and(|k| k == "title")
+                && t.words.is_empty()
+                && t.runs.is_empty())
+            .then_some((id, item, t.content.as_str()))
+        })
+        .collect();
+    lines.sort_by(|a, b| {
+        a.1.picture
+            .offset_y
+            .value
+            .total_cmp(&b.1.picture.offset_y.value)
+    });
+    let [(a, first, upper), (b, second, lower)] = lines.as_slice() else {
+        return BTreeMap::new();
+    };
+    let rest = upper.trim_end_matches(|c: char| c.is_ascii_digit());
+    if first.start != second.start
+        || first.len != second.len
+        || rest.is_empty()
+        || rest.len() == upper.len()
+        || !["分钟", "小时", "秒", "天", "步"]
+            .iter()
+            .any(|unit| lower.starts_with(unit))
+    {
+        return BTreeMap::new();
     }
+    BTreeMap::from([
+        (*a, rest.to_owned()),
+        (*b, format!("{}{lower}", &upper[rest.len()..])),
+    ])
 }
 
 pub(super) fn customize(
@@ -133,6 +182,7 @@ pub(super) fn customize(
     profile: &Profile,
     palette: &Palette,
 ) -> Result<()> {
+    let headings = heading_lines(recipe);
     let mut edit = recipe.doc.begin("Template style", Origin(0));
     let accent = profile.accent(palette);
     recipe.accent = Some(accent);
@@ -149,24 +199,11 @@ pub(super) fn customize(
         .filter(|(id, _)| role(*id) == Some("caption"))
         .collect();
     cues.sort_by_key(|(_, i)| i.start);
-    let limits: BTreeMap<_, _> = cues
-        .iter()
-        .zip(adaptive::line_limits(&cues))
-        .map(|((id, _), limit)| (*id, limit))
-        .collect();
-    let mut ys: Vec<_> = cues
-        .iter()
-        .map(|(_, i)| i.picture.offset_y.value)
-        .filter(|y| *y > 0.)
-        .collect();
-    ys.sort_by(f64::total_cmp);
-    let baseline = ys.get(ys.len() / 2).copied().unwrap_or(0.22);
-    let anchor = profile.primary();
-    let y = anchor
-        .filter(|r| r.y >= 0.55)
-        .map_or(baseline, |r| r.y.clamp(0.6, 0.84) - 0.5);
-    recipe.baseline = Some(y);
-    let zoom = anchor.map_or(1., |r| r.zoom.clamp(0.8, 1.22));
+    recipe.scenes = profile.scenes;
+    recipe.highlights = profile.highlights;
+    recipe.anchors = placement::Anchors::observed(profile);
+    let positions = placement::positions(&cues, recipe.anchors, aspect);
+    let mut poses: BTreeMap<_, _> = positions.into_iter().collect();
     for (id, src) in rows(&recipe.doc, seq) {
         let Content::Title(original) = &src.content else {
             continue;
@@ -186,11 +223,12 @@ pub(super) fn customize(
         };
         let preset = palette.looks.get(n).or(palette.looks.first());
         let mut out = preset.unwrap_or(original).clone();
-        out.content = original.content.clone();
+        out.content = headings.get(&id).unwrap_or(&original.content).clone();
         out.words = original.words.clone();
         out.runs = original.runs.clone();
         out.word_looks = None;
-        out.font_size = original.font_size * if is_caption { zoom } else { 1. };
+        let zoom = poses.get(&id).map_or(1., |p| p.zoom);
+        out.font_size = original.font_size * zoom;
         // A poster may be light-on-light or dark-on-dark on the actual take.
         // Independent of the canvas resolution, reserve an outline in ems.
         if out.plate.is_none() {
@@ -217,46 +255,67 @@ pub(super) fn customize(
             }
         }
         if is_caption {
-            adaptive::highlight(&mut out, ink);
-        } else if preset.is_none() {
+            if profile.highlights == Some(0) {
+                for run in &mut out.runs {
+                    run.color = None;
+                }
+            } else {
+                adaptive::highlight(&mut out, ink);
+            }
+        } else if preset.is_none()
+            || (palette.looks.len() == 1 && accent != out.color && out.color == Color::WHITE)
+        {
             out.color = accent;
         }
-        let mut pose = src.clone();
-        if is_caption {
-            let old_y = pose.picture.offset_y.value;
-            // Only lower-third lines follow the speech anchor. Side callouts
-            // and behind-person labels keep their separate composition.
-            if old_y > 0.04 && pose.picture.offset_x.value.abs() < 0.12 {
-                let new_y = (old_y + (y - baseline).clamp(-0.06, 0.06)).clamp(0.06, 0.39);
-                shift(&mut pose.picture.offset_y, new_y - old_y);
-            }
-            if let Some(r) = anchor
-                && (r.x - 0.5).abs() > 0.14
-                && pose.picture.offset_x.value.abs() > 0.12
-            {
-                let target = (r.x - 0.5).clamp(-0.30, 0.30);
-                let dx = target - pose.picture.offset_x.value;
-                shift(&mut pose.picture.offset_x, dx);
-            }
-        }
-        let y_bound = pose
-            .picture
-            .offset_y
-            .keys
-            .iter()
-            .map(|key| key.value.abs())
-            .fold(pose.picture.offset_y.value.abs(), f64::max);
-        let safe_height = ((0.48 - y_bound) * 1.55).clamp(0.018, 0.16);
-        adaptive::fit_caption(
-            &mut out,
-            aspect,
-            &pose,
-            limits.get(&id).copied().unwrap_or(0.16).min(safe_height),
-        );
+        let (pose, height) = poses
+            .remove(&id)
+            .map_or_else(|| (src.clone(), 0.16), |p| (p.item, p.height));
+        adaptive::fit_caption(&mut out, aspect, &pose, height);
         edit.items.update(id, |i| {
+            if headings.contains_key(&id) {
+                i.name = out.content.clone();
+            }
             i.picture = pose.picture;
             i.content = Content::Title(out);
         })?;
+    }
+    if profile.layout() == 4
+        && let Some(count) = profile.scenes.filter(|&c| c > 0)
+    {
+        // Only the number of scenes survives. Prefer logged accent times
+        // on the demo take, then spaced caption onsets. No borrowed mattes.
+        let mut starts = Vec::new();
+        let events = profile
+            .beats
+            .iter()
+            .filter_map(|&[ms, _]| {
+                if !(0..=86400000).contains(&ms) {
+                    return None;
+                }
+                Some(Tick::ZERO + TickDur::from_millis(ms)?)
+            })
+            .chain(cues.iter().map(|(_, i)| i.start));
+        for at in events {
+            if starts.len() >= count.min(16) {
+                break;
+            }
+            if at.display_seconds() < 1.
+                || starts
+                    .iter()
+                    .any(|t: &Tick| (t.display_seconds() - at.display_seconds()).abs() < 3.)
+            {
+                continue;
+            }
+            starts.push(at);
+        }
+        starts.sort();
+        for (id, i) in rows(&recipe.doc, seq).filter(|(id, _)| role(*id) == Some("video")) {
+            if i.picture.scale.is_keyed() || i.picture.scale.value != 1. {
+                continue;
+            }
+            let keys = adaptive::camera(i, starts.iter().copied(), 1.09)?;
+            edit.items.update(id, |v| v.picture.scale.keys = keys)?;
+        }
     }
     align_sounds(root, &mut edit, recipe, profile)?;
     recipe.doc = edit.commit()?.into_document();

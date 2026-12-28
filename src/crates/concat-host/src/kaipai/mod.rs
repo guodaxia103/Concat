@@ -12,6 +12,7 @@ use std::{
 };
 mod fonts;
 pub mod library;
+pub mod manifest;
 pub mod pack;
 mod resources;
 #[cfg(test)]
