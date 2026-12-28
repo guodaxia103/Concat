@@ -79,6 +79,8 @@ mod inspector;
 mod keyboard;
 pub(crate) mod kaipai;
 mod keyframes;
+mod listed;
+mod look_panel;
 mod menus;
 #[cfg(test)]
 mod merge_words_tests;
@@ -92,6 +94,7 @@ mod speech;
 mod speed_curve_tests;
 mod stage;
 mod text;
+mod text_shelf;
 mod toast;
 pub use toast::ToastState;
 mod vision;
@@ -103,8 +106,7 @@ use crate::dock::{
     row_at, row_top,
 };
 use crate::format::{
-    WAVE_BAR, WAVE_PITCH, frames_timecode, hex_of, running_time, wave_columns, wave_path,
-    when_phrase,
+    WAVE_BAR, WAVE_PITCH, frames_timecode, running_time, wave_columns, wave_path, when_phrase,
 };
 use crate::grading;
 use crate::host::{
@@ -198,19 +200,21 @@ struct EnhanceReadout {
     /// The scale a run would make, once to four times: Auto's, or the ask
     /// held to what this file may take.
     scale: f32,
-    /// What Auto comes to for this file, and the most it may be enlarged:
-    /// as far as 2K, never past the model's four times.
-    auto_scale: f32,
+    /// The most this file may be enlarged: as far as 2K, never past the
+    /// model's four times.
     max_scale: f32,
     /// The file's size and the copy's, "1280 × 720" and "2560 × 1440".
     source: String,
     output: String,
     /// Why the scale cannot move, or empty.
     size_note: String,
-    /// Before, after and the estimate for a whole run - its time, its
-    /// frames and each frame's time, the last two empty for a still - when
-    /// a preview of these settings is on hand.
-    preview: Option<(slint::Image, slint::Image, (String, String, String))>,
+    /// Before, after and how long a whole run would take, when a preview
+    /// of these settings is on hand.
+    preview: Option<(slint::Image, slint::Image, String)>,
+    /// A preview may make itself, and what the model's download is in
+    /// whole megabytes while it is not here; see `SelectedClipData`.
+    ready: bool,
+    model_mb: i32,
 }
 
 impl EnhancePreview {
@@ -788,11 +792,13 @@ pub struct Models {
     pub stage: Rc<VecModel<StageItemData>>,
     pub guides: Rc<VecModel<StageGuideData>>,
     pub media: Rc<VecModel<MediaItemData>>,
+    pub media_way: Rc<VecModel<crate::ui::MediaCrumb>>,
     pub templates: Rc<VecModel<TemplateCardData>>,
     pub video_effects: Rc<VecModel<EffectData>>,
     pub audio_effects: Rc<VecModel<EffectData>>,
     /// The catalogue's shelves, one list per kind, and the shelf labels.
     pub catalogue_effects: Rc<VecModel<CatalogueEntryData>>,
+    pub library_away: Rc<VecModel<crate::ui::ShelfAwayData>>,
     pub catalogue_filters: Rc<VecModel<CatalogueEntryData>>,
     /// The looks made from tables, for the Adjustments page's LUTs shelf.
     pub catalogue_luts: Rc<VecModel<CatalogueEntryData>>,
@@ -882,10 +888,16 @@ pub struct Models {
     pub seats: Rc<VecModel<SeatBox>>,
     pub dividers: Rc<VecModel<DockDivider>>,
     pub recents: Rc<VecModel<RecentProjectData>>,
-    /// The Latin ones, for the Text page's Styles shelf.
-    pub style_presets: Rc<VecModel<TextPresetData>>,
-    /// The rest, by the writing they are for, for its Languages shelf.
-    pub language_presets: Rc<VecModel<TextPresetData>>,
+    /// The Text page's cards, as its shelf and its search let through.
+    pub text_cards: Rc<VecModel<TextCardData>>,
+    /// Its shelves, by name.
+    pub text_groups: Rc<VecModel<SharedString>>,
+    /// The Text tab's styles, and the shown title's look; see `look_panel`.
+    pub look_cards: Rc<VecModel<TextCardData>>,
+    pub look_palette: Rc<VecModel<slint::Color>>,
+    pub look_fill: Rc<VecModel<slint::Color>>,
+    pub look_outlines: Rc<VecModel<crate::ui::LookOutlineData>>,
+    pub look_shadows: Rc<VecModel<crate::ui::LookShadowData>>,
     /// The families a title can be set in; see `Studio::font_families`.
     pub font_families: Rc<VecModel<SharedString>>,
     /// Those of them the font picker's search lets through.
@@ -910,10 +922,12 @@ impl Models {
             stage: Rc::new(VecModel::default()),
             guides: Rc::new(VecModel::default()),
             media: Rc::new(VecModel::default()),
+            media_way: Rc::new(VecModel::default()),
             templates: Rc::new(VecModel::default()),
             video_effects: Rc::new(VecModel::default()),
             audio_effects: Rc::new(VecModel::default()),
             catalogue_effects: Rc::new(VecModel::default()),
+            library_away: Rc::new(VecModel::default()),
             catalogue_filters: Rc::new(VecModel::default()),
             catalogue_luts: Rc::new(VecModel::default()),
             catalogue_audio: Rc::new(VecModel::default()),
@@ -972,8 +986,13 @@ impl Models {
             seats: Rc::new(VecModel::default()),
             dividers: Rc::new(VecModel::default()),
             recents: Rc::new(VecModel::default()),
-            style_presets: Rc::new(VecModel::default()),
-            language_presets: Rc::new(VecModel::default()),
+            text_cards: Rc::new(VecModel::default()),
+            text_groups: Rc::new(VecModel::default()),
+            look_cards: Rc::new(VecModel::default()),
+            look_palette: Rc::new(VecModel::default()),
+            look_fill: Rc::new(VecModel::default()),
+            look_outlines: Rc::new(VecModel::default()),
+            look_shadows: Rc::new(VecModel::default()),
             font_families: Rc::new(VecModel::default()),
             font_matches: Rc::new(VecModel::default()),
             caption_cards: Rc::new(VecModel::default()),
@@ -1092,7 +1111,7 @@ pub struct Studio {
     pub prefs: Preferences,
     /// What each effect library is showing, indexed the way `SHELF_KINDS`
     /// is: 0 filters, 1 effects, 2 audio.
-    pub library: [LibraryView; 4],
+    pub library: [LibraryView; 5],
 
     // ── the edit ──
     pub session: Option<Session>,
@@ -1266,6 +1285,9 @@ pub struct Studio {
     /// card is double-clicked or its plus pressed, which lays a filter
     /// layer at the playhead.
     audition: Option<String>,
+    /// The clips the Adjust panel's Compare is held on: the monitor draws
+    /// them without their grade. Empty while it is not held.
+    ungraded: Vec<String>,
     /// Counts every change to the document. What the flattened clip list
     /// below is keyed on, so a frame of an unchanged document reuses it.
     revision: u64,
@@ -1379,6 +1401,12 @@ pub struct Studio {
     /// Every speaker the voice engine offers, in its own order.
     /// The looks the Text page offers; see `presets`.
     pub text_presets: Vec<TextPreset>,
+    /// The pictures on the Text page's cards; see `text_shelf`.
+    text_shelf: text_shelf::TextShelf,
+    /// What the library lists; see `listed`.
+    listed: listed::Listed,
+    /// The Text tab's styles and shuffle.
+    look_panel: look_panel::LookPanel,
     /// The fonts in the app's own folder - imported from the Text
     /// inspector, or brought by a preset - as (family, file), read once at
     /// start and added to as files come in. Offered to every title; a
@@ -1460,11 +1488,9 @@ pub struct Studio {
     /// A preview being made, for the clip by this id: whether the model is
     /// still downloading, and how far along.
     enhance_previewing: Option<(String, bool, f32)>,
-    /// Clips whose Enhance section is ticked but that have no copy yet: the
-    /// tick only turns the section on, so it needs somewhere to live until
-    /// a run leaves a copy, whose link then holds it. The window's, not
-    /// the project's: a tick with nothing made is not worth an undo step.
-    enhance_ticked: HashSet<String>,
+    /// The clip and size a preview was last asked for, whatever came of
+    /// it: one that failed is not started over by itself.
+    enhance_tried: Option<(String, f32)>,
     /// Reverse writing a clip's backwards copy, by clip: how far along.
     reverse_jobs: HashMap<String, f32>,
     /// The merge of the selection being rendered, if one is.
@@ -1636,11 +1662,12 @@ fn bundled_card(id: &str) -> Option<slint::Image> {
 
 /// The card a package shows on a shelf: an author's own still from the
 /// package's folder, else the card drawn for it by its own shader, else the
-/// one it shipped with; read once and kept.
+/// one it shipped with, else the library's; read once and kept.
 fn package_art(
     package: &concat_effects::catalogue::Package,
     look_art: &std::cell::RefCell<HashMap<String, slint::Image>>,
     card_paths: &HashMap<String, std::path::PathBuf>,
+    listed: &listed::Listed,
 ) -> slint::Image {
     let id = package.id();
     look_art
@@ -1653,6 +1680,7 @@ fn package_art(
                 .and_then(|folder| image_at(&folder.join("preview.png")))
                 .or_else(|| image_at(card_paths.get(id)?))
                 .or_else(|| bundled_card(id))
+                .or_else(|| listed.picture(id))
                 .unwrap_or_default()
         })
         .clone()
@@ -1678,25 +1706,78 @@ fn is_lut(package: &concat_effects::catalogue::Package) -> bool {
 
 /// One kind's shelves for the inspector: the shelf labels, in catalogue
 /// order, and every package on them with the index of its shelf. Only the
-/// packages `keep` takes are shelved at all.
+/// packages `keep` takes are shelved at all. With them stands what the
+/// library lists for the shelf `at` and is not here, each in the place it
+/// has once it is.
 fn shelves(
+    at: Option<usize>,
     kind: PackageKind,
     view: &LibraryView,
     favourites: &[String],
     look_art: &std::cell::RefCell<HashMap<String, slint::Image>>,
     card_paths: &HashMap<String, std::path::PathBuf>,
+    listed: &listed::Listed,
     keep: impl Fn(&concat_effects::catalogue::Package) -> bool,
 ) -> (Vec<SharedString>, Vec<CatalogueEntryData>) {
     let mut groups: Vec<String> = Vec::new();
     let mut entries = Vec::new();
     let query = view.query.trim().to_lowercase();
-    for package in Catalogue::builtin().of_kind(kind) {
-        let meta = &package.manifest.effect;
+    let mut away: Vec<_> = at.into_iter().flat_map(|at| listed.away(at)).collect();
+    // As the catalogue sorts its own. A manifest that gives no order is of
+    // order 0.
+    let order = |item: &concat_host::packs::Item| {
+        if item.order == i64::MAX {
+            0
+        } else {
+            item.order
+        }
+    };
+    away.sort_by(|(a, _), (b, _)| (order(a), &a.name).cmp(&(order(b), &b.name)));
+    let mut away = away.into_iter().peekable();
+    let mut packages = Catalogue::builtin()
+        .of_kind(kind)
         // The colour panel's own package: every picture clip can carry it,
         // and it has a tab, not a shelf.
-        if meta.id == ADJUST_ID || !keep(package) {
+        .filter(|package| package.id() != ADJUST_ID && keep(package))
+        .peekable();
+    loop {
+        let next = away.next_if(|(item, _)| {
+            packages.peek().is_none_or(|package| {
+                let meta = &package.manifest.effect;
+                (order(item), &item.name) < (i64::from(meta.order), &meta.name)
+            })
+        });
+        if let Some((item, state)) = next {
+            let group = shelf_of(&mut groups, &item.category);
+            let starred = favourites.contains(&item.id);
+            let shown = if view.favourites {
+                starred
+            } else if !query.is_empty() {
+                listed::finds(item, &query)
+            } else if !view.category.is_empty() {
+                item.category.eq_ignore_ascii_case(&view.category)
+                    || view.category.eq_ignore_ascii_case("All")
+            } else {
+                view.group < 0 || group as i32 == view.group
+            };
+            if shown {
+                entries.push(CatalogueEntryData {
+                    id: item.id.as_str().into(),
+                    name: item.name.as_str().into(),
+                    category: item.category.as_str().into(),
+                    group: group as i32,
+                    favourite: starred,
+                    art: listed.picture(&item.id).unwrap_or_default(),
+                    state,
+                    ..Default::default()
+                });
+            }
             continue;
         }
+        let Some(package) = packages.next() else {
+            break;
+        };
+        let meta = &package.manifest.effect;
         let category = if meta.category.is_empty() {
             "Other".to_owned()
         } else {
@@ -1704,13 +1785,7 @@ fn shelves(
         };
         // Shelf and package names come from the manifests in English and
         // are looked up like any other string, so a locale can carry them.
-        let group = match groups.iter().position(|held| *held == category) {
-            Some(index) => index,
-            None => {
-                groups.push(category.clone());
-                groups.len() - 1
-            }
-        };
+        let group = shelf_of(&mut groups, &category);
         // The shelves are built from every package and only the entries are
         // narrowed: a strip that lost a segment because a search matched
         // nothing on it would move under the pointer as you typed.
@@ -1734,7 +1809,7 @@ fn shelves(
         if !shown {
             continue;
         }
-        let art = package_art(package, look_art, card_paths);
+        let art = package_art(package, look_art, card_paths, listed);
         entries.push(CatalogueEntryData {
             id: meta.id.as_str().into(),
             name: name.into(),
@@ -1743,12 +1818,29 @@ fn shelves(
             description: description.into(),
             favourite: starred,
             art,
+            state: crate::ui::CardState::Here,
         });
     }
     (
         groups.into_iter().map(SharedString::from).collect(),
         entries,
     )
+}
+
+/// The index of the shelf `category` among `groups`, added when it is new.
+fn shelf_of(groups: &mut Vec<String>, category: &str) -> usize {
+    let category = if category.is_empty() {
+        "Other"
+    } else {
+        category
+    };
+    groups
+        .iter()
+        .position(|held| held == category)
+        .unwrap_or_else(|| {
+            groups.push(category.to_owned());
+            groups.len() - 1
+        })
 }
 
 /// How a manifest's unit is read out. Anything the inspector has no words
@@ -1836,6 +1928,7 @@ fn key_field_of(property: KeyProperty) -> ClipField {
 struct ShelfStamp {
     catalogue: usize,
     cards: u64,
+    listed: u64,
     lang: String,
     views: Vec<(String, i32, bool, String)>,
     favourites: Vec<String>,
@@ -2041,6 +2134,11 @@ fn command_kind(command: &Command) -> &'static str {
     match command {
         Command::AddMedia { .. } => "Import media",
         Command::RemoveMedia { .. } => "Remove media",
+        Command::AddMediaUnder { .. } => "Import folder",
+        Command::AddFolder { .. } => "New folder",
+        Command::RenameFolder { .. } => "Rename folder",
+        Command::RemoveFolder { .. } => "Delete folder",
+        Command::MoveToFolder { .. } => "Move to folder",
         Command::SetMediaPlaceholder { .. } => "Set media as a template slot",
         Command::FillSlot { .. } => "Fill template slot",
         Command::Batch { .. } => "Several edits",
@@ -2527,6 +2625,48 @@ fn adjust_rows(chain: &[&Effect], at: Option<Tick>) -> Vec<AppliedParamData> {
         .collect()
 }
 
+/// What of a clip's grade is off its default; see `Grade` in the inspector.
+#[derive(Default, Clone, Copy, PartialEq, Debug)]
+struct Graded {
+    changed: bool,
+    wheels: bool,
+    curves: bool,
+    /// A knob, or a wheel, rides keys.
+    keyed: bool,
+}
+
+fn grade_of(chain: &[&Effect]) -> Graded {
+    let mut graded = Graded::default();
+    let (Some(package), Some(link)) = (
+        Catalogue::builtin().get(ADJUST_ID),
+        chain.iter().find(|entry| entry.package == ADJUST_ID),
+    ) else {
+        return graded;
+    };
+    for (key, held) in &link.params {
+        let Some(param) = package.manifest.owner(key) else {
+            continue;
+        };
+        let keyed = !held.keys.is_empty();
+        // A wheel's puck rests in the middle, which its own key does not
+        // say; a curve has points only where somebody put them.
+        let rest = if key.ends_with(".x") || key.ends_with(".y") {
+            0.0
+        } else {
+            param.default
+        };
+        let curve = param.kind == ParamType::Curve;
+        if !keyed && !curve && held.value.is_none_or(|value| (value - rest).abs() < 1e-6) {
+            continue;
+        }
+        graded.changed = true;
+        graded.keyed |= keyed;
+        graded.wheels |= param.kind == ParamType::Wheel;
+        graded.curves |= curve;
+    }
+    graded
+}
+
 /// A colour knob's value as the document holds it: RGBA packed into one
 /// number, red in the top byte, as the shader unpacks it.
 fn packed(colour: slint::Color) -> f64 {
@@ -2930,6 +3070,8 @@ pub enum Confirm {
     /// Applying a new address for the server, which restarts it and so
     /// stops the `jobs` scripts and apps have running.
     StopServerJobs { jobs: usize },
+    /// Signing out of the Hub.
+    SignOut,
 }
 
 /// One clip on the clipboard: the clip as it was when copied, the place
@@ -3129,6 +3271,7 @@ impl Studio {
             media_jump: 0,
             captions_jump: 0,
             audition: None,
+            ungraded: Vec::new(),
             revision: 0,
             flat: None,
             titles_painting: false,
@@ -3162,6 +3305,9 @@ impl Studio {
             voiceover: crate::panes::voiceover::VoiceoverPane::default(),
             account: crate::panes::account::AccountPane::default(),
             text_presets,
+            text_shelf: text_shelf::TextShelf::default(),
+            listed: listed::Listed::default(),
+            look_panel: look_panel::LookPanel::default(),
             installed_fonts: presets::installed_fonts(&host.dirs),
             system_fonts: Vec::new(),
             fonts_published: std::cell::Cell::new(None),
@@ -3187,7 +3333,7 @@ impl Studio {
             enhance_strength: concat_host::enhance::DEFAULT_STRENGTH,
             enhance_preview: None,
             enhance_previewing: None,
-            enhance_ticked: HashSet::new(),
+            enhance_tried: None,
             reverse_jobs: HashMap::new(),
             merging: None,
             region_job: None,
@@ -3289,6 +3435,29 @@ mod tests {
         write_keyable,
     };
     use crate::doc_view::{self, Kind, bench::Bench, tick};
+
+    /// A grade says what of it is off its default: a knob put back where it
+    /// rests is not a change, whatever is stored for it, and a wheel's puck
+    /// rests in the middle.
+    #[test]
+    fn a_grade_knows_what_was_changed() {
+        let mut link = doc_view::new_effect(super::ADJUST_ID);
+        assert_eq!(super::grade_of(&[]), super::Graded::default());
+        assert_eq!(super::grade_of(&[&link]), super::Graded::default());
+        doc_view::set_param(&mut link, "temperature", 6500.0);
+        doc_view::set_param(&mut link, "tint", 0.0);
+        doc_view::set_param(&mut link, "gamma.x", 0.0);
+        assert_eq!(super::grade_of(&[&link]), super::Graded::default());
+        doc_view::set_param(&mut link, "tint", 12.0);
+        let knob = super::grade_of(&[&link]);
+        assert!(knob.changed && !knob.wheels && !knob.curves && !knob.keyed);
+        doc_view::set_param(&mut link, "gamma.x", 0.2);
+        assert!(super::grade_of(&[&link]).wheels);
+        doc_view::set_param_key(&mut link, "tint", tick(1.0), 0.0, Ease::LINEAR);
+        assert!(super::grade_of(&[&link]).keyed);
+        link.params.clear();
+        assert_eq!(super::grade_of(&[&link]), super::Graded::default());
+    }
 
     /// A plain title starts with the interface's words in the chosen
     /// language, and in the look kept for new titles when there is one,
@@ -3468,11 +3637,13 @@ mod tests {
         }
         let view = Default::default();
         let (_, shelf) = super::shelves(
+            None,
             super::SHELF_KINDS[2],
             &view,
             &[],
             &std::cell::RefCell::new(std::collections::HashMap::new()),
             &std::collections::HashMap::new(),
+            &super::listed::Listed::default(),
             |package| !super::TREATMENTS.contains(&package.manifest.effect.id.as_str()),
         );
         let ids: Vec<String> = shelf.iter().map(|entry| entry.id.to_string()).collect();

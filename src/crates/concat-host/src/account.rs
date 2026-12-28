@@ -42,6 +42,23 @@ const PLATFORM: &str = if cfg!(target_os = "android") {
     "linux"
 };
 
+/// The most a person's picture may weigh.
+const MAX_PICTURE_BYTES: u64 = 4 * 1024 * 1024;
+
+fn picture_folder(dirs: &crate::AppDirs) -> PathBuf {
+    dirs.data.join("account")
+}
+
+/// Lets go of the picture kept of whoever was signed in.
+pub fn forget_picture(dirs: &crate::AppDirs) {
+    match std::fs::remove_dir_all(picture_folder(dirs)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            log::info!("account: the picture kept could not be removed: {error}");
+        }
+        _ => {}
+    }
+}
+
 const CONNECT: Duration = Duration::from_secs(15);
 const READ: Duration = Duration::from_secs(20);
 
@@ -81,6 +98,79 @@ impl Hub {
         &self.base
     }
 
+    /// The Studio, where things to edit with are made.
+    pub fn studio_page(&self) -> String {
+        format!("{}/studio", self.base)
+    }
+
+    /// The account's own settings: name, picture, password, devices.
+    pub fn settings_page(&self) -> String {
+        format!("{}/account", self.base)
+    }
+
+    /// The picture at `address`, a [`Person::picture`]: from the folder it
+    /// is kept in, or fetched and kept there in place of the one before.
+    /// Asked for with nothing that says who is asking. An address is one
+    /// picture for good, so one that is here is not asked for again.
+    pub fn picture(&self, dirs: &crate::AppDirs, address: &str) -> Result<Vec<u8>, String> {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+
+        let own = self.draws(address);
+        if !own && !address.starts_with("https://") {
+            return Err("its address is not one a picture is fetched from".to_owned());
+        }
+        let folder = picture_folder(dirs);
+        let name: String = Sha256::digest(address.as_bytes())
+            .iter()
+            .take(16)
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let place = folder.join(name);
+        if let Ok(bytes) = std::fs::read(&place)
+            && !bytes.is_empty()
+        {
+            return Ok(bytes);
+        }
+        let agent = agent();
+        let response = crate::net::get(address, CONNECT, READ, Trust::System, &|request| {
+            request.set("User-Agent", &agent)
+        })
+        .map_err(|failure| failure.cause.describe().to_string())?;
+        let mut bytes = Vec::new();
+        response
+            .into_reader()
+            .take(MAX_PICTURE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("it stopped part way: {error}"))?;
+        if bytes.len() as u64 > MAX_PICTURE_BYTES {
+            return Err(format!("it is over {MAX_PICTURE_BYTES} bytes"));
+        }
+        forget_picture(dirs);
+        let part = folder.join("part");
+        let kept = std::fs::create_dir_all(&folder)
+            .and_then(|()| std::fs::write(&part, &bytes))
+            .and_then(|()| std::fs::rename(&part, &place));
+        if let Err(error) = kept {
+            log::info!("account: the picture could not be kept: {error}");
+        }
+        Ok(bytes)
+    }
+
+    /// Whether `address` is on this Hub, which draws a picture for whoever
+    /// has none of their own.
+    pub fn draws(&self, address: &str) -> bool {
+        address
+            .strip_prefix(&self.base)
+            .is_some_and(|rest| rest.starts_with('/'))
+    }
+
+    /// `address`, when it is a page of the Hub: what an answer sends the
+    /// browser to is on the Hub or it is not opened.
+    fn page(&self, address: String) -> Option<String> {
+        (self.draws(&address) || Hub::at(HUB).draws(&address)).then_some(address)
+    }
+
     /// Asks for a code to show the person.
     pub fn ask(&self) -> Result<Code, String> {
         #[derive(Deserialize)]
@@ -105,11 +195,17 @@ impl Hub {
             }
             Err(Refusal::Unreached(why)) => return Err(why),
         };
+        let (Some(page), Some(link)) = (
+            self.page(asked.verification_uri),
+            self.page(asked.verification_uri_complete),
+        ) else {
+            return Err("the Hub's code names a page that is not the Hub's".to_owned());
+        };
         Ok(Code {
             device: asked.device_code,
             code: dashed(&asked.user_code),
-            page: asked.verification_uri,
-            link: asked.verification_uri_complete,
+            page,
+            link,
             lasts: Duration::from_secs(asked.expires_in),
             every: Duration::from_secs(asked.interval.max(1)),
         })
@@ -192,7 +288,7 @@ impl Hub {
                     name: me.user.name,
                     username: me.user.username,
                     picture: me.user.avatar_url,
-                    profile: me.user.profile_url,
+                    profile: self.page(me.user.profile_url).unwrap_or_default(),
                     publishes: me.features.iter().any(|feature| feature == "publish"),
                 }))
             }
@@ -801,8 +897,8 @@ mod tests {
         (Hub::at(&base), asked)
     }
 
-    const CODE: &str = r#"{"device_code":"secret","user_code":"ABCD2345","verification_uri":"https://hub/device","verification_uri_complete":"https://hub/device?user_code=ABCD2345","expires_in":600,"interval":0}"#;
-    const ME: &str = r#"{"user":{"id":"1","name":"Ada Lovelace","username":"ada","avatarUrl":null,"profileUrl":"https://hub/u/ada","later":1},"features":["marketplace","publish","new"],"session":{}}"#;
+    const CODE: &str = r#"{"device_code":"secret","user_code":"ABCD2345","verification_uri":"https://concatapp.com/device","verification_uri_complete":"https://concatapp.com/device?user_code=ABCD2345","expires_in":600,"interval":0}"#;
+    const ME: &str = r#"{"user":{"id":"1","name":"Ada Lovelace","username":"ada","avatarUrl":null,"profileUrl":"https://concatapp.com/u/ada","later":1},"features":["marketplace","publish","new"],"session":{}}"#;
 
     fn store() -> (Store, tempfile::TempDir) {
         let folder = tempfile::tempdir().expect("a folder");
@@ -817,7 +913,7 @@ mod tests {
         let (hub, asked) = hub(vec![(200, "", CODE)]);
         let code = hub.ask().expect("a code");
         assert_eq!(code.code, "ABCD-2345");
-        assert_eq!(code.link, "https://hub/device?user_code=ABCD2345");
+        assert_eq!(code.link, "https://concatapp.com/device?user_code=ABCD2345");
         assert_eq!(code.lasts, Duration::from_secs(600));
         let asked = asked.lock().expect("the list");
         assert_eq!(asked[0].line, "POST /api/auth/device/code HTTP/1.1");
@@ -902,6 +998,24 @@ mod tests {
     }
 
     #[test]
+    fn only_a_page_of_the_hub_is_ever_opened() {
+        let hub = Hub::at("http://127.0.0.1:1");
+        for page in ["https://concatapp.com/device", "http://127.0.0.1:1/u/ada"] {
+            assert_eq!(hub.page(page.to_owned()).as_deref(), Some(page));
+        }
+        for page in [
+            "https://concatapp.com.other.site/device",
+            "https://concatapp.com@other.site/device",
+            "http://concatapp.com/device",
+            "file:///Applications/Calculator.app",
+            "u",
+            "",
+        ] {
+            assert_eq!(hub.page(page.to_owned()), None, "{page}");
+        }
+    }
+
+    #[test]
     fn a_denied_code_ends_the_sign_in_and_keeps_nothing() {
         let (hub, _) = hub(vec![
             (200, "", CODE),
@@ -924,7 +1038,7 @@ mod tests {
 
     #[test]
     fn a_sign_in_closed_here_stops_asking() {
-        let slow = r#"{"device_code":"secret","user_code":"ABCD2345","verification_uri":"u","verification_uri_complete":"c","expires_in":600,"interval":30}"#;
+        let slow = r#"{"device_code":"secret","user_code":"ABCD2345","verification_uri":"https://concatapp.com/device","verification_uri_complete":"https://concatapp.com/device?user_code=ABCD2345","expires_in":600,"interval":30}"#;
         let (hub, asked) = hub(vec![(200, "", slow)]);
         let (store, _folder) = store();
         let (tx, rx) = mpsc::channel();
@@ -1056,5 +1170,24 @@ mod tests {
             .mode();
         assert_eq!(mode & 0o777, 0o600);
         assert_eq!(store.load().as_deref(), Some("second"));
+    }
+
+    /// A picture kept is the one its address names, and an address that is
+    /// not a picture's is never asked.
+    #[test]
+    fn a_picture_is_kept_by_its_address() {
+        let root = std::env::temp_dir().join(format!("concat-picture-{}", std::process::id()));
+        let dirs = crate::AppDirs::under(&root);
+        let hub = Hub::at("http://127.0.0.1:9");
+        for odd in ["file:///etc/passwd", "http://example.com/a.png", ""] {
+            assert!(hub.picture(&dirs, odd).is_err(), "{odd}");
+        }
+        assert!(hub.draws("http://127.0.0.1:9/avatar/a.svg"));
+        assert!(!hub.draws("http://127.0.0.1:99/avatar/a.svg"));
+        // Nothing listens there, so only what is kept can answer.
+        let address = "http://127.0.0.1:9/avatar/a.svg";
+        assert!(hub.picture(&dirs, address).is_err());
+        forget_picture(&dirs);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

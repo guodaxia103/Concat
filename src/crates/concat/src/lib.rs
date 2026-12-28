@@ -53,7 +53,7 @@ pub use start_watch::{window_drew, window_touched};
 mod close_gate_tests;
 mod panes;
 mod prefs;
-mod presets;
+use concat_host::text_presets as presets;
 mod smoke_export;
 mod source;
 mod speed_ramp;
@@ -111,6 +111,24 @@ const IMPORT_MEDIA_EXTENSIONS: &[&str] = &[
     "mp4", "mov", "mkv", "webm", "avi", "m4v", "mts", "m2ts", "mp3", "wav", "aac", "m4a", "flac",
     "ogg", "png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "svg",
 ];
+
+/// Asks for files for the bin; see `host::pick_files_then`.
+fn pick_media() {
+    host::pick_files_then(
+        i18n::t("lib.importMedia"),
+        Some((i18n::t("common.media"), IMPORT_MEDIA_EXTENSIONS)),
+        |studio, _, _, paths| studio.handle(Msg::Media(MediaMsg::Import(paths))),
+    );
+}
+
+/// Asks for a folder for the bin, with everything in it.
+fn pick_media_folder() {
+    let title = i18n::t("mediaBin.importFolder");
+    host::after_dialog(
+        move || platform::pick_folder(&title, ""),
+        |studio, _, _, folder| studio.handle(Msg::Media(MediaMsg::Import(vec![folder]))),
+    );
+}
 
 /// Opens this run's log file and makes it where the app writes things down.
 ///
@@ -666,6 +684,7 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         editor.set_stage_items(ModelRc::from(models.stage.clone()));
         editor.set_stage_guides(ModelRc::from(models.guides.clone()));
         editor.set_media(ModelRc::from(models.media.clone()));
+        editor.set_media_way(ModelRc::from(models.media_way.clone()));
         editor.set_video_effects(ModelRc::from(models.video_effects.clone()));
         editor.set_audio_effects(ModelRc::from(models.audio_effects.clone()));
         editor.set_catalogue_effects(ModelRc::from(models.catalogue_effects.clone()));
@@ -702,6 +721,8 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         editor.set_key_marks(ModelRc::from(models.key_marks.clone()));
         app.global::<Library>()
             .set_views(ModelRc::from(models.library_views.clone()));
+        app.global::<Library>()
+            .set_away(ModelRc::from(models.library_away.clone()));
         editor.set_menu_items(ModelRc::from(models.menu.clone()));
         app.set_caption_models(ModelRc::from(models.caption_models.clone()));
         app.set_caption_languages(ModelRc::from(models.caption_languages.clone()));
@@ -744,8 +765,15 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         editor.set_seats(ModelRc::from(models.seats.clone()));
         editor.set_dividers(ModelRc::from(models.dividers.clone()));
         app.set_recents(ModelRc::from(models.recents.clone()));
-        editor.set_style_presets(ModelRc::from(models.style_presets.clone()));
-        editor.set_language_presets(ModelRc::from(models.language_presets.clone()));
+        let shelf = app.global::<crate::ui::TextShelf>();
+        shelf.set_cards(ModelRc::from(models.text_cards.clone()));
+        shelf.set_groups(ModelRc::from(models.text_groups.clone()));
+        let look = app.global::<crate::ui::Look>();
+        look.set_cards(ModelRc::from(models.look_cards.clone()));
+        look.set_palette(ModelRc::from(models.look_palette.clone()));
+        look.set_fill_colours(ModelRc::from(models.look_fill.clone()));
+        look.set_outlines(ModelRc::from(models.look_outlines.clone()));
+        look.set_shadows(ModelRc::from(models.look_shadows.clone()));
         editor.set_font_families(ModelRc::from(models.font_families.clone()));
         app.global::<FontSearch>()
             .set_matches(ModelRc::from(models.font_matches.clone()));
@@ -1183,6 +1211,21 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
             }));
         }
     ));
+    editor.on_media_open(on_window!(|state, row: i32| {
+        state.handle(Msg::Media(MediaMsg::Open(row)));
+    }));
+    editor.on_media_folder_new(on_window!(|state| {
+        state.handle(Msg::Media(MediaMsg::NewFolder {
+            with_selected: false,
+        }));
+    }));
+    editor.on_media_renamed(on_window!(|state, row: i32, name: SharedString| {
+        let name = name.to_string();
+        state.handle(Msg::Media(MediaMsg::Renamed { row, name }));
+    }));
+    editor.on_media_moved(on_window!(|state, row: i32, into: i32| {
+        state.handle(Msg::Media(MediaMsg::Move { row, into }));
+    }));
     editor.on_media_remove(on_window!(|state, row: i32| {
         state.handle(Msg::Media(MediaMsg::Remove(row)));
     }));
@@ -1195,14 +1238,9 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     // See `host::pick_files_then`.
     editor.on_import_media(|| {
         Shell::with(|shell, _| {
-            if shell.studio.borrow().session.is_none() {
-                return;
+            if shell.studio.borrow().session.is_some() {
+                pick_media();
             }
-            host::pick_files_then(
-                i18n::t("lib.importMedia"),
-                Some((i18n::t("common.media"), IMPORT_MEDIA_EXTENSIONS)),
-                |studio, _, _, paths| studio.handle(Msg::Media(MediaMsg::Import(paths))),
-            );
         });
     });
     // Font files, the way media files come in: the system's picker, and
@@ -1223,7 +1261,12 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         });
     });
     editor.on_media_activate(on_window!(|state, id: i32| {
-        state.place_at_playhead(&format!("media:{id}"));
+        // A folder opens, and a file goes on the timeline.
+        if state.media.folder_at(state.doc(), id).is_some() {
+            state.handle(Msg::Media(MediaMsg::Open(id)));
+        } else {
+            state.place_at_playhead(&format!("media:{id}"));
+        }
     }));
     editor.on_library_add_text(on_window!(|state, preset: SharedString| {
         state.place_at_playhead(&format!("text:{preset}:Title"));
@@ -1524,6 +1567,17 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
             state.clear_adjust_keys(key.as_str());
         }));
     }
+    // The colour panel's two verbs about all of it.
+    {
+        let grade = app.global::<Grade>();
+        grade.on_reset(on_lanes!(|state| {
+            state.adjust_reset();
+            state.clip_commit();
+        }));
+        grade.on_compare(on_window!(|state, on: bool| {
+            state.adjust_compare(on);
+        }));
+    }
     // The background behind the main picture, and Fit and Fill: a global
     // of their own, for the Details panel, the Video panel and the phone.
     {
@@ -1630,8 +1684,77 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     // filtering, so the panel only reports what was pressed.
     {
         let library = app.global::<Library>();
+        library.on_ask(on_window!(|state| {
+            state.ask_library();
+        }));
+        library.on_fetch(on_window!(|state, id: SharedString| {
+            state.library_fetch(&id);
+        }));
+        library.on_fetch_all(on_window!(|state, shelf: i32| {
+            state.library_fetch_all(shelf);
+        }));
         library.on_query_changed(on_window!(|state, shelf: i32, text: SharedString| {
             state.library_query(shelf, &text);
+        }));
+        app.global::<crate::ui::TextShelf>()
+            .on_shown(on_window!(|state| {
+                state.show_text_shelf();
+            }));
+        let look = app.global::<crate::ui::Look>();
+        look.on_shown(on_window!(|state| {
+            state.show_text_shelf();
+        }));
+        look.on_search(on_window!(|state, text: SharedString| {
+            state.look_search(&text);
+        }));
+        look.on_take(on_window!(|state, part: i32| {
+            state.look_part(part);
+        }));
+        look.on_wear(on_window!(|state, id: SharedString| {
+            state.look_wear(&id);
+        }));
+        look.on_shuffle(on_window!(|state| {
+            state.look_shuffle();
+        }));
+        look.on_save(on_window!(|state| {
+            state.look_save();
+        }));
+        look.on_forget(on_window!(|state, id: SharedString| {
+            state.look_forget(&id);
+        }));
+        look.on_recolour(on_lanes!(|state, index: i32, value: slint::Color| {
+            state.look_recolour(index, value);
+        }));
+        look.on_set_fill(on_window!(|state, kind: crate::ui::LookFill| {
+            state.look_fill(kind);
+        }));
+        look.on_set_cut(on_window!(|state, cut: i32| {
+            state.look_cut(cut);
+        }));
+        look.on_set(on_lanes!(|state,
+                               field: crate::ui::LookField,
+                               index: i32,
+                               value: f32| {
+            state.look_set(field, index, value);
+        }));
+        look.on_set_colour(on_lanes!(
+            |state, which: crate::ui::LookColour, index: i32, value: slint::Color| {
+                state.look_colour(which, index, value);
+            }
+        ));
+        look.on_add(on_window!(|state, layer: crate::ui::LookLayer| {
+            state.look_add(layer);
+        }));
+        look.on_remove(on_window!(|state,
+                                   layer: crate::ui::LookLayer,
+                                   index: i32| {
+            state.look_remove(layer, index);
+        }));
+        look.on_move(on_window!(|state,
+                                 layer: crate::ui::LookLayer,
+                                 index: i32,
+                                 by: i32| {
+            state.look_move(layer, index, by);
         }));
         library.on_group_changed(on_window!(|state, shelf: i32, index: i32| {
             state.library_group(shelf, index);
@@ -2155,13 +2278,25 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     editor.on_media_context(on_window!(|state, row: i32| {
         state.menu_token += 1;
         state.menu_target = None;
-        state.menu_media = state
-            .media
-            .by_row(state.doc(), row)
-            .map(|card| card.id.clone());
+        state.menu_media = if row == 0 {
+            Some(String::new())
+        } else {
+            state.media.id_at(state.doc(), row)
+        };
     }));
     editor.on_menu_selected(on_window!(|state, action: SharedString| {
         if let Some(id) = state.menu_media.clone() {
+            match action.as_str() {
+                "import" => {
+                    pick_media();
+                    return;
+                }
+                "import-folder" => {
+                    pick_media_folder();
+                    return;
+                }
+                _ => {}
+            }
             state.media_action(&id, action.as_str());
             return;
         }
@@ -2947,12 +3082,15 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
                                 studio.handle(Msg::Media(MediaMsg::Import(paths)))
                             },
                         ),
+                        "import-folder" => pick_media_folder(),
                         "export" => state.handle(Msg::Export(ExportMsg::Open)),
                         "template" => state.save_template(),
                         "speech" => state.handle(Msg::Speech(SpeechMsg::Open)),
                         "clear-cache" => state.clear_project_cache(),
                         "settings" => state.handle(Msg::Settings(SettingsMsg::Open)),
                         "account-profile" => state.handle(Msg::Account(AccountMsg::OpenProfile)),
+                        "account-studio" => state.handle(Msg::Account(AccountMsg::OpenStudio)),
+                        "account-settings" => state.handle(Msg::Account(AccountMsg::OpenSettings)),
                         "account-sign-out" => state.handle(Msg::Account(AccountMsg::SignOut)),
                         "undo" => state.undo(),
                         "redo" => state.redo(),
@@ -3070,6 +3208,11 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
             .and_then(|seat| seat.parse().ok())
             .unwrap_or(-1)
     });
+    app.global::<Payload>().on_media_row(|text| {
+        text.strip_prefix("media:")
+            .and_then(|row| row.parse().ok())
+            .unwrap_or(0)
+    });
     app.global::<Payload>().on_tab_index(|text| {
         text.strip_prefix("tab:")
             .and_then(|rest| rest.split(':').next())
@@ -3085,6 +3228,29 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
             let mut result = slint::Image::default();
             Shell::with(|shell, app| {
                 let theme = app.global::<Theme>();
+                // A folder is drawn each time it is asked for: its name can
+                // change, and its payload does not.
+                {
+                    let studio = shell.studio.borrow();
+                    let row = payload
+                        .strip_prefix("media:")
+                        .and_then(|row| row.parse().ok());
+                    let folder = row.and_then(|row| studio.media.folder_at(studio.doc(), row));
+                    if let Some(held) = folder.and_then(|id| studio.doc().folders.get(id)) {
+                        let chip = chips::drag_chip_svg(
+                            chips::pane_glyph("folder"),
+                            &held.name,
+                            "",
+                            theme.get_accent(),
+                            theme.get_field(),
+                            theme.get_raised(),
+                            theme.get_fg(),
+                        );
+                        result =
+                            slint::Image::load_from_svg_data(chip.as_bytes()).unwrap_or_default();
+                        return;
+                    }
+                }
                 let key = format!("{}{payload}", if theme.get_dark() { 'd' } else { 'l' });
                 if let Some(chip) = chips.borrow().get(&key) {
                     result = chip.clone();

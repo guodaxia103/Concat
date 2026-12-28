@@ -198,7 +198,7 @@ impl Studio {
                     .unwrap_or_else(|| info.path.clone());
                 self.selection.clear();
                 self.transition_selected = None;
-                self.media.selected.clear();
+                self.media.reset();
                 self.playhead = 0.0;
                 self.handle(crate::panes::Msg::Timeline(
                     crate::panes::timeline::TimelineMsg::Reset,
@@ -215,6 +215,7 @@ impl Studio {
                 self.sync_audio();
                 self.request_media_art();
                 self.request_preview();
+                self.fetch_project_fonts();
                 self.ensure_cutouts();
                 self.ensure_stabilizers();
                 self.ensure_voices();
@@ -253,21 +254,10 @@ impl Studio {
                         .or_else(|| unread_notice(session.notes()))
                 });
 
-                // Log missing media to file for debugging
+                // Files that are gone are asked after.
                 if self.session.is_some() {
                     let missing = crate::panes::relink::missing_media(self.committed());
                     if !missing.is_empty() {
-                        let log_path = std::path::Path::new(&info.path)
-                            .join("cache")
-                            .join("missing_media.log");
-                        if let Ok(mut file) = std::fs::File::create(&log_path) {
-                            use std::io::Write;
-                            let _ = writeln!(file, "{} media files missing:", missing.len());
-                            for m in &missing {
-                                let _ = writeln!(file, "  - {} ({})", m.name, m.path);
-                            }
-                        }
-
                         self.handle(crate::panes::Msg::Relink(
                             crate::panes::relink::RelinkMsg::Show(missing),
                         ));
@@ -460,7 +450,7 @@ impl Studio {
         self.enhance_jobs.clear();
         self.enhance_preview = None;
         self.enhance_previewing = None;
-        self.enhance_ticked.clear();
+        self.enhance_tried = None;
         self.reverse_jobs.clear();
         self.let_merge_go();
         self.cutout_jobs.clear();

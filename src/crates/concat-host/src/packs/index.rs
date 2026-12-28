@@ -44,13 +44,15 @@ const FORMAT: u32 = 1;
 const KEYS_CONTEXT: &str = "concat-library-keys-v1\n";
 const INDEX_CONTEXT: &str = "concat-library-index-v1\n";
 
-/// The pack format this build reads (`pack.json`'s `format`).
-pub const PACK_FORMAT: u32 = 1;
+/// The edition of a pack's catalogue this build reads (its `format`).
+pub const PACK_FORMAT: u32 = 2;
 
 /// What this build's engine can give a package beyond a picture, a time
 /// and its knobs. A version of a pack that needs one not named here is
 /// not for this build.
-pub const ABILITIES: &[&str] = &[];
+///
+/// `text`: a package may be a text preset, and the pack name its fonts.
+pub const ABILITIES: &[&str] = &["text"];
 
 #[derive(Deserialize)]
 struct Envelope {
@@ -231,7 +233,7 @@ impl Pack {
 impl Needs {
     /// Whether this build can take a version that needs this.
     fn met(&self) -> bool {
-        self.pack <= PACK_FORMAT
+        self.pack == PACK_FORMAT
             && self.package <= concat_effects::FORMAT
             && self
                 .abilities
@@ -298,7 +300,7 @@ pub(super) mod tests {
         serde_json::json!({
             "version": version,
             "share": share,
-            "needs": { "pack": 1, "package": package, "abilities": abilities },
+            "needs": { "pack": PACK_FORMAT, "package": package, "abilities": abilities },
             "manifest": format!("https://example.test/{version}/pack.json"),
             "sha256": "00",
             "bytes": 1,

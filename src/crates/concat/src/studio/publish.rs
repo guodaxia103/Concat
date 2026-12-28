@@ -614,6 +614,7 @@ impl Studio {
         // The background and Fit and Fill, on their own global: the Details
         // panel, the Video panel and the phone all read it.
         self.publish_backdrop(app);
+        self.publish_look(app, models);
         // Written only when it differs: a fresh model is a change to every
         // binding that reads it, and this one is read on every publish.
         let labels = self.audio_track_labels();
@@ -795,6 +796,17 @@ impl Studio {
                 Vec::new()
             },
         );
+
+        let grade = if graded_clip {
+            grade_of(&effects)
+        } else {
+            Graded::default()
+        };
+        let panel = app.global::<Grade>();
+        panel.set_changed(grade.changed);
+        panel.set_wheels_changed(grade.wheels);
+        panel.set_curves_changed(grade.curves);
+        panel.set_keyed(grade.keyed);
 
         // The wheels and curves: the chain's by link, the colour panel's
         // keyable at the playhead. Each curve's points go into the model
