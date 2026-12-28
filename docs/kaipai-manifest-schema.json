@@ -1,0 +1,203 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "kaipai-manifest-v1",
+  "type": "object",
+  "required": [
+    "schema",
+    "adapterVersion",
+    "sourceSignature",
+    "manifestHash",
+    "recipeHash",
+    "template",
+    "evidence",
+    "canvas",
+    "captionRoles",
+    "animations",
+    "scenes",
+    "transitions",
+    "stickers",
+    "audio",
+    "capabilities",
+    "fallback"
+  ],
+  "properties": {
+    "schema": {
+      "const": "kaipai-manifest-v1"
+    },
+    "template": {
+      "type": "object",
+      "required": [
+        "code",
+        "name"
+      ],
+      "properties": {
+        "code": {
+          "type": "string",
+          "pattern": "^SEC[0-9]+$"
+        },
+        "name": {
+          "type": "string"
+        },
+        "category": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "evidence": {
+      "type": "object",
+      "required": [
+        "level",
+        "source",
+        "confidence"
+      ],
+      "properties": {
+        "level": {
+          "enum": [
+            "exact",
+            "measured",
+            "package",
+            "inferred",
+            "unknown"
+          ]
+        },
+        "source": {
+          "type": "string"
+        },
+        "confidence": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "canvas": {
+      "type": "object",
+      "required": [
+        "coordinateSpace",
+        "safeArea"
+      ],
+      "properties": {
+        "coordinateSpace": {
+          "enum": [
+            "top-left-normalized-center"
+          ]
+        },
+        "safeArea": {
+          "type": "object",
+          "required": [
+            "left",
+            "right",
+            "top",
+            "bottom"
+          ],
+          "additionalProperties": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 0.5
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "captionRoles": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "stm",
+          "role",
+          "anchor"
+        ],
+        "properties": {
+          "stm": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          },
+          "slotFamily": {
+            "type": "string"
+          },
+          "slotId": {
+            "type": "string"
+          },
+          "anchor": {
+            "type": "object",
+            "required": [
+              "x",
+              "y"
+            ],
+            "additionalProperties": {
+              "type": "number"
+            }
+          },
+          "scale": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "fixedEdge": {
+            "enum": [
+              "none",
+              "left",
+              "right"
+            ]
+          },
+          "breakPolicy": {
+            "enum": [
+              "preserve-source",
+              "split-on-overflow",
+              "line-breaks"
+            ]
+          },
+          "wordTimingPolicy": {
+            "enum": [
+              "strict",
+              "fallback-static"
+            ]
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "animations": {
+      "type": "array"
+    },
+    "scenes": {
+      "type": "array"
+    },
+    "transitions": {
+      "type": "array"
+    },
+    "stickers": {
+      "type": "array"
+    },
+    "audio": {
+      "type": "array"
+    },
+    "capabilities": {
+      "type": "object"
+    },
+    "fallback": {
+      "type": "object"
+    },
+    "adapterVersion": {
+      "type": "string",
+      "minLength": 1
+    },
+    "sourceSignature": {
+      "type": "string",
+      "minLength": 1
+    },
+    "manifestHash": {
+      "type": "string",
+      "minLength": 1
+    },
+    "recipeHash": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "additionalProperties": false
+}

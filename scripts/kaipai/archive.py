@@ -6,6 +6,7 @@ candidate material ids, never an authoritative recipe. The logs, draft text,
 account identifiers and remote URLs are not copied to the manifest.
 """
 import argparse
+import csv
 import hashlib
 import json
 import os
@@ -176,8 +177,43 @@ def apply_sections(rows, sections):
         row["categories"] = tags
 
 
+def apply_observations(rows, folder):
+    """A missing measurement must not be interpreted as a measured zero."""
+    for file in ("模板对照.csv", "字幕布局.csv"):
+        path = folder / file
+        if not path.is_file() or path.is_symlink() or path.stat().st_size > 2_000_000:
+            continue
+        roles = defaultdict(list)
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            for row in csv.DictReader(stream):
+                code = row.get("模板编号")
+                if code not in rows:
+                    continue
+                try:
+                    if file == "模板对照.csv":
+                        stats = {key: int(row[column]) for key, column in (
+                            ("scenes", "场景数"), ("behind", "人像后气泡数"),
+                            ("highlights", "含高亮范围的气泡数"))}
+                        if all(0 <= n <= 100000 for n in stats.values()):
+                            rows[code].update(stats)
+                        continue
+                    x, y, zoom = (float(row[k].split()[0]) for k in (
+                        "中心X前三项 (次数)", "中心Y前三项 (次数)", "缩放前三项 (次数)"))
+                    count, scene = int(row["可见块数"]), int(row["场景内"])
+                    stm = row["字幕样式"]
+                    if (0 <= x <= 1 and 0 <= y <= 1 and 0 < zoom <= 10
+                            and 0 <= scene <= count and count > 0 and re.fullmatch(r"STM[0-9]+", stm)):
+                        roles[code].append(dict(stm=stm, count=count, scene=scene, x=x, y=y, zoom=zoom))
+                except (KeyError, IndexError, TypeError, ValueError, AttributeError):
+                    continue
+        for code, values in roles.items():
+            rows[code]["roles"] = values
+
+
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--observations", type=Path, default=Path.home() /
+                        "Videos/Concat/P5 · 开拍包装分析")
     parser.add_argument("--sections", type=Path, help="Local category and SEC mapping")
     parser.add_argument("--previews", type=Path, help="Local SECxxxx.png frame exports")
     parser.add_argument("--log", type=Path, action="append", default=[])
@@ -222,6 +258,7 @@ def main():
                    if any((out / "Materials/Packages" / k).glob("*/ar/configuration.plist"))]
         if matches:
             row["candidate"] = matches
+    apply_observations(rows, args.observations)
     sections = args.sections or out / "sections.json"
     if sections.is_file():
         if sections.is_symlink() or sections.stat().st_size > 2_000_000:

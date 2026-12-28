@@ -1,0 +1,120 @@
+﻿code,name,evidence_level,source,confidence,caption_roles,scene_status,scene_count,effect_ids,candidate_count,behind_count,stored,cover,needs_capture
+SEC0002,台式综艺,package,local package/index,0.55,0,unknown,,604000528,2,0,True,e7b9efe209d3cdfb8d124f9597bcbeee3f8cf5e2fed2621de563e214f6adc836.png,True
+SEC0004,元气卡通,unknown,none,0.0,0,unknown,,,0,0,False,364a6bc46c411c036bbd50ac26adf2a23eb4dce4262a95ed2ff65f5403625116.png,True
+SEC0005,爆款促销,package,local package/index,0.55,0,unknown,,,1,0,True,c4e28824d55080f96e6db715f36c14283ce2453c88e945ffb3d225067bf956ae.png,True
+SEC0006,黄色闪亮,measured,P5 CSV observation,0.75,1,measured,5,,2,0,True,13addf73bc65e0b5671e2629c9d0e47684fc29d8ce5fc5d504e247c7d670cfb7.png,True
+SEC0008,潮流撞色,package,local package/index,0.55,0,unknown,,613046731,2,0,True,8f8b97401cc254744ac68328f4bce2e914c02ee6823515ce356d1f65e0ef84a5.png,True
+SEC0009,蓝紫方格,package,local package/index,0.55,0,unknown,,,2,0,True,af7d9240b7ff6eea1c30bad502d733252933b790727dd6370ec6f6676bb29fca.png,True
+SEC0015,古典深棕,package,local package/index,0.55,0,unknown,,,2,0,True,a190eed5c66ddfdac2642b6c8fe3bd2539dd25730e378e44f801afeb13e5e3e7.png,True
+SEC0016,商务科技·AI画中画,measured,P5 CSV observation,0.75,0,measured,4,,2,0,True,5031385d0dffb7271b765c3dcfa42b318d77d19bcc5312726dd2f86940f3d1b0.png,True
+SEC0017,极简Ins,package,local package/index,0.55,0,unknown,,,3,0,True,9d87e76665130b4a9a0971eeb246823dcc4e538a4b2661980d66dec69d52186f.png,True
+SEC0019,淡雅新中式,package,local package/index,0.55,0,unknown,,,2,0,True,42608f05024ba3792076cece5bcb00c36cef7cddf77d786785207193d3989f3a.png,True
+SEC0020,基础白金,package,local package/index,0.55,0,unknown,,,2,0,True,7316f1b78011b12b830ca5e3423832fa8a08050bf317fc75619465dc609666b4.png,True
+SEC0022,暖系橙黄,package,local package/index,0.55,0,unknown,,,2,0,True,2aa3cef51d30c2c1dcce5527c5a372762a01f2337b4dc519e88bae2047131538.png,True
+SEC0023,简约大标题,measured,P5 CSV observation,0.75,2,measured,5,,1,0,True,0e2d09a3fcba35ed2ed3ee7c41b668a2a277b294433f13e0f4233cb66c20533f.png,True
+SEC0028,新年祝福,package,local package/index,0.55,0,unknown,,,2,0,True,4ff5530c590d9b76d99dcf46612ce3824c05b23480fb16bc170c3cc45f738827.png,True
+SEC0033,萌探2024,package,local package/index,0.55,0,unknown,,,3,0,True,93efab5094db969e4ae7c4b9ece256e6cff2849718804f35735621c26ee3505c.jpg,True
+SEC0039,绿意漾漾,package,local package/index,0.55,0,unknown,,,3,10,True,4e7fdd04cf6a0b13ad8c5b6007c5243fa816c737cffce2e7c5deb0463c558c1f.png,True
+SEC0040,绝绝紫,package,local package/index,0.55,0,unknown,,,3,7,True,882c997809529b59e8e6fe81d3e39d161ce866f96c713dfa102df409f5eda8cd.png,True
+SEC0042,古典怀旧,package,local package/index,0.55,0,unknown,,,1,0,True,e1c9c0d5770a2108b7bbd731a6ca1eab7597f48ea89b497ccf3c8ffc021c26fb.png,True
+SEC0043,简约emoji,package,local package/index,0.55,0,unknown,,,2,0,True,1934c6b9b29bf74bdb1ba6a94c4217a2bbdb159836ccfd6137feb1f88b3e3df3.png,True
+SEC0044,喜人奇妙夜,package,local package/index,0.55,0,unknown,,,2,0,True,ffdc0e253c73a50deb55c5f6d68b76ffdae9488016c163d641f4f0aed9b92442.png,True
+SEC0047,时髦玫红,package,local package/index,0.55,0,unknown,,,3,0,True,5975723bdd92e63b55cf2e2e0f7b0ed46fd616fe7456ab2485bfcd4f65065b5a.png,True
+SEC0048,半透简黄·AI画中画,measured,P5 CSV observation,0.75,1,measured,5,,3,0,True,4ddaeb34f14a734cb74136c83cd31fb54608b2b9cfd36b1902248cce4578e1d4.png,True
+SEC0049,极简撕边,package,local package/index,0.55,0,unknown,,,2,0,True,ccac3241190f4255355124fa9890870b4da6a091f068fdda0b808f1ed12e7ff3.png,True
+SEC0050,素雅姜红,package,local package/index,0.55,0,unknown,,,4,0,True,6f21106fbc61cdc2b669bdbe27854d4993c3e20ae5e9fea847c67583cb4b26bb.png,True
+SEC0051,活泼亮粉,package,local package/index,0.55,0,unknown,,,2,0,True,f18a5ec8fb4dcd7eb4ade18de3ca4513553dd23675522104de2ecf9f5e393085.png,True
+SEC0052,热红闹闹,package,local package/index,0.55,0,unknown,,,2,0,True,fea325870b187d035bed5b5d94b2f408365db2395b1504f4bf1a325830509b36.png,True
+SEC0053,基础黑白 ·AI画中画,measured,P5 CSV observation,0.75,1,measured,5,,2,0,True,60fd79c12a6762c04d1d67eb8c1b19ddf85648286b7b634af5b23da73ab600ba.png,True
+SEC0054,高级红·双语,exact,P7 · SEC0054,1.0,1,measured,4,,1,0,True,40735f4fe64b79d100ffc0df9fd4b4f0f99af23a93430ed0270002121ead3d0f.png,False
+SEC0055,彩蜡萌趣,package,local package/index,0.55,0,unknown,,,1,0,True,715cfce3011486c897d9c7ef49a077aeae9dd93fd4c7f2d9fcb63a9491ba541b.png,True
+SEC0056,简洁黄白,measured,P5 CSV observation,0.75,1,measured,5,,2,0,True,328c95277aedf92596d6e6042acf4d10b32fbf7d749a22e1314254a65889a72b.png,True
+SEC0057,国际橙·双语,measured,P5 CSV observation,0.75,3,measured,7,,2,0,True,c2beaf2b2287df7b5f4498ad5dbae58487637f16722be82455a320712d850377.png,True
+SEC0058,经典·可换色,measured,P5 CSV observation,0.75,1,zero,0,,2,0,True,fb7eced3fb1a331a043f5aa32ebc36f27f1c0493f55255cfb1b272b1f71b298e.png,True
+SEC0062,醒目科普,measured,P5 CSV observation,0.75,1,measured,2,,3,0,True,78bec018c868ce1bad1f2e31a6479d575ce71a17791fe9690df5e04c974dfceb.png,True
+SEC0063,轻奢白·双语,measured,P5 CSV observation,0.75,1,measured,4,,2,0,True,faa66908db233cf19d54ba9a065524160001cadf7a84b2b0b3b00fbd6287626e.png,True
+SEC0064,黄白渐隐,measured,P5 CSV observation,0.75,3,measured,7,,2,0,True,ec27604624d7bdeae916ec44f813c5becb2f44d83120890aab70c42cbbfe4701.png,True
+SEC0065,Ultra·可换色,measured,P5 CSV observation,0.75,2,measured,4,,2,0,True,709b8ea33b3119119f80fa15a377c27866d70f23b7d73cffe432a27d7bde8c2b.png,True
+SEC0066,恋爱兄妹,package,local package/index,0.55,0,unknown,,,2,0,True,f5371ac58c99c328c7ebc14475ead9042064ac75c1b0bc8bbbf29f939f98dcae.jpg,True
+SEC0067,暖线映橙,measured,P5 CSV observation,0.75,1,measured,4,,3,0,True,26d8d3697b4a09b134327c787b5ff839a619694c3c65b979748dce77ecab5bfc.png,True
+SEC0068,沉静岩蓝,measured,P5 CSV observation,0.75,1,measured,4,,1,0,True,4db360adbe694619ee1d708074317ff2bc1f4a6d925e5abcf6ab4a7661837ab0.jpg,True
+SEC0069,顶奢·可换色,measured,P5 CSV observation,0.75,1,zero,0,,3,0,True,1aabe950213980576e592dd12c062b87b598985c95590ecbc281307548325a45.png,True
+SEC0070,红蓝销冠,measured,P5 CSV observation,0.75,2,measured,5,613028202,3,0,True,1d36e3d9f2baf85131f586b2c6534a31132178222fa820922195fe6dc6bd48ea.png,True
+SEC0072,高级粉紫,package,local package/index,0.55,0,unknown,,604049527,1,0,True,bfe1166a674cfb19fa1430a543a7d64cd53f68b16129c86b705c153b6cad0bdb.jpg,True
+SEC0073,QQ萌趣,package,local package/index,0.55,0,unknown,,604050762,2,6,True,e379275c397aab91d19baf50a3be1271be8d83d0d4ce8f6fac454f1d9dc5cf32.png,True
+SEC0074,百搭黄·双语,measured,P5 CSV observation,0.75,1,measured,4,,3,0,True,c5e01f403c32d7a776e0a2eec91f27a12f621104dadd6f2bb3f7ac0a2679c0e2.png,True
+SEC0075,通用·可换色,measured,P5 CSV observation,0.75,3,measured,4,,2,0,True,10a7dc705101c5cc34740d5a2e2e8d994648fa5b1c98b2007a994022cc39c400.png,True
+SEC0076,利落红,package,local package/index,0.55,0,unknown,,,2,0,True,3a0a0aef3b7e9000dbccc55ba64485ba57b57f19a4ecc6d5f46a499f9da27bed.png,True
+SEC0078,轻透雅粉,exact,P4 · 轻透雅粉,1.0,2,measured,6,,1,6,True,SEC0078.png,False
+SEC0079,专业金棕,package,local package/index,0.55,0,unknown,,,2,0,True,9497de70b533cd839be763381de020d5efb8ab5aa39bfac07baf60a7a8262367.png,True
+SEC0082,醒目·可换色,measured,P5 CSV observation,0.75,5,measured,8,,2,9,True,41b1538fde4725c388cf731ec236df23c0fca4f44519511ddc7c0c407d7b2055.png,True
+SEC0083,高智红黄,measured,P5 CSV observation,0.75,3,measured,8,,2,0,True,1c02e9bc549503f93973a2d2a31e7e78f58b8822b8767c9fad105544fc9dd69b.jpg,True
+SEC0084,元气·可换色,measured,P5 CSV observation,0.75,2,measured,6,,1,0,True,d6916eca553b2f595500d9d8e22b3d88900710728419a5c5d84711bf0bb0f2a6.png,True
+SEC0085,醒神蓝白,exact,P4 · 醒神蓝白,1.0,2,measured,6,613063572,1,6,True,SEC0085.png,False
+SEC0086,质感雅宋,package,local package/index,0.55,0,unknown,,,2,6,True,586b8282befa350eada68a8150a2aa505471e138a9e46af7e47e5c322436838d.png,True
+SEC0088,靓眼·可换色,measured,P5 CSV observation,0.75,2,measured,8,,1,2,True,e311561f94e579abf861fdee502ed552435c72e84ed6940b7848553371cfefe2.png,True
+SEC0089,清新·可换色,measured,P5 CSV observation,0.75,2,measured,9,604090714,2,0,True,869f19dab792832520a781434f2651c41aa13faa37d48542eb29f14f6e0c6b32.png,True
+SEC0091,古雅水绿,package,local package/index,0.55,0,unknown,,,3,0,True,e1f3007c8f311a987602b9d2e6550fc6dda9be4e4921527270338712075e80f8.jpg,True
+SEC0093,吸睛绿·AI画中画,measured,P5 CSV observation,0.75,2,measured,4,,2,0,True,2e5fa6ab1dd906ee5185450edaa3b1f3c5820b97ca5be342288ee2aac763e26c.png,True
+SEC0094,红金时事,package,local package/index,0.55,0,unknown,,,3,0,True,1143444eb973f15c2fe6b80ae1abbe1064710c7ba0d477dec2c1dc21b4ae1197.jpg,True
+SEC0095,鲜亮橙黄,measured,P5 CSV observation,0.75,2,measured,5,,3,0,True,44a39630d58d442e2460ed9b2121942f642ad166df52e18327a6d0d0f32f3115.png,True
+SEC0096,爽利·可换色,measured,P5 CSV observation,0.75,3,measured,10,,3,0,True,5b66b27a0df72fc4da4df74a196fd769407156ac0fd00f004c09f029e49fb598.png,True
+SEC0098,清新ins·双语,measured,P5 CSV observation,0.75,2,measured,9,604084816 613028082,3,6,True,13614906667a3b8c5839bb971e38ed8074dc29f3de0d1247f4c39ccce2d19166.png,True
+SEC0099,明快黄・AI画中画,measured,P5 CSV observation,0.75,1,measured,4,,2,0,True,91ce2999184c53ec8a62ca6ec043b0d76ad43931a851d32371c6a27c88f876c8.png,True
+SEC0100,秀丽·可换色,measured,P5 CSV observation,0.75,3,measured,2,,2,0,True,87b773fd304a18a0a14036327653232e7c57eb3e5f02b41ee137278660e8f2ae.png,True
+SEC0101,清雅黄·双语,measured,P5 CSV observation,0.75,2,measured,8,,3,6,True,ac5120c18b45a7000f35a70fb3dc6520d7db2e627aa51faec5639a1883f4ca2f.png,True
+SEC0102,亮彩撞色·AI画中画,measured,P5 CSV observation,0.75,2,zero,0,,2,0,True,c9688dc5190abef27b6a826c5df8998564e04aab1821dce134d8db50bd216597.png,True
+SEC0104,知识黑金·AI画中画,measured,P5 CSV observation,0.75,3,zero,0,,2,0,True,90d84bf61092b2183aa3480eb51718aa1a6aa44c962b96e0a0804843c8d6aedd.png,True
+SEC0106,复古撕纸,package,local package/index,0.55,0,unknown,,604093198,1,0,True,fd8abb101de292222711d9d0048da8079f28cc5c166de66d4ce0aee761026e05.webp,True
+SEC0107,一路繁花2,measured,P5 CSV observation,0.75,2,measured,8,,2,0,True,e9db7eb5784c962c03e66213614fb5680f682478b9c5bb40dfe13f7f402383a8.png,True
+SEC0108,新闻蓝·AI画中画,measured,P5 CSV observation,0.75,1,zero,0,,3,0,True,a33194b70c77d14f8795be5cc94949c759dc0474126b444dbb8683e092d5f8ae.png,True
+SEC0109,文艺·可换色,measured,P5 CSV observation,0.75,3,measured,8,604038459,2,0,True,799acc8ba52e23615c47d6ea2f30d8cb1718b657f76e12dfbb44aa5c412caf72.png,True
+SEC0110,高级·可换色,measured,P5 CSV observation,0.75,2,measured,4,,3,0,True,5278e5d5d897167954c6a3bcd3512dec40294c1e2e46e6760234ff249b7a8b9b.png,True
+SEC0111,基础·可换色,measured,P5 CSV observation,0.75,1,zero,0,,3,0,True,72805bcaaafe358acfada0a815b188173cf4d6cb60214c8aa83dbc5eb3b67f91.jpg,True
+SEC0112,简约·可换色,measured,P5 CSV observation,0.75,2,zero,0,,3,0,True,457ec947416c92cfac1a16f0447d3fee3a75bc99f26ddffa50694d562f394585.png,True
+SEC0113,明快彩彩,measured,P5 CSV observation,0.75,1,measured,7,604000530,4,0,True,87bba1d7c7d562905d064b9bdaef4cd34ffe50a8e14f8308a65c75a2852c8a8b.jpg,True
+SEC0114,纯字幕·AI画中画,measured,P5 CSV observation,0.75,0,measured,5,,1,0,True,99694e7f3ee0761155882d60b9c7637a42d8cc0c031d020ce3ebab57520efd9d.png,True
+SEC0115,黑黄框框（支持繁中）,measured,P5 CSV observation,0.75,2,zero,0,,2,0,True,acb87b5cc7a21aff99614b7bdf62878513a7c8ba2358745342e5a21d18b7e90f.jpg,True
+SEC0116,鎏金熠熠,package,local package/index,0.55,0,unknown,,604069270,1,0,True,57b600773312791e4777d2af92e56ff8d9e28032555095189e07c824cbf07977.png,True
+SEC0117,马年限定,package,local package/index,0.55,0,unknown,,,2,0,True,3bf1556d524251c69789133fb726fd51db9adc3dc982d5189ac268bfaae3accb.png,True
+SEC0118,国风书韵,package,local package/index,0.55,0,unknown,,,3,0,True,4aa88a6edac39f12a489cd57f78d06d0901fae38d437946e6242168963b07a74.png,True
+SEC0120,沉稳墨蓝,measured,P5 CSV observation,0.75,2,measured,8,,3,0,True,f931d1ba37bf9e74087c2958515dd1d71e0ca732d7f3145998facaf033655de4.png,True
+SEC0121,罗振宇同款,measured,P5 CSV observation,0.75,1,zero,0,,3,0,True,8aa55e0440015b4829172cc35eeb7efc5afd20646e271695932ae0f92df0ebee.png,True
+SEC0122,撕纸红,package,local package/index,0.55,0,unknown,,,2,0,True,c99db0a45a56999d0b55992f2bc4d40c66fd280a28d7485150e18019e1601e05.png,True
+SEC0123,清爽ins,measured,P5 CSV observation,0.75,0,zero,0,613054625,5,0,True,5ca03be90d90a7a19c5e87501572642e2080db98a384d8b02cac43417a538ce3.png,True
+SEC0124,雅正方方,measured,P5 CSV observation,0.75,2,zero,0,,1,0,True,502b2ed21db17693728cc0f5a53e043e193e564c710a9c677da37cb5e2d9740a.jpg,True
+SEC0125,轻氧ins,measured,P5 CSV observation,0.75,2,zero,0,,1,0,True,a4386c2c32f40aeb2ad76edfc5b36d936a4ba0233d25ee6fb8028c2b83ba74d3.jpg,True
+SEC0127,AI配图讲解,measured,P5 CSV observation,0.75,2,zero,0,,1,0,True,700f67abbaa8e3d5dd0d0d8cb6d2913602c74eeef778466fd8edf937fb191456.png,True
+SEC0128,抓眼蓝黄,measured,P5 CSV observation,0.75,1,zero,0,,1,6,True,571c9bd31714fbdc8d5fac6ed65b4636c14f1d44af93e5ee5d72d88cc41e952b.png,True
+SEC0129,极简绿,exact,P4 · 原稿 SEC0129,1.0,1,measured,1,,0,0,True,7ea66ed7847866fb8539c669e916f77aa92e481779be01f5ff5970843c389f40.jpg,False
+SEC0130,清新奶黄,measured,P5 CSV observation,0.75,1,zero,0,,2,0,True,97d401e217c172f78413db0e3cf066acffd81d097deb4e6979453441640f19fb.jpg,True
+SEC0131,高知红,package,local package/index,0.55,0,unknown,,604069270,3,5,True,aa1e73b6e702b41a666713c9193ca40a2cb3316e230fa58cdba26d94a0e53ca6.png,True
+SEC0132,专业渐变橙,measured,P5 CSV observation,0.75,2,measured,1,,2,0,True,d827e64820a374754cb4e6a988900ce14aee2a76897c6d9ed69a6066e5f9f4f8.png,True
+SEC0133,柔愈简白,measured,P5 CSV observation,0.75,0,measured,5,,2,0,True,b64d6f1e36f95d39b36e6807234df369317f6d1ede1b4d0fca7a02af071b2342.jpg,True
+SEC0134,专业绿·AI画中画,exact,P4 · 专业绿 AI 画中画,1.0,3,measured,4,613080726,1,0,True,SEC0134.png,False
+SEC0135,鱼眼ins,measured,P5 CSV observation,0.75,2,measured,1,604000670,1,0,True,6dea807e27cc274707fa5be710588fbb071eb28f32e3acd3279ff52406bdb5a1.png,True
+SEC0136,森系草绿,measured,P5 CSV observation,0.75,3,measured,4,613041645,1,0,True,33fcd2cf305cdfc3038c7d706f2ecd7e5fe0c4a78dbb81a1f050691147dd8245.png,True
+SEC0138,素白国风,measured,P5 CSV observation,0.75,1,zero,0,,1,0,True,afb84d29c5aecb6b3c07f343dcdd409a9ae6e234f0d0ad3adf59acdf597840c0.png,True
+SEC0139,彩色轻笺,measured,P5 CSV observation,0.75,4,measured,5,,2,0,True,c0b0d4494cf989a83594082eac485f684f031f72665971ce53244d360df87c46.png,True
+SEC0140,漫味粗标,exact,P4 · 网感模板 SEC0140,1.0,2,zero,0,,2,0,True,fa1bba626d6295d424816f7d6ae4fecffc8f73a047813e52042a733915b0bd2c.png,False
+SEC0141,朦胧蓝,measured,P5 CSV observation,0.75,2,measured,4,604049527,1,0,True,063905c3302f716526d805cafc415e8b905e1d085486e3280308b984ceadc927.png,True
+SEC0142,松弛净蓝,measured,P5 CSV observation,0.75,1,measured,1,604015418,1,0,True,3501670de7fd9c88ed8bcd0416b8a56fd86bb998e00d38fc903aa9f9b4b59edb.jpg,True
+SEC0143,活力圆圆,package,local package/index,0.55,0,unknown,,,2,0,True,090cd16ae6d0557c0985f6e1bd2a45f6121cec77a6a1a5fd22ebe720ba71c9ab.png,True
+SEC0144,缤纷甜系,package,local package/index,0.55,0,unknown,,,2,0,True,ca7646d607dac59a9359b1b893f10850644f949810427801e9de548982eadbe3.png,True
+SEC0145,走心红,measured,P5 CSV observation,0.75,5,measured,2,613047893,2,0,True,55e31b1a5c58127e3a20aead69da70b3ea9d00b0d26528ccd52786307a4b00a0.png,True
+SEC0147,鲜黄亮蓝,measured,P5 CSV observation,0.75,2,zero,0,,2,0,True,a8b6796ff7814b6f2961c316a35303a2b558d83fb88db7826e96da3f1b57910c.png,True
+SEC0148,元气粉趣,measured,P5 CSV observation,0.75,1,zero,0,,1,29,True,fcbad6d9788289d6d836db1487194e19e249b37040ce18ac19a914b5727d2fcf.png,True
+SEC0149,专业深棕,measured,P5 CSV observation,0.75,1,zero,0,,1,0,True,a69bb5cfde4e69a2d3adbf405ed4dcb13eb561cbb269e122fb4cf6aabc6786b5.png,True
+SEC0150,甜趣桃粉,unknown,none,0.0,0,unknown,,,0,0,False,7ece6e5502a9fd010c5d779cd4cf5b92e55add4ed56a08f81867b4fe0df77dee.png,True
+SEC0151,多色叠字,unknown,none,0.0,0,unknown,,,0,0,False,a2f2cd8615d0e62b225083d5960894be7817cb20c5288fad5589f948991b65e6.png,True
+SEC0152,天蓝白,measured,P5 CSV observation,0.75,1,measured,5,,2,0,True,10199e2f6e01089f6644e89389381b3a98db6f35db6ab4ce8b8de2e6d2ca99c9.png,True
+SEC0153,清透蓝,unknown,none,0.0,0,unknown,,,0,0,False,86fa2d4ea8ccff1670152fb266076a592a6f72b182b34ec7443ad0b1f4d18f04.png,True
+SEC0154,简约ins,unknown,none,0.0,0,unknown,,,0,0,False,eed0842f5cb745f6e673c86f3fd957dcea8a3396d8d7689d9e801a9ed1eb9216.png,True
+SEC0155,沉墨绿,unknown,none,0.0,0,unknown,,,0,0,False,47ec949a673a35515e435d2f3b6c7150c85a11e752a80ad6804f9716ba82afc8.png,True
+SEC0157,为美好城市打Call,unknown,none,0.0,0,unknown,,,0,0,False,069dce63ad43d11b3490fde753632006e7040f6c4c712ce7c4c828469130da9f.png,True
+SEC0158,萌芽绿,measured,P5 CSV observation,0.75,3,measured,4,,2,0,True,2b933b16b34d026033f10f7f852ff8b436f1c88763eee47b8dbc7192531ea36c.png,True
+SEC0159,轻快彩彩,measured,P5 CSV observation,0.75,2,zero,0,,2,0,True,5c1f05a37c3985d8cdfdc9aa434c7fd88b7fe9033cc1d2d54dabede3f44186df.png,True
+SEC0160,知识简黄,measured,P5 CSV observation,0.75,1,zero,0,,2,0,True,5ab4e029dc21bf13ee8681804f464b38e6ea9284e0adf979e979973fa4b93f89.png,True
+SEC0161,本地生活·橙黄,package,local package/index,0.55,0,unknown,,604000668,3,0,True,6e6d6118148d297e235394671e7a700b963716180a856e2625fae631f041e0a3.png,True
+SEC0164,厉害了家乡,measured,P5 CSV observation,0.75,2,measured,1,604000562,4,0,True,0bba3aa6d8fbbe620ed0a4b04c1708fa7770f4873d4e3c353f28d73ea2bbe8fd.png,True
+SEC0168,清透灰粉,measured,P5 CSV observation,0.75,1,measured,4,,2,0,True,73c524a363ecee0c1aef90b3a5d20edf66105ca76964b0d32e291785e37be335.png,True

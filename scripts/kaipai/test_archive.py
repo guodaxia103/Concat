@@ -5,10 +5,25 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from archive import apply_sections, cached_covers, candidates, preview_covers
+from archive import apply_observations, apply_sections, cached_covers, candidates, preview_covers
 
 
 class ArchiveTests(unittest.TestCase):
+    def test_missing_and_zero_scene_counts_are_distinct(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            rows = {"SEC0001": {}, "SEC0002": {}}
+            (root / "模板对照.csv").write_text(
+                "模板编号,场景数,人像后气泡数,含高亮范围的气泡数\nSEC0001,0,0,1\nSEC0002,,1,0\n",
+                encoding="utf-8-sig")
+            (root / "字幕布局.csv").write_text(
+                "模板编号,字幕样式,可见块数,场景内,中心X前三项 (次数),中心Y前三项 (次数),缩放前三项 (次数)\n"
+                "SEC0001,STM0001,5,0,0.50 (5),0.79 (4) / 0.62 (1),1.20 (5)\n", encoding="utf8")
+            apply_observations(rows, root)
+            self.assertEqual(rows["SEC0001"]["scenes"], 0)
+            self.assertEqual(rows["SEC0001"]["roles"][0]["y"], .79)
+            self.assertNotIn("scenes", rows["SEC0002"])
+
     def test_switch_boundaries_and_previous_template_save(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "session.log"

@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>开拍「一键包装」业务流程与系统架构（重开发基准）</title>
+<style>
+  :root {
+    --bg: #f7f8fa; --card: #fff; --ink: #1f2329; --muted: #646a73;
+    --accent: #245bdb; --accent-soft: #e8f0fe; --line: #dee0e3;
+    --warn-bg: #fff8e6; --warn-line: #f0c36d; --ok-bg: #e9f7ef; --ok-line: #4caf7d;
+    --code-bg: #f2f3f5;
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink);
+    font-family:"Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif;
+    line-height:1.75; font-size:15.5px; }
+  .page { max-width:980px; margin:0 auto; padding:32px 20px 80px; }
+  header.hero { background:linear-gradient(135deg,#1d3f8f 0%,#245bdb 55%,#3f7bfa 100%);
+    color:#fff; border-radius:14px; padding:34px 36px; margin-bottom:26px;
+    box-shadow:0 10px 30px rgba(36,91,219,.22); }
+  header.hero h1 { margin:0 0 10px; font-size:26px; letter-spacing:.5px; }
+  header.hero .sub { opacity:.92; font-size:14.5px; margin:4px 0; }
+  header.hero .meta { margin-top:16px; display:flex; flex-wrap:wrap; gap:8px; }
+  header.hero .tag { background:rgba(255,255,255,.16); border:1px solid rgba(255,255,255,.28);
+    border-radius:999px; padding:3px 13px; font-size:12.5px; }
+  nav.toc { background:var(--card); border:1px solid var(--line); border-radius:12px;
+    padding:18px 24px; margin-bottom:26px; }
+  nav.toc h2 { margin:0 0 10px; font-size:15px; color:var(--muted); font-weight:600; letter-spacing:2px; }
+  nav.toc ol { margin:0; padding-left:20px; columns:2; column-gap:36px; }
+  nav.toc li { margin:4px 0; }
+  nav.toc a { color:var(--accent); text-decoration:none; }
+  nav.toc a:hover { text-decoration:underline; }
+  section.card { background:var(--card); border:1px solid var(--line); border-radius:12px;
+    padding:26px 32px; margin-bottom:24px; }
+  h2 { font-size:21px; margin:0 0 16px; padding-bottom:10px;
+    border-bottom:2px solid var(--accent-soft); color:#17325f; }
+  h3 { font-size:16.5px; margin:24px 0 10px; color:#23406e; }
+  p { margin:10px 0; }
+  strong { color:#16325c; }
+  code, pre { font-family:"Cascadia Code","JetBrains Mono",Consolas,"Courier New",monospace; font-size:13.5px; }
+  code { background:var(--code-bg); border-radius:5px; padding:1.5px 6px; }
+  pre { background:#14213a; color:#dce6f7; border-radius:10px; padding:18px 22px;
+    overflow-x:auto; line-height:1.65; font-size:13px; tab-size:2; }
+  pre .hl { color:#ffd479; }
+  table { width:100%; border-collapse:collapse; margin:14px 0; font-size:14px; }
+  th { background:var(--accent-soft); color:#17325f; text-align:left; padding:9px 12px;
+    border:1px solid var(--line); font-weight:600; }
+  td { padding:9px 12px; border:1px solid var(--line); vertical-align:top; }
+  tr:nth-child(even) td { background:#fafbfc; }
+  blockquote { margin:14px 0; padding:12px 20px; background:var(--accent-soft);
+    border-left:4px solid var(--accent); border-radius:0 8px 8px 0;
+    color:#2c4a7c; font-size:14.5px; }
+  .callout { border-radius:10px; padding:14px 20px; margin:16px 0; border:1px solid; font-size:14.5px; }
+  .callout.warn { background:var(--warn-bg); border-color:var(--warn-line); }
+  .callout.ok { background:var(--ok-bg); border-color:var(--ok-line); }
+  .callout .title { font-weight:700; margin-bottom:6px; display:block; }
+  ul.tight, ol.tight { padding-left:22px; margin:8px 0; }
+  ul.tight li, ol.tight li { margin:5px 0; }
+  .pill { display:inline-block; border-radius:999px; padding:1px 10px;
+    font-size:12px; font-weight:600; margin-right:4px; }
+  .pill.v { background:var(--ok-bg); color:#1e7a4c; }
+  .pill.r { background:#fef3e2; color:#b45309; }
+  .pill.t { background:#f1f3f5; color:#646a73; }
+  footer { text-align:center; color:var(--muted); font-size:12.5px; margin-top:30px; }
+  @media (max-width:720px) { nav.toc ol { columns:1; } section.card { padding:20px 18px; } header.hero { padding:24px 22px; } }
+  @media print { body { background:#fff; } header.hero { box-shadow:none; } section.card { border:none; border-bottom:1px solid var(--line); page-break-inside:avoid; } nav.toc { display:none; } }
+</style>
+</head>
+<body>
+<div class="page">
+
+<header class="hero">
+  <h1>开拍「一键包装」业务流程与系统架构</h1>
+  <div class="sub">重开发基准文档 · 聚焦业务流程、系统架构、数据模型与产品规则</div>
+  <div class="meta">
+    <span class="tag">适用：按业务逻辑重新开发实现</span>
+    <span class="tag">可信度：已验证 / 较可靠 / 待确认</span>
+    <span class="tag">版本：2026-12-27</span>
+  </div>
+</header>
+
+<nav class="toc">
+  <h2>目录</h2>
+  <ol>
+    <li><a href="#terms">产品概念与术语</a></li>
+    <li><a href="#flow">用户业务流程</a></li>
+    <li><a href="#arch">总体架构</a></li>
+    <li><a href="#pipeline">处理流水线</a></li>
+    <li><a href="#model">数据模型与模板配方体系</a></li>
+    <li><a href="#rules">产品规则</a></li>
+    <li><a href="#dev">重开发约束与架构建议</a></li>
+    <li><a href="#open">待确认事项</a></li>
+  </ol>
+</nav>
+
+<section class="card" id="terms">
+  <h2>一、产品概念与术语</h2>
+  <table>
+    <tr><th>术语</th><th>含义</th></tr>
+    <tr><td><strong>一键包装 / 网感模板</strong></td><td>对口播视频一次性完成字幕、标题、动效、场景、音乐、音效、贴纸的整套智能包装，生成可编辑时间线</td></tr>
+    <tr><td><strong>模板（SEC）</strong></td><td>一套完整的包装风格，含视觉设计、字幕配方、槽位规则、动画集、场景类型、音效集</td></tr>
+    <tr><td><strong>字幕配方（STM）</strong></td><td>模板内的字幕样式与排版规则单元；一套模板可混用多个 STM</td></tr>
+    <tr><td><strong>槽位 / 槽位模板</strong></td><td>字幕显示块的版式容器：按每句分块数分组，区分横/竖画幅，每个槽含中心位置、缩放、样式、动画</td></tr>
+    <tr><td><strong>语音单元</strong></td><td>逐字语音时序（每字发音时刻与显示窗），是字幕展开的最小输入</td></tr>
+    <tr><td><strong>显示块</strong></td><td>最终呈现在画面上的字幕单元，由句子文本按槽位规则展开而来</td></tr>
+    <tr><td><strong>配方（生成结果）</strong></td><td>服务端产出的包装计划：句→槽分配、显示块切分、素材选择、时间排布、场景/音乐/音效落点</td></tr>
+    <tr><td><strong>素材包</strong></td><td>字体、贴图、动画、音频、槽位模板的独立分发单元，按 ID 引用与共享缓存</td></tr>
+    <tr><td><strong>美豆</strong></td><td>平台内计费点数，包装生成消耗次数或点数</td></tr>
+  </table>
+</section>
+
+<section class="card" id="flow">
+  <h2>二、用户业务流程</h2>
+
+  <h3>2.1 入口与前提 <span class="pill v">已验证</span></h3>
+  <ul class="tight">
+    <li>入口：编辑器内的模板面板（含分类、热门、收藏、搜索），或首页运营推广位。</li>
+    <li>前提：已打开工程并导入主视频（口播类）。<strong>字幕不是必需前提。</strong></li>
+    <li>无字幕时弹出「生成方式」选择：<strong>语音识别字幕</strong>（自动转写）或<strong>文稿匹配</strong>（粘贴/输入文稿与语音对齐）。</li>
+    <li>工程新增片段后，提示对新片段补充识别。</li>
+  </ul>
+
+  <h3>2.2 应用前选项 <span class="pill v">已验证</span></h3>
+  <table>
+    <tr><th>开关</th><th>说明</th></tr>
+    <tr><td>字幕高亮</td><td>关键词强调</td></tr>
+    <tr><td>人物抠像</td><td>人像前后景分层、文字穿插</td></tr>
+    <tr><td>场景效果</td><td>焦点、放大、背景小窗等</td></tr>
+    <tr><td>贴纸 / 视频贴纸</td><td>动态贴纸</td></tr>
+    <tr><td>花字 / 名片</td><td>标题、章节、个人名片元素</td></tr>
+    <tr><td>智能画中画出现频率</td><td>次数密度</td></tr>
+    <tr><td>音效密度</td><td>低频/高频偏好</td></tr>
+  </table>
+  <p>选项<strong>随工程持久保存</strong>，切换模板不重置、跨模板沿用。跨工程全局记忆 <span class="pill t">待确认</span>。</p>
+
+  <h3>2.3 进度反馈 <span class="pill r">文案已验证，顺序较可靠</span></h3>
+  <blockquote>
+    文稿匹配 → 字幕识别 → 关键词识别 → 画面内容识别 → 寻找音乐 → 匹配音效 → 搜索贴纸 → 重点句效果
+  </blockquote>
+  <p>随后进入素材下载与时间线装配阶段。展示百分比 + 阶段文案轮播。</p>
+
+  <h3>2.4 结果、切换与复用 <span class="pill v">已验证</span></h3>
+  <ul class="tight">
+    <li>生成完成直接写入<strong>可编辑时间线</strong>并可即时预览。</li>
+    <li>再点其他模板 = 整体替换包装内容，新增一步撤销。</li>
+    <li><strong>A→B→A 同会话切换</strong>：走本地缓存毫秒级重建，不再联网。</li>
+    <li>会话重置或应用重启后不保证缓存复用。</li>
+    <li>有「清除/关闭模板」入口，去除包装回到无包装状态。</li>
+  </ul>
+
+  <h3>2.5 编辑与保护 <span class="pill v">已验证</span></h3>
+  <ul class="tight">
+    <li>生成结果<strong>全部可编辑</strong>：字幕、花字、贴纸、音乐、章节标题、名片等。</li>
+    <li>手工修改某句字幕后，<strong>该句的包装效果自动去除</strong>（尊重人工编辑）。</li>
+    <li>编辑断句后再次包装可能失败。</li>
+    <li>每次应用记录独立撤销步，可整体撤销回退。</li>
+  </ul>
+
+  <h3>2.6 异常与降级 <span class="pill r">较可靠</span></h3>
+  <table>
+    <tr><th>异常</th><th>行为</th></tr>
+    <tr><td>生成失败</td><td>提示重试；校验不通过不落任何半成品</td></tr>
+    <tr><td>断网</td><td>无法发起新生成；已生成结果可复用（离线重建 <span class="pill t">待确认</span>）</td></tr>
+    <tr><td>素材缺失</td><td>回退本地素材或降级继续，并保留缺失资源清单</td></tr>
+    <tr><td>字体缺失</td><td>备用字体回退</td></tr>
+  </table>
+
+  <h3>2.7 商业化 <span class="pill r">文案已验证，实际扣减待确认</span></h3>
+  <ul class="tight">
+    <li>生成前展示当日剩余次数并提示将扣次数。</li>
+    <li>免费次数用完后：按次扣美豆，或引导开通会员。</li>
+    <li>余额不足提示充值；任务取消可退还美豆。</li>
+    <li>缓存命中不产生订单、不扣次；扣次时机 = 生成成功时。</li>
+    <li>失败退次与额度耗尽引导 <span class="pill t">待确认</span>。</li>
+  </ul>
+
+  <h3>2.8 破坏性操作确认 <span class="pill v">已验证</span></h3>
+  <p>覆盖已有包装时弹二次确认（明示「将去除已有包装效果」），确认后才执行；替换可经撤销回退。</p>
+
+  <h3>2.9 用户流程图</h3>
+<pre>
+正常流：
+打开工程 → 导入主视频
+  →（无字幕？→ 选生成方式：识别字幕 / 粘贴文稿→文稿匹配）
+  → 打开模板面板 → 调整元素开关 → 选模板
+  →（已有包装？→ 确认去除）
+  → 预检未命中 → 云端生成（生成配方 → 下载素材 → 装配时间线）
+  → 写入时间线 ＋ 记撤销 → 继续编辑 / 导出
+
+命中流：
+再次选模板 → 预检命中 → 本地重建（毫秒级）→ 写入时间线 ＋ 记撤销
+
+异常分支：
+网络异常 → 提示重试、不生成
+素材/字体缺失 → 降级应用 ＋ 缺失清单
+结果校验失败 → 不应用任何结果
+次数耗尽 → 扣美豆或引导开会员
+</pre>
+</section>
+
+<section class="card" id="arch">
+  <h2>三、总体架构</h2>
+
+  <h3>3.1 端云分工 <span class="pill v">已验证</span></h3>
+  <table>
+    <tr><th>端</th><th>职责</th></tr>
+    <tr><td><strong>客户端</strong></td><td>预检与缓存查找；配方到时间线的装配执行；渲染/预览/导出；人像分割等本地推理；素材与字体缓存；草稿与撤销持久化</td></tr>
+    <tr><td><strong>服务端</strong></td><td>内容分析；配方生成（核心智能）；素材/字体包分发；模板目录与偏好配置下发；按次计费</td></tr>
+  </table>
+  <p>上传内容形态（逐字稿全文或预计算特征）<span class="pill t">待确认</span>。</p>
+
+  <h3>3.2 分层架构图</h3>
+<pre>
+┌──────────────────────── 云端 ────────────────────────┐
+│ 内容分析（文稿/字幕/关键词/画面/音乐/音效/贴纸）        │
+│ 配方生成（异步任务：提交 → 轮询 → 就绪）               │
+│ 素材/字体包分发 · 模板目录/偏好配置下发 · 计费         │
+└──────────────────────┬───────────────────────────────┘
+                       │ 配方计划（包装决策）
+┌──────────────────────┴────────── 端侧 ───────────────┐
+│ 预检（内容指纹 × 模板）─┬─ 命中 → 本地重建（毫秒级）   │
+│                        └─ 未命中 → 提交 → 轮询 → 下载 │
+│ 装配执行：音乐轨 / 人像前后景 / 气泡文字动画 /          │
+│           字幕展开 / 场景效果 / 收尾稳定                │
+│ → 可编辑时间线 → 预览 / 导出                           │
+└──────────────────────────────────────────────────────┘
+┌──────────────────────── 持久层 ───────────────────────┐
+│ 草稿 + 撤销快照 + 配方缓存（键=内容指纹×模板）          │
+│ + 素材/字体共享缓存（按 ID）                           │
+└──────────────────────────────────────────────────────┘
+</pre>
+</section>
+
+<section class="card" id="pipeline">
+  <h2>四、处理流水线</h2>
+
+  <h3>4.1 两阶段模型 <span class="pill r">较可靠</span></h3>
+  <ol class="tight">
+    <li><strong>内容分析</strong>：七维分析 —— 文稿、字幕、关键词、画面内容、音乐、音效、贴纸。</li>
+    <li><strong>配方生成</strong>：结合模板规则产出包装计划（选槽、切块、选材、排时）。</li>
+  </ol>
+  <p>两阶段为独立异步服务；输入为转写词表 + 画幅（仅文字与时间信息）。</p>
+
+  <h3>4.2 异步任务模型 <span class="pill v">已验证</span></h3>
+<pre>
+提交生成请求
+  → 轮询等待（未就绪中间态约 1 秒/次，2–7 次）
+  → 就绪，获取配方
+  → 下载缺失素材包（7–17 个）
+  → 本地装配时间线
+  → 落地：写草稿 + 记撤销步 + 存缓存 + 扣次
+</pre>
+  <table>
+    <tr><th>阶段</th><th>耗时</th></tr>
+    <tr><td>首次生成（少量素材）</td><td>约 2.5–7.5 秒</td></tr>
+    <tr><td>首次生成（含素材下载）</td><td>约 11.9–14.2 秒</td></tr>
+    <tr><td>本地装配</td><td>毫秒级</td></tr>
+    <tr><td>缓存命中重建</td><td>35–62 毫秒</td></tr>
+  </table>
+
+  <h3>4.3 本地装配环节 <span class="pill v">已验证</span></h3>
+  <ol class="tight">
+    <li><strong>音乐轨</strong>：背景乐铺满主轨 + 音效按落点放置（淡入淡出、增益、循环）；</li>
+    <li><strong>人像前后景合成</strong>：本地人像分割，前后景分层（服务文字穿插与遮挡）；</li>
+    <li><strong>气泡/花字/贴纸动画</strong>：按配方实例化动画图层；</li>
+    <li><strong>字幕展开</strong>：逐字语音单元按槽位规则展开为「句子 + 显示块」两层；</li>
+    <li><strong>场景效果</strong>：焦点、放大、背景小窗等；</li>
+    <li><strong>收尾稳定</strong>：时间线稳定 → 记撤销步 → 存缓存。</li>
+  </ol>
+  <div class="callout ok">
+    <span class="title">确定性</span>
+    同输入 + 同模板 + 同画幅 → 结果逐项一致、可毫秒级重建（语义确定，非字节级相等；对象内部编号每次重建重新分配）。
+  </div>
+
+  <h3>4.4 缓存层 <span class="pill v">已验证</span></h3>
+  <ul class="tight">
+    <li><strong>缓存键</strong> = 内容指纹 × 模板标识。</li>
+    <li>命中：本地重建，零网络、零扣次。未命中：走完整生成，落地时入缓存。</li>
+    <li>缓存内容是<strong>配方计划</strong>；素材包缓存独立存在（素材已下载 ≠ 结果已缓存）。</li>
+    <li>会话内切换即命中；会话重置清空，跨会话不保证常驻。</li>
+  </ul>
+
+  <h3>4.5 失败与回滚 <span class="pill r">较可靠</span></h3>
+  <ul class="tight">
+    <li>每次套用记录整段可撤销步骤，并保存被替换时间线快照，支持整体回退。</li>
+    <li>任一阶段失败触发本次套用回滚，不落半成品。</li>
+    <li>轮询未就绪持续查询、不重复提交。撤销快照会被客户端清理，不作持久依赖。</li>
+  </ul>
+</section>
+
+<section class="card" id="model">
+  <h2>五、数据模型与模板配方体系</h2>
+
+  <h3>5.1 业务对象关系 <span class="pill r">较可靠</span></h3>
+<pre>
+工程（画幅 · 主轨 · 媒体）
+ ├─ 句子 ─→ 1..n 显示块 ─→ 1..n 文字片 ─→ 高亮词（片内字符区间）
+ │          └─ 语音单元（逐字发音时刻 / 显示窗）
+ ├─ 标题 / 章节 / 名片
+ ├─ 场景（效果 + 时段 + 关联语句）
+ ├─ 音乐 / 音效（素材 + 落点 + 时长）
+ └─ 素材引用 ─→ 素材包（字体 / 贴图 / 动画 / 音频 / 槽位模板）
+</pre>
+
+  <h3>5.2 模板体系 <span class="pill v">已验证</span></h3>
+  <ul class="tight">
+    <li><strong>SEC = 模板</strong>，<strong>STM = 字幕配方</strong>；每个显示块标注所属 STM，一套模板可混用多个 STM。</li>
+    <li>模板固有设计：字体/颜色、描边/底板/阴影/发光、动画集、场景类型、音效集、横竖布局、槽位表。</li>
+    <li><strong>槽位机制</strong>：字幕规则按每句分块数分组，列横/竖槽位模板（L*/P* 系列）；每个槽位模板含多个文字槽（中心位置、缩放、样式、动画）。<strong>显示块 = 句子文本 × 所选槽位模板的第 k 个槽实例化</strong>。</li>
+    <li>逐字显示窗驱动打字揭示；<strong>显示块可见区间 ≠ 末字发音结束</strong>。</li>
+  </ul>
+
+  <h3>5.3 三要素边界 <span class="pill r">较可靠</span></h3>
+  <table>
+    <tr><th>要素</th><th>内容</th></tr>
+    <tr><td><strong>模板固有</strong></td><td>5.2 中全部设计（字体、动画、场景类型、音效集、槽位表等）</td></tr>
+    <tr><td><strong>内容驱动</strong></td><td>逐字时序、句子文本、分块落点、高亮词、标题/章节落点、场景区间、音乐时长/尾部</td></tr>
+    <tr><td><strong>生成侧决策</strong></td><td>选 STM、选槽（横竖变体 + 槽号）、切块、选材、排时（出现与重叠）、固定边处理</td></tr>
+  </table>
+
+  <h3>5.4 关键不变量 <span class="pill v">逐字层已验证</span> <span class="pill t">生成确定性待确认</span></h3>
+  <ol class="tight">
+    <li><strong>语音单元跨模板逐字节不变</strong>（含零时长空格占位；末句发音时刻可为 0，须读显示窗）。</li>
+    <li>显示块、标题、场景、音乐的内部编号每次重建重分配；<strong>主轨切点、媒体不变</strong>。</li>
+    <li>同输入 + 同模板 + 同画幅 → 快速确定性重建。</li>
+    <li><strong>绑定锚点 = 句 ID + Unicode 字符半开区间</strong>；显示块运行期 ID 不跨版本稳定，跨版本按句排序 + ID 关联，勿用数组下标。</li>
+  </ol>
+
+  <h3>5.5 跨画幅适配规则 <span class="pill r">较可靠</span></h3>
+  <ul class="tight">
+    <li>位置坐标 = 画布归一化中心 (u, v)；固定边 e ∈ {无, 左, 右}；基础偏移 = (u−0.5, v−0.5)。</li>
+    <li>直接切换画幅：v 保持、u 基本保持（固定边块重算）；缩放换算 <strong>z₂ ≈ z₁ · W₂ / W₁</strong>（残差 &lt; 1e-7）。</li>
+    <li>固定边块重套用：有效跨度 <strong>D = 2|u−e|W/z</strong>；左块中心 = eW + Dz/2，右块中心 = eW − Dz/2（误差 &lt; 0.4px，同素材同侧可复用 D）。</li>
+    <li><strong>字号 = 字形高度 / 画布高度</strong>反求，不要把缩放值当字号。</li>
+  </ul>
+
+  <h3>5.6 版本与绑定 <span class="pill t">部分待确认</span></h3>
+  <ul class="tight">
+    <li>标识 = SEC + STM + 槽位 + 素材/字体 ID。</li>
+    <li>生成绑定（设计目标）：<strong>基线 + 手工修改 + 新计划三方合并</strong>，仅替换未被手工修改的对象；重复应用不新增轨道。</li>
+    <li>切换画幅不重新生成（仅重排版）；重新套用才发起新生成请求 <span class="pill v">已验证</span>。</li>
+    <li>缓存键细分：转写层 = 媒体指纹 / 音轨 / 语言 / 识别版本；布局层另加 时间 / 模板 / 画幅 / 字体 / 手工修改。</li>
+  </ul>
+</section>
+
+<section class="card" id="rules">
+  <h2>六、产品规则</h2>
+  <table>
+    <tr><th>维度</th><th>规则</th><th>可信度</th></tr>
+    <tr><td>性能</td><td>首次生成 7–15 秒（典型 12–14 秒），分阶段报进度；会话内命中重建 35–62 毫秒</td><td><span class="pill v">已验证</span></td></tr>
+    <tr><td>缓存失效</td><td>内容改动、进入新编辑会话即失效；模板切换不破坏缓存；A→B→A 同会话多次切换全部命中</td><td><span class="pill v">已验证</span></td></tr>
+    <tr><td>商业化</td><td>生成成功扣 1 次（免费次数优先）；缓存命中不扣；按次扣美豆或会员权益</td><td><span class="pill r">较可靠</span></td></tr>
+    <tr><td>用户偏好</td><td>包装开关随工程保存、跨模板沿用；偏好表单由服务端下发结构、本地存用户取值</td><td><span class="pill v">已验证</span></td></tr>
+    <tr><td>素材依赖</td><td>一次包装引用素材/字体约 9–24 个 ID，新下载包 7–17 个，音频最多 13 条；按 ID 共享缓存，工程只存引用；必须字体回退</td><td><span class="pill v">已验证</span></td></tr>
+    <tr><td>数据边界</td><td>字幕识别涉及音频提取与上传（有授权开关）；用户专有词库存于服务端；断网无法完成新生成</td><td><span class="pill r">较可靠</span></td></tr>
+    <tr><td>模板运营</td><td>目录/分类/热门由服务端下发（含运营位与预览图）；模板包可导入导出（配方 + 素材包的可移植分发单元）</td><td><span class="pill v">已验证</span></td></tr>
+  </table>
+</section>
+
+<section class="card" id="dev">
+  <h2>七、对重开发的约束与架构建议</h2>
+
+  <h3>7.1 硬约束</h3>
+  <ol class="tight">
+    <li><strong>计费模型</strong>：「生成成功扣 1 次、缓存命中免费」的订单模型；补齐失败退次与额度耗尽引导。</li>
+    <li><strong>缓存保证</strong>：内容指纹 × 模板 为键，A→B→A 亚百毫秒复用；建议持久化跨会话。</li>
+    <li><strong>进度体验</strong>：首次生成 10–15 秒必须分阶段进度反馈；切换即时化是核心体验点。</li>
+    <li><strong>配置化</strong>：设置表单服务端下发 + 本地持久、跨模板沿用；素材包按 ID 共享缓存；工程可移植需自包含打包并内置字体回退。</li>
+    <li><strong>网络与隐私</strong>：生成强依赖网络；音频类上传需显式授权与隐私声明；离线仅承诺已生成结果的复用。</li>
+  </ol>
+
+  <h3>7.2 建议实现分层</h3>
+<pre>
+① <span class="hl">静态模板语法层</span>   解析素材包中的字幕规则、槽位模板、槽位表、样式/动画/音效词汇
+                   → 可版本化的模板语法描述
+② <span class="hl">内容分析层</span>       逐字转写 + 语义标注（关键词 / 标题 / 章节 / 高亮候选 / 画面内容）
+③ <span class="hl">语义计划层</span>       AI 决策：句→槽分配、切块、高亮区间、场景绑定、音乐/音效/贴纸选择
+                   输出统一「包装计划」（分析结论 + 标题安全区 + 节拍高亮 +
+                   收尾 + 运镜 + 转场 + 人像效果 + 图层级排布）
+④ <span class="hl">确定性编译器</span>     语音单元 + 槽位语法 + 计划 → 毫秒级显示块、布局、动画重定时
+                   （绑定锚点用 句 ID + 字符区间，不依赖重建期 ID）
+⑤ <span class="hl">缓存与版本</span>       内容指纹 × 模板 × 配方版本；命中重放；三方合并保护手工修改
+</pre>
+
+  <h3>7.3 质量基准</h3>
+  <ul class="tight">
+    <li><strong>结构还原</strong>：正文 100% 保留；分块/标题/场景/音效事件匹配率 ≥ 85–90%。</li>
+    <li><strong>跨视频泛化</strong>：不依赖样片文案、时间点、人物；任意新口播视频可生成。</li>
+    <li><strong>性能</strong>：命中切换亚百毫秒；确定性重建同量级。</li>
+    <li><strong>可编辑性</strong>：全部生成对象可改、可撤销、可版本复用；手工修改在重套用时不被覆盖。</li>
+  </ul>
+</section>
+
+<section class="card" id="open">
+  <h2>八、待确认事项</h2>
+  <ol class="tight">
+    <li>生成请求上传的内容形态（逐字稿全文 vs 预计算特征）。</li>
+    <li>云端返回物的精确边界（完整计划 vs 参数 + 本地规则的分界）。</li>
+    <li>扣次失败退款与额度耗尽引导的精确时序。</li>
+    <li>选项的跨工程全局记忆是否存在。</li>
+    <li>生成确定性重建的完整保证范围。</li>
+    <li>移动端与桌面端的业务是否同构。</li>
+  </ol>
+</section>
+
+<footer>
+  开拍「一键包装」业务流程与系统架构（重开发基准） · 2026-12-27 · 可信度：已验证 / 较可靠 / 待确认
+</footer>
+
+</div>
+</body>
+</html>
