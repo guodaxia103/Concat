@@ -11,7 +11,7 @@ mod apply;
 mod gallery;
 mod index;
 mod locale;
-use locale::t;
+use locale::asset_text;
 #[cfg(test)]
 mod tests;
 
@@ -105,7 +105,7 @@ fn pages(assets: &[Asset]) -> ModelRc<KpPage> {
             if !cards.is_empty() {
                 sections.push(KpSection {
                     kind: group.into(),
-                    label: t(&format!("kaipai.{group}")).into(),
+                    label: asset_text(&format!("kaipai.{group}")).into(),
                     cards: ModelRc::new(VecModel::from(cards)),
                 });
             }
@@ -177,7 +177,7 @@ impl Shelf {
         };
         if let Action::Audio(path) = &asset.action {
             if !path.is_file() {
-                studio.notify(&t("kaipai.missing"), true);
+                studio.notify(&asset_text("kaipai.missing"), true);
             } else if apply {
                 studio.place_sound(&asset.name, path, None, f64::from(studio.playhead.max(0.)));
             } else {
@@ -200,7 +200,7 @@ impl Shelf {
                     studio.apply(cmd);
                 }
                 Err("kaipai.needCaptions") => gallery::first_look(studio, asset),
-                Err(e) => studio.notify(&t(e), true),
+                Err(e) => studio.notify(&asset_text(e), true),
             }
             return;
         }
@@ -211,7 +211,7 @@ impl Shelf {
             .and_then(|id| doc_view::item(studio.doc(), id))
             .is_some_and(|item| studio.lane_locked(item.lane))
         {
-            studio.notify(&t("kaipai.syncError"), true);
+            studio.notify(&asset_text("kaipai.syncError"), true);
             return;
         }
         let result = apply::plan(&studio.document, asset, at, selected);
@@ -221,10 +221,10 @@ impl Shelf {
                 studio.apply(command);
                 if studio.revision != before {
                     studio.selection = ids;
-                    studio.notify(&t("kaipai.saved"), false);
+                    studio.notify(&asset_text("kaipai.saved"), false);
                 }
             }
-            Err(e) => studio.notify(&t(e), true),
+            Err(e) => studio.notify(&asset_text(e), true),
         }
     }
 }

@@ -279,9 +279,7 @@ impl Studio {
         } else {
             None
         };
-        if let Some(id) = created {
-            self.selection = vec![id];
-        }
+        self.select_placed(created);
     }
 
     /// A card clicked rather than dragged: the playhead names the moment
@@ -337,8 +335,17 @@ impl Studio {
         } else {
             None
         };
+        self.select_placed(created);
+    }
+
+    // First-drop recognition reviews the footage, not its transform.
+    fn select_placed(&mut self, created: Option<String>) {
         if let Some(id) = created {
-            self.selection = vec![id];
+            if self.transcript.reviewing_clip(&id) {
+                self.selection.clear();
+            } else {
+                self.selection = vec![id];
+            }
         }
     }
 

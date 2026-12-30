@@ -474,40 +474,10 @@ impl TranscriptPane {
     pub(crate) fn manuscript_text(&self) -> String {
         self.rows
             .iter()
-            .map(|row| match row.pieces.first() {
-                Some(Piece::Pause((a, b))) => format!("[{:.1}s]", self.pause_length(*a, *b)),
-                _ => row.text().replace('｜', "|"),
-            })
+            .map(Row::text)
+            .filter(|line| !line.is_empty())
             .collect::<Vec<_>>()
             .join("\n")
-    }
-
-    fn correct_manuscript(&self, input: &str) -> Option<Vec<Row>> {
-        // Match each pause to its original position; it must never turn into
-        // subtitle text, nor move another line onto a different time span.
-        let mut chunks = input.split(['｜', '\n']).map(str::trim);
-        let mut out = self.rows.clone();
-        let mut carry = None;
-        for row in &mut out {
-            if let Some(Piece::Pause((a, b))) = row.pieces.first() {
-                let label = format!("[{:.1}s]", self.pause_length(*a, *b));
-                let after = chunks.next()?.strip_prefix(&label)?.trim();
-                carry = (!after.is_empty()).then_some(after);
-                continue;
-            }
-            let part = carry.take().or_else(|| chunks.next())?;
-            if part.split_once("s]").is_some_and(|(prefix, _)| {
-                prefix
-                    .rsplit_once('[')
-                    .is_some_and(|(_, value)| value.parse::<f64>().is_ok())
-            }) {
-                return None;
-            }
-            if row.text().replace('｜', "|") != part {
-                *row = row.corrected(part)?;
-            }
-        }
-        (carry.is_none() && chunks.next().is_none() && out != self.rows).then_some(out)
     }
 
     pub(crate) fn exact_matches(&self) -> usize {
@@ -642,7 +612,7 @@ impl TranscriptPane {
                 }
             }
             // A single edit in the review undo stack, even for a whole script.
-            3 | 7 | 8 | 9 | 14 | 21 => {
+            3 | 7 | 8 | 14 | 21 => {
                 let next = match action {
                     21 => {
                         let mut next = self.rows.clone();
@@ -653,7 +623,6 @@ impl TranscriptPane {
                     }
                     14 => shorten(&self.rows, word),
                     8 => manuscript::align(&self.rows, &input).filter(|v| v != &self.rows),
-                    9 => self.correct_manuscript(&input),
                     _ => replace(
                         &self.rows,
                         &self.query,
@@ -664,7 +633,6 @@ impl TranscriptPane {
                 let Some(next) = next else {
                     let message = match action {
                         8 => t("transcript.scriptMismatch"),
-                        9 => t("transcript.lineMismatch"),
                         14 => t("transcript.noBreak"),
                         _ => t("transcript.noReviewChange"),
                     };
@@ -934,17 +902,14 @@ mod tests {
             rows: super::super::tests::rows(),
             ..Default::default()
         };
-        let text = pane.manuscript_text().replace("So, we", "Hello");
-        assert_eq!(text.lines().count(), pane.rows.len());
-        assert!(!text.contains('｜'));
-        let edited = pane.correct_manuscript(&text).unwrap();
-        assert_eq!(edited[1].text(), "Hello");
-        assert_eq!(edited[2], pane.rows[2]);
-        assert!(pane.correct_manuscript(&text.replace(']', "")).is_none());
-        assert!(
-            pane.correct_manuscript(&format!("{text} ｜ extra"))
-                .is_none()
-        );
+        let text = pane.manuscript_text();
+        assert_eq!(text.lines().count(), 2);
+        assert!(!text.contains('['));
+        let pasted = manuscript::align(&pane.rows, "So, we We can't go!").unwrap();
+        assert_eq!(pasted[0], pane.rows[0]);
+        assert_eq!(pasted[2], pane.rows[2]);
+        assert_eq!(pasted[3].text(), "We can't go!");
+        assert!(manuscript::align(&pane.rows, "unrelated").is_none());
     }
 
     #[test]

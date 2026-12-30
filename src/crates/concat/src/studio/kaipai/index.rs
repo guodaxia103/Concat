@@ -108,22 +108,22 @@ impl Index {
             return;
         }
         let detail = if animated || kind == "sticker" {
-            t("kaipai.motion")
+            asset_text("kaipai.motion")
         } else {
-            t("kaipai.static")
+            asset_text("kaipai.static")
         };
         let title = doc_view::title(&first.item);
         let name = match kind {
             "font" => title.map(|v| v.font_family.clone()).unwrap_or_default(),
-            "sticker" => t("kaipai.rays"),
+            "sticker" => asset_text("kaipai.rays"),
             "effect" => first.item.name.clone(),
-            "motion" => t("kaipai.motion"),
+            "motion" => asset_text("kaipai.motion"),
             _ => title
                 .map(|v| v.content.replace('\n', " "))
                 .unwrap_or_default(),
         };
         let detail = if kind == "effect" {
-            t("kaipai.approx")
+            asset_text("kaipai.approx")
         } else {
             detail
         };
@@ -320,7 +320,7 @@ impl Index {
                     Asset {
                         group: "dress",
                         name: row.name.clone(),
-                        detail: format!("{} · {code}", t("kaipai.inferred")),
+                        detail: format!("{} · {code}", asset_text("kaipai.inferred")),
                         action: Action::Layers(parts),
                         image: None,
                     },
@@ -351,7 +351,7 @@ impl Index {
                     Asset {
                         group: "cover",
                         name: name.clone(),
-                        detail: format!("{} · {id}", t("kaipai.only")),
+                        detail: format!("{} · {id}", asset_text("kaipai.only")),
                         action: Action::Cover,
                         image,
                     },
@@ -478,7 +478,7 @@ pub(super) fn scan() -> Result<Vec<Asset>, String> {
             Asset {
                 group: "audio",
                 name,
-                detail: format!("{} · {id}", t("kaipai.play")),
+                detail: format!("{} · {id}", asset_text("kaipai.play")),
                 action: Action::Audio(path),
                 image: None,
             },
@@ -494,8 +494,8 @@ pub(super) fn scan() -> Result<Vec<Asset>, String> {
                 format!("{group}:{id}"),
                 Asset {
                     group,
-                    name: t(&format!("kaipai.{key}")),
-                    detail: format!("{} · {id}", t("kaipai.approx")),
+                    name: asset_text(&format!("kaipai.{key}")),
+                    detail: format!("{} · {id}", asset_text("kaipai.approx")),
                     action,
                     image: None,
                 },

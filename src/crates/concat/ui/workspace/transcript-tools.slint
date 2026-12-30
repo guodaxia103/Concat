@@ -235,7 +235,12 @@ export component TranscriptTools inherits FocusScope {
                 ReviewAction {
                     label: I18n.t("transcript.matchNow"); primary: true;
                     enabled: root.input != "" && root.input.character-count <= 5000;
-                    clicked => { root.pending = true; Transcript.toolbar-action(8,0,0,root.input); }
+                    clicked => {
+                        let retry = Transcript.stopped-drop;
+                        root.pending = true;
+                        Transcript.toolbar-action(8,0,0,root.input);
+                        if (retry) { Transcript.dismiss(); }
+                    }
                 }
             }
         }
@@ -320,10 +325,12 @@ export component TranscriptTools inherits FocusScope {
                 vertical-scrollbar-policy: always-off;
                 horizontal-scrollbar-policy: always-off;
                 for line[i] in Transcript.lines: Rectangle {
+                    width: rows.visible-width;
+                    // Keep the measured root for recycling, clip empty rows at zero height.
+                    clip: true;
                     property <int> columns: Math.max(1,Math.floor((self.width - 70px)/36px));
                     height: line.text == "" ? 0px : Math.max(50px, body.preferred-height + 12px)
                         + (root.line == i && line.words.length > 1 && line.words[1].kind != TranscriptKind.sound ? Math.ceil(line.words.length / self.columns)*30px : 0px);
-                    visible: self.height > 0px;
                     background: root.line == i ? #263251 : pick.has-hover ? #34383e : transparent;
                     property <length> head: Math.max(50px,body.preferred-height + 12px);
                     Text { x: 14px; y: 0; height: parent.head; width: 38px; text: line.time; font-size: 11px; color: #bdc5d3; vertical-alignment: center; }
@@ -352,7 +359,11 @@ export component TranscriptTools inherits FocusScope {
                     }
                 }
             }
-            FlickScrollbar { x: parent.width - self.width; height: rows.height; y: 0; content: rows.content-height; content-y <=> rows.content-y; }
+            FlickScrollbar {
+                x: parent.width - self.width; height: rows.height; y: 0;
+                wheel-through: true;
+                content: rows.content-height; content-y <=> rows.content-y;
+            }
             footer := VerticalLayout {
                 x: 8px; width: parent.width - 16px; height: self.preferred-height;
                 y: parent.height - self.height;

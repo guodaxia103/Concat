@@ -395,12 +395,12 @@ pub(super) fn pack(studio: &mut Studio, key: i32, assets: &Assets) {
     let result = if (-10999..=-1000).contains(&key) {
         let code = format!("SEC{:04}", -key - 1000);
         let Some(row) = inventory().into_iter().find(|p| p.code == code) else {
-            studio.notify(&t("kaipai.packFail"), true);
+            studio.notify(&asset_text("kaipai.packFail"), true);
             return;
         };
         let presets = palette(&row, &assets.lock().unwrap());
         if !row.candidate.is_empty() && presets.looks.is_empty() {
-            studio.notify(&t("kaipai.presetsMissing"), true);
+            studio.notify(&asset_text("kaipai.presetsMissing"), true);
             return;
         }
         pack::plan_profile(&studio.document, &root, &row, &presets, &locked)
@@ -423,7 +423,7 @@ pub(super) fn pack(studio: &mut Studio, key: i32, assets: &Assets) {
             session.set_selection(selection);
             if let Err(e) = session.commit_timeline(*draft) {
                 log::warn!("pack commit failed: {e}");
-                studio.notify(&t("kaipai.packFail"), true);
+                studio.notify(&asset_text("kaipai.packFail"), true);
                 return;
             }
             studio.echo = None;
@@ -431,7 +431,7 @@ pub(super) fn pack(studio: &mut Studio, key: i32, assets: &Assets) {
             studio.selection.clear();
             studio.after_change();
             studio.notify(
-                &t(if missing > 0 {
+                &asset_text(if missing > 0 {
                     "kaipai.partial"
                 } else if exact {
                     "kaipai.packed"
@@ -443,11 +443,11 @@ pub(super) fn pack(studio: &mut Studio, key: i32, assets: &Assets) {
         }
         Ok(Plan::Captions) => {
             studio.handle(crate::Msg::Captions(crate::CaptionsMsg::Open));
-            studio.notify(&t("kaipai.cues"), false);
+            studio.notify(&asset_text("kaipai.cues"), false);
         }
         Err(e) => {
             log::warn!("pack unavailable: {e}");
-            studio.notify(&t("kaipai.packFail"), true);
+            studio.notify(&asset_text("kaipai.packFail"), true);
         }
     }
     log::debug!("KaiPai planning and timeline switch: {:?}", now.elapsed());
@@ -465,15 +465,15 @@ pub(super) fn first_look(studio: &mut Studio, asset: &Asset) {
         .collect();
     let Ok(mut draft) = pack::caption_version(&studio.document, &root.join("Concat"), &locked)
     else {
-        studio.notify(&t("kaipai.needCaptions"), true);
+        studio.notify(&asset_text("kaipai.needCaptions"), true);
         return;
     };
     let Ok(command) = apply::dress(draft.tables(), asset, |lane| studio.lane_locked(lane)) else {
-        studio.notify(&t("kaipai.needCaptions"), true);
+        studio.notify(&asset_text("kaipai.needCaptions"), true);
         return;
     };
     if concat_doc::commands::apply(&mut draft, &command).is_err() {
-        studio.notify(&t("kaipai.syncError"), true);
+        studio.notify(&asset_text("kaipai.syncError"), true);
         return;
     }
     let selection = studio.selected_ids();
@@ -482,7 +482,7 @@ pub(super) fn first_look(studio: &mut Studio, asset: &Asset) {
     };
     session.set_selection(selection);
     if session.commit_timeline(draft).is_err() {
-        studio.notify(&t("kaipai.syncError"), true);
+        studio.notify(&asset_text("kaipai.syncError"), true);
         return;
     }
     studio.echo = None;

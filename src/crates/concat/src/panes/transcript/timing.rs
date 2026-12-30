@@ -9,7 +9,7 @@ use concat_footage::transcript::What;
 /// The first CTC token often starts in the blank preceding the sound. Use
 /// sustained energy, bounded by the first token. A continuous utterance
 /// has no clear attack, so use the centre of the first encoder interval.
-fn onset(sound: &Sound, word: &Word, floor: i8) -> f64 {
+fn previous_onset(sound: &Sound, word: &Word, floor: i8) -> f64 {
     let width = (word.end - word.start).clamp(0., 0.24);
     let bins = sound.levels_in(word.start, word.start + width);
     let Some(i) = bins.windows(3).position(|w| w.iter().all(|&v| v > floor)) else {
@@ -18,6 +18,39 @@ fn onset(sound: &Sound, word: &Word, floor: i8) -> f64 {
     let attack = i as f64 / LEVELS as f64;
     let delay = if i <= 1 { width * 0.5 } else { attack + 0.02 };
     word.start + delay.min(width * 0.8)
+}
+
+// A short token may end during the consonant. Allow two more bins to
+// confirm the attack, but never borrow a start from the next token.
+fn onset(sound: &Sound, word: &Word, floor: i8) -> f64 {
+    let width = (word.end - word.start).clamp(0., 0.24);
+    let bins = sound.levels_in(word.start, word.start + width + 0.02);
+    let Some(i) = bins
+        .windows(3)
+        .position(|run| run.iter().all(|&v| v > floor))
+    else {
+        return word.start;
+    };
+    let hz = LEVELS as f64;
+    let attack = i as f64 / hz;
+    if attack >= width {
+        return word.start;
+    }
+    let delay = if i <= 1 {
+        width * 0.5
+    } else if word.end - word.start >= 0.36
+        && sound
+            .speech
+            .first()
+            .is_some_and(|&(start, _)| (start - word.start).abs() < 0.08)
+    {
+        // Isolated, sustained opening word after a quiet lead-in. The
+        // energy ramp can include a breath before the voiced part.
+        (attack + 0.06).min(width * 0.75)
+    } else {
+        attack + 0.02
+    };
+    word.start + delay.min((width - 0.02).max(0.)).max(0.)
 }
 
 pub(super) fn caption_starts(doc: &Model, sequence: SequenceId, facts: &Facts, rows: &mut [Row]) {
@@ -60,12 +93,17 @@ pub(super) fn caption_starts(doc: &Model, sequence: SequenceId, facts: &Facts, r
         ) else {
             continue;
         };
-        let start = onset(&known.sound, word, floor);
-        if let Some((at, _)) =
-            concat_doc::commands::plays(item, doc_view::tick(start), doc_view::tick(word.end))
-            && at > row.at
-            && at < first.to
-        {
+        let map_start = |start| {
+            let (at, _) =
+                concat_doc::commands::plays(item, doc_view::tick(start), doc_view::tick(word.end))?;
+            (at > row.at && at < first.to).then_some(at)
+        };
+        // A previously published and proofread title is authoritative.
+        let old = (!anchors.is_empty())
+            .then(|| map_start(previous_onset(&known.sound, word, floor)))
+            .flatten()
+            .filter(|at| anchors.contains(at));
+        if let Some(at) = old.or_else(|| map_start(onset(&known.sound, word, floor))) {
             row.at = at;
         }
     }
@@ -144,6 +182,62 @@ pub(super) fn pauses(
     cuts.extend(added);
 }
 
+/// Adjust previously accepted spans only. Do not promote a short pause
+/// past the user's threshold just because its safety padding shrank.
+pub(super) fn trim_padding(
+    sound: &Sound,
+    said: &Said,
+    settings: &Pauses,
+    (from, to): (f64, f64),
+    cuts: &mut [(f64, f64)],
+) {
+    if said.exact || cuts.is_empty() {
+        return;
+    }
+    let Some(level) = sound.speech_level() else {
+        return;
+    };
+    let floor = level.saturating_sub(12).min(-36);
+    // Native padding is deliberately generous. Reclaim only contiguous
+    // room tone on the edges of an already confirmed cut. Stop at any
+    // token, the clip edge or a sound above the noise threshold. The native
+    // planner will still round inwards and protect overlapping clips.
+    for (start, end) in cuts.iter_mut() {
+        let next = said.words.partition_point(|w| w.end <= *start);
+        let Some(right) = said
+            .words
+            .get(next)
+            .filter(|w| w.start >= *end && w.start < to)
+        else {
+            continue;
+        };
+        let left = next
+            .checked_sub(1)
+            .map(|j| said.words[j].end)
+            .unwrap_or(from);
+        if left > *start || right.start - left.max(from) < settings.shortest {
+            continue;
+        }
+        // Leave at least a bin before the next attack, and two after a fading vowel.
+        let guard = 0.01;
+        let quiet = |v: &&i8| **v <= floor;
+        let head = sound
+            .levels_in(left.max(from).max(*start - 0.18), *start)
+            .iter()
+            .rev()
+            .take_while(quiet)
+            .count();
+        let tail = sound
+            .levels_in(*end, right.start.min(*end + 0.18))
+            .iter()
+            .take_while(quiet)
+            .count();
+        let extra = |bins: usize| (bins as f64 / LEVELS as f64 - guard).max(0.);
+        *start = (*start - extra(head.saturating_sub(1))).max(from).max(left);
+        *end = (*end + extra(tail)).min(right.start).min(to);
+    }
+}
+
 // CTC boundaries can sit in the leading blank or just before the final
 // vowel decays. Prefer a quiet frame on either side, never exceeding the
 // range the native edit planner has already approved.
@@ -175,8 +269,8 @@ fn retake_edges(doc: &Model, facts: &Facts, first: &Piece, last: &Piece) -> Opti
         .windows(3)
         .position(|run| run.iter().all(quiet))
         .unwrap_or(0);
-    let from = start + prefix.saturating_sub(2) as f64 / LEVELS as f64;
-    let to = end + tail as f64 / LEVELS as f64;
+    let from = start + prefix as f64 / LEVELS as f64;
+    let to = end + tail.saturating_sub(1) as f64 / LEVELS as f64;
     concat_doc::commands::plays(item, doc_view::tick(from), doc_view::tick(to))
 }
 
@@ -278,6 +372,42 @@ mod tests {
         said.exact = false;
         sound.speech = vec![(0., 2.)];
         assert!(run(&sound, &said).is_empty());
+    }
+
+    #[test]
+    fn short_consonant_can_be_confirmed_across_a_token_boundary() {
+        let mut s = Sound {
+            levels: vec![-70; 100],
+            ..Default::default()
+        };
+        s.levels[16..26].fill(-19);
+        let at = onset(&s, &word(0., 0.18), -35);
+        assert!((0.15..0.18).contains(&at));
+        assert_eq!(onset(&s, &word(0., 0.16), -35), 0.);
+    }
+
+    #[test]
+    fn padding_only_shrinks_in_verified_quiet_inside_the_clip() {
+        let mut sound = Sound {
+            seconds: 2.,
+            levels: vec![-70; 200],
+            speech: vec![(0.6, 1.)],
+        };
+        sound.levels[54..90].fill(-19);
+        let said = Said {
+            words: vec![word(0.6, 0.9)],
+            ..Default::default()
+        };
+        let mut cuts = vec![(0.1, 0.42)];
+        trim_padding(
+            &sound,
+            &said,
+            &TranscriptPane::default().settings,
+            (0.1, 1.0),
+            &mut cuts,
+        );
+        assert_eq!(cuts[0].0, 0.1);
+        assert!((0.5..0.54).contains(&cuts[0].1));
     }
 
     #[test]

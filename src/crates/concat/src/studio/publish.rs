@@ -77,12 +77,13 @@ impl Studio {
             Transcript, TranscriptKind, TranscriptLineData, TranscriptStage, TranscriptWordData,
         };
         let pane = &self.transcript;
-        app.global::<Transcript>()
-            .set_open_request(pane.open_request);
-        if !pane.shown {
+        let page = app.global::<Transcript>();
+        page.set_open_request(pane.open_request);
+        page.set_recognizing_drop(pane.recognizing_drop());
+        page.set_stopped_drop(pane.stopped_drop());
+        if !pane.shown && !pane.recognizing_drop() {
             return;
         }
-        let page = app.global::<Transcript>();
         let length = |seconds: f64| SharedString::from(format!("{seconds:.1} s"));
         let clock = |at: concat_doc::Tick| -> SharedString {
             let at = doc_view::secs(at).max(0.0) as u64;

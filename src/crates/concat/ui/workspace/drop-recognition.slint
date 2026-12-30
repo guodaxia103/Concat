@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Concat contributors
+
+import { Transcript, TranscriptStage } from "transcript-page.slint";
+import { I18n } from "../i18n.slint";
+import { Theme } from "../theme/theme.slint";
+
+// Only instantiated during automatic recognition. The scrim covers the
+// whole window but leaves the native window controls and drag area usable.
+export component DropRecognition inherits FocusScope {
+    in property <length> title-height;
+    init => { root.focus(); }
+    key-pressed(event) => {
+        if (event.text == Key.Escape) { Transcript.cancel(); }
+        return accept;
+    }
+    Rectangle { background: #000000b3; }
+    TouchArea {
+        y: root.title-height;
+        height: parent.height - self.y;
+        scroll-event(e) => { return accept; }
+    }
+    Rectangle {
+        width: Math.min(250px, parent.width - 16px);
+        height: 252px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: 16px;
+        background: Theme.dark ? #15171a : Theme.panel;
+
+        // A moving ring signals work even when the decoder has no percentage.
+        Rectangle {
+            width: 76px; height: 76px;
+            x: (parent.width - self.width) / 2;
+            y: 22px;
+            border-radius: 38px;
+            transform-rotation: Math.mod(animation-tick() / 1ms, 1300) * 360deg / 1300;
+            background: @conic-gradient(#2747ff 0deg, #2773e5 60deg, #33ebeb 150deg,
+                #abf9ff 190deg, #e479cf 236deg, #6637c8 295deg, #2747ff 360deg);
+            Rectangle {
+                x: 5px; y: 8px;
+                height: 62px; width: 62px;
+                border-radius: 31px;
+                background: Theme.dark ? #15171a : Theme.panel;
+            }
+            Rectangle {
+                width: parent.width; height: parent.height;
+                background: @radial-gradient(circle, #15171a00 53%, #15171a66 61%, #15171a00 75%);
+            }
+        }
+        Text {
+            x: 12px; y: 112px;
+            width: parent.width - 24px; height: 44px;
+            text: I18n.t("transcript.recognizing");
+            font-size: 16px;
+            color: Theme.dark ? #fafafa : Theme.fg;
+            wrap: word-wrap;
+            overflow: elide;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+        Text {
+            x: 12px; y: 151px;
+            width: parent.width - 24px; height: 30px;
+            text: Transcript.stage == TranscriptStage.looking
+                ? I18n.t("transcript.findingPauses") : I18n.t("transcript.reviewAfterRecognition");
+            color: Theme.dark ? #9299a6 : Theme.fg-muted;
+            font-size: 12px;
+            wrap: word-wrap;
+            overflow: elide;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+        Rectangle {
+            width: Math.min(parent.width - 20px, Math.max(88px, label.preferred-width + 24px));
+            height: 32px;
+            x: (parent.width - self.width) / 2;
+            y: parent.height - self.height - 24px;
+            border-radius: 6px;
+            background: hit.pressed ? #343940 : hit.has-hover ? #2e3238 : #222529;
+            accessible-role: button;
+            accessible-label: label.text;
+            accessible-action-default => { Transcript.cancel(); }
+            label := Text {
+                text: I18n.t("common.cancel");
+                color: #e8e9ec;
+                font-size: 12px;
+                vertical-alignment: center;
+                horizontal-alignment: center;
+            }
+            hit := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { Transcript.cancel(); }
+            }
+        }
+    }
+}

@@ -75,7 +75,7 @@ fn installed_assets_round_trip() {
                 a.group == "dress" && (a.name == row.name || a.detail.ends_with(&row.code))
             }) {
                 available += 1;
-                inferred += usize::from(asset.detail.starts_with(&t("kaipai.inferred")));
+                inferred += usize::from(asset.detail.starts_with(&asset_text("kaipai.inferred")));
             } else {
                 println!("preview only: {}", row.code);
             }

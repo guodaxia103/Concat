@@ -14,6 +14,9 @@ global ScrollSkin {
 }
 
 export component ThinScrollbar inherits Rectangle {
+    // A ListView directly behind the gutter can handle wheel momentum itself.
+    in property <bool> wheel-through;
+    out property <bool> dragging: grab.pressed;
     /// visible extent of the thing being scrolled
     in property <length> viewport;
     /// its full extent
@@ -70,7 +73,7 @@ export component ThinScrollbar inherits Rectangle {
         mouse-cursor: default;
 
         scroll-event(event) => {
-            if (root.overflow <= 0px || event.delta-y == 0px) { return reject; }
+            if (root.wheel-through || root.overflow <= 0px || event.delta-y == 0px) { return reject; }
             root.scrolled(Math.clamp(root.offset - event.delta-y, 0px, root.overflow));
             return accept;
         }

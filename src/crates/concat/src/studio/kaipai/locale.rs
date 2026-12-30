@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Fork-specific copy. Keep both languages paired and follow the active
 //! editor language without adding vendor keys to every upstream catalogue.
-pub(super) fn t(key: &str) -> String {
+pub(super) fn asset_text(key: &str) -> String {
     translate(&crate::i18n::current(), key).to_owned()
 }
 

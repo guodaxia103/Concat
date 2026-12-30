@@ -286,7 +286,7 @@ pub enum Stage {
 pub struct TranscriptPane {
     /// The page is up.
     pub shown: bool,
-    /// A new drop opens quick cut once, without stealing focus when it finishes.
+    /// Open quick cut when the result or a required user action is ready.
     pub open_request: i32,
     automatic: Option<automatic::Placement>,
     recognition: Option<(String, Option<String>)>,
@@ -441,17 +441,19 @@ impl TranscriptPane {
                 self.follow(studio);
             }
             TranscriptMsg::Download => {
+                self.retry_drop(None);
                 self.then_listen = true;
                 let id = best_model(studio).to_owned();
                 studio.handle(Msg::Settings(SettingsMsg::ModelDownload(id)));
             }
             TranscriptMsg::Listen => {
+                self.retry_drop(None);
                 self.then_listen = true;
                 self.follow(studio);
             }
             TranscriptMsg::FindPauses => self.hear(studio),
             TranscriptMsg::Cancel => {
-                self.automatic = None;
+                self.stop_drop();
                 self.then_listen = false;
                 self.cancel.store(true, Ordering::Relaxed);
                 studio.host.transcriber.cancel();
@@ -476,8 +478,12 @@ impl TranscriptPane {
             TranscriptMsg::Progress(done, next) => self.progress = (done, next),
             TranscriptMsg::PublishPlacement => self.publish_placement(studio),
             TranscriptMsg::Ended(result) => {
-                if result.is_err() && self.automatic.take().is_some() {
+                if result.is_err() && self.active_drop() {
+                    self.stop_drop();
                     self.then_listen = false;
+                    if matches!(result, Err(Halt::Failed(_))) {
+                        self.open_review();
+                    }
                 }
                 self.work = Work::Idle;
                 if let Err(Halt::Failed(error)) = result {
@@ -587,6 +593,11 @@ impl TranscriptPane {
                     self.find = (self.find + step) % count;
                     self.go_to_find(studio);
                 }
+            }
+            TranscriptMsg::ToolbarAction(8, _, _, input) if self.stopped_drop() => {
+                self.retry_drop(Some(input));
+                self.then_listen = true;
+                self.follow(studio);
             }
             TranscriptMsg::ToolbarAction(action, line, word, input) => {
                 self.review_action(action, line, word, input, studio);
@@ -870,7 +881,7 @@ impl TranscriptPane {
     /// and a worker sent for what is not.
     pub fn follow(&mut self, studio: &Studio) {
         self.check_placement(studio);
-        if !self.shown && self.automatic.is_none() {
+        if !self.shown && !self.active_drop() {
             return;
         }
         let key = model(studio).map(|id| (id, language(studio)));
@@ -1811,6 +1822,9 @@ fn talking_pauses(
                     }
                     true
                 });
+                if sensevoice && hints.is_empty() {
+                    timing::trim_padding(sound, said, settings, (from, to), &mut source);
+                }
             }
             Some(Cuts { clip, source })
         })
