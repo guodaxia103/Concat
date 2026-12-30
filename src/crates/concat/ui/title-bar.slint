@@ -52,6 +52,10 @@ component WindowButton inherits Rectangle {
     }
 
     touch := TouchArea {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
         enabled: root.enabled;
         clicked => { root.clicked(); }
     }
@@ -79,6 +83,10 @@ component MenuLabel inherits Rectangle {
     }
 
     touch := TouchArea {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
@@ -105,6 +113,10 @@ component HeaderIconButton inherits Rectangle {
     }
 
     touch := TouchArea {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
@@ -183,36 +195,6 @@ export component TitleBar inherits Rectangle {
     property <length> press-x: 0px;
     property <length> press-y: 0px;
 
-    // Whatever is not a control drags the window. Declared first so every
-    // control sits above it and takes its own presses; Texts and plain
-    // Rectangles are not hit targets, so presses on them fall through here.
-    drag := TouchArea {
-        pointer-event(event) => {
-            if (event.kind == PointerEventKind.down
-                && event.button == PointerEventButton.left) {
-                root.drag-armed = true;
-                root.press-x = self.mouse-x;
-                root.press-y = self.mouse-y;
-            } else if (event.kind == PointerEventKind.up
-                || event.kind == PointerEventKind.cancel) {
-                root.drag-armed = false;
-            }
-        }
-        moved => {
-            if (root.drag-armed && self.pressed) {
-                if (Math.abs(self.mouse-x - root.press-x) > 4px
-                    || Math.abs(self.mouse-y - root.press-y) > 4px) {
-                    root.drag-armed = false;
-                    root.begin-drag();
-                }
-            }
-        }
-        double-clicked => {
-            root.drag-armed = false;
-            root.toggle-maximize();
-        }
-    }
-
     HorizontalLayout {
         x: 0;
         y: 0;
@@ -271,7 +253,39 @@ export component TitleBar inherits Rectangle {
             }
         }
 
-        free-space := Rectangle { horizontal-stretch: 1; }
+        // The layout is above the title-bar background. A drag region declared
+        // before it is covered even when its geometry is correct. Make the
+        // stretchable gap the actual TouchArea so it receives blank-strip
+        // presses while controls keep their own hit targets.
+        free-space := TouchArea {
+            horizontal-stretch: 1;
+            height: parent.height;
+
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down
+                    && event.button == PointerEventButton.left) {
+                    root.drag-armed = true;
+                    root.press-x = self.mouse-x;
+                    root.press-y = self.mouse-y;
+                } else if (event.kind == PointerEventKind.up
+                    || event.kind == PointerEventKind.cancel) {
+                    root.drag-armed = false;
+                }
+            }
+            moved => {
+                if (root.drag-armed && self.pressed) {
+                    if (Math.abs(self.mouse-x - root.press-x) > 4px
+                        || Math.abs(self.mouse-y - root.press-y) > 4px) {
+                        root.drag-armed = false;
+                        root.begin-drag();
+                    }
+                }
+            }
+            double-clicked => {
+                root.drag-armed = false;
+                root.toggle-maximize();
+            }
+        }
 
         if root.layout-available && !root.minimal && !root.covered: VerticalLayout {
             alignment: center;
@@ -321,6 +335,10 @@ export component TitleBar inherits Rectangle {
                 }
 
                 account-touch := TouchArea {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: parent.height;
                     mouse-cursor: pointer;
                     clicked => {
                         root.account-clicked(account.absolute-position.x - root.absolute-position.x
@@ -380,6 +398,10 @@ export component TitleBar inherits Rectangle {
                 }
 
                 export-touch := TouchArea {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: parent.height;
                     mouse-cursor: pointer;
                     clicked => { root.export-clicked(); }
                 }

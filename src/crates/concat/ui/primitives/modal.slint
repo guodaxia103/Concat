@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Jareer Abdullah
 
+import { FlickScrollbar } from "scrollbar.slint";
 import { I18n } from "../i18n.slint";
 import { Theme } from "../theme/theme.slint";
 import { Glyph, Icon } from "../icons.slint";
@@ -248,15 +249,22 @@ export component Modal inherits Rectangle {
                 min-height: 0px;
                 vertical-stretch: 1;
                 interactive: content.preferred-height > self.height;
-                viewport-height: Math.max(self.height, content.preferred-height);
+                content-height: Math.max(self.height, content.preferred-height);
 
                 content := VerticalLayout {
                     width: scroller.width;
-                    height: scroller.viewport-height;
+                    height: scroller.content-height;
 
                     @children
                 }
             }
+        }
+        FlickScrollbar {
+            x: parent.width - self.width;
+            y: body.y + scroller.y;
+            height: scroller.height;
+            content: scroller.content-height;
+            content-y <=> scroller.content-y;
         }
     }
 }

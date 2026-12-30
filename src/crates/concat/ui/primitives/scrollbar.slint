@@ -3,16 +3,16 @@
 
 import { Theme } from "../theme/theme.slint";
 
-// The thin scrollbar.
-//
-// An 8px gutter with a transparent track, no buttons and no corner, and a
-// fully rounded thumb in `line-strong`, inset 2px on every side so the visible
-// thumb is 4px wide and centred in a gutter twice that. The gutter is a hit
-// target and the mark inside it is small enough to sit over content without
-// ever being mistaken for it.
-//
-// It is a control, not an indicator: it can be dragged, and a bar that looks
-// grabbable and is not is worse than none.
+// Shared geometry and palette. The mark grows out to the edge without
+// shifting the viewport or shrinking the pointer target.
+global ScrollSkin {
+    out property <length> thin: 2px;
+    out property <length> wide: 4px;
+    out property <length> inset: 1px;
+    out property <brush> rest: Theme.dark ? #2b2e33 : Theme.line-strong;
+    out property <brush> active: Theme.dark ? #404347 : Theme.fg-dim;
+}
+
 export component ThinScrollbar inherits Rectangle {
     /// visible extent of the thing being scrolled
     in property <length> viewport;
@@ -33,12 +33,12 @@ export component ThinScrollbar inherits Rectangle {
     callback scrolled(offset: length);
 
     property <length> overflow: Math.max(0px, root.content - root.viewport);
-    property <length> thumb-h: Math.max(root.min-thumb,
+    property <length> thumb-h: Math.max(Math.min(root.min-thumb,root.viewport),
         Math.min(root.viewport * root.max-thumb,
             root.viewport * root.viewport / Math.max(root.content, 1px)));
     property <length> travel: Math.max(0px, root.viewport - root.thumb-h);
     property <length> thumb-y: root.overflow > 0px
-        ? root.travel * Math.min(root.offset, root.overflow) / root.overflow
+        ? root.travel * Math.clamp(root.offset, 0px, root.overflow) / root.overflow
         : 0px;
 
     width: 8px;
@@ -48,15 +48,13 @@ export component ThinScrollbar inherits Rectangle {
     visible: root.overflow > 0px;
 
     thumb := Rectangle {
-        // Keep the visible thumb on the pane's outer edge. The 8px track
-        // remains the hit target, while the 4px mark matches KaiPai's
-        // right-edge scrollbar instead of appearing inset from the panel.
-        x: 4px;
+        property <bool> active: grab.pressed || grab.has-hover;
+        x: parent.width - self.width - (self.active ? 0px : ScrollSkin.inset);
         y: root.thumb-y;
-        width: 4px;
+        width: self.active ? ScrollSkin.wide : ScrollSkin.thin;
         height: root.thumb-h;
-        border-radius: 2px;
-        background: (grab.pressed || grab.has-hover) ? Theme.fg-dim : Theme.line-strong;
+        border-radius: self.width / 2;
+        background: self.active ? ScrollSkin.active : ScrollSkin.rest;
 
         animate background { duration: 100ms; easing: cubic-bezier(0.4, 0, 0.2, 1); }
     }
@@ -70,6 +68,12 @@ export component ThinScrollbar inherits Rectangle {
         property <length> from;
 
         mouse-cursor: default;
+
+        scroll-event(event) => {
+            if (root.overflow <= 0px || event.delta-y == 0px) { return reject; }
+            root.scrolled(Math.clamp(root.offset - event.delta-y, 0px, root.overflow));
+            return accept;
+        }
 
         pointer-event(event) => {
             if (event.kind == PointerEventKind.down) {
@@ -89,7 +93,7 @@ export component ThinScrollbar inherits Rectangle {
         }
 
         moved => {
-            if (root.travel > 0px) {
+            if (self.pressed && root.travel > 0px) {
                 root.scrolled(Math.max(0px, Math.min(root.overflow,
                     self.from + (self.absolute-position.y + self.mouse-y - self.origin)
                         * root.overflow / root.travel)));
@@ -98,7 +102,16 @@ export component ThinScrollbar inherits Rectangle {
     }
 }
 
-// The same bar laid on its side: an 8px-tall gutter under something that
+// Flickable and ListView use a negative scroll position. Keep their own
+// viewport and hit testing, and bind only the offset to this overlay.
+export component FlickScrollbar inherits ThinScrollbar {
+    in-out property <length> content-y;
+    viewport: self.height;
+    offset: -self.content-y;
+    scrolled(to) => { self.content-y = -to; }
+}
+
+// The same bar laid on its side: a horizontal gutter under something that
 // scrolls across, the lanes of the timeline. One component per axis rather
 // than an orientation switch, because every binding above names an axis
 // and a switch would double each of them.
@@ -115,12 +128,12 @@ export component ThinHScrollbar inherits Rectangle {
     callback scrolled(offset: length);
 
     property <length> overflow: Math.max(0px, root.content - root.viewport);
-    property <length> thumb-w: Math.max(root.min-thumb,
+    property <length> thumb-w: Math.max(Math.min(root.min-thumb,root.viewport),
         Math.min(root.viewport * root.max-thumb,
             root.viewport * root.viewport / Math.max(root.content, 1px)));
     property <length> travel: Math.max(0px, root.viewport - root.thumb-w);
     property <length> thumb-x: root.overflow > 0px
-        ? root.travel * Math.min(root.offset, root.overflow) / root.overflow
+        ? root.travel * Math.clamp(root.offset, 0px, root.overflow) / root.overflow
         : 0px;
 
     // Twelve pixels to aim at, with a thumb that fattens under the pointer:
@@ -131,11 +144,12 @@ export component ThinHScrollbar inherits Rectangle {
 
     thumb := Rectangle {
         x: root.thumb-x;
-        y: (root.height - self.height) / 2;
+        property <bool> active: grab.pressed || grab.has-hover;
+        y: root.height - self.height - (self.active ? 0px : ScrollSkin.inset);
         width: root.thumb-w;
-        height: (grab.pressed || grab.has-hover) ? 8px : 5px;
+        height: self.active ? ScrollSkin.wide : ScrollSkin.thin;
         border-radius: self.height / 2;
-        background: (grab.pressed || grab.has-hover) ? Theme.fg-dim : Theme.line-strong;
+        background: self.active ? ScrollSkin.active : ScrollSkin.rest;
 
         animate background { duration: 100ms; easing: cubic-bezier(0.4, 0, 0.2, 1); }
     }
@@ -173,7 +187,7 @@ export component ThinHScrollbar inherits Rectangle {
         }
 
         moved => {
-            if (root.travel > 0px) {
+            if (self.pressed && root.travel > 0px) {
                 root.scrolled(Math.max(0px, Math.min(root.overflow,
                     self.from + (self.absolute-position.x + self.mouse-x - self.origin)
                         * root.overflow / root.travel)));

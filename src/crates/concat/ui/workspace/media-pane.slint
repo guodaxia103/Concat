@@ -9,6 +9,7 @@ import { HairlineSplitter } from "splitter.slint";
 import { PaneKind, PaneSwitcher } from "pane-switcher.slint";
 import { TextAlignment } from "../timeline/model.slint";
 import { CatalogueEntryData, Library } from "../inspector/clip-inspector.slint";
+import { TextCardData } from "../inspector/look-panel.slint";
 import { SearchField } from "../inspector/controls.slint";
 import { TextPresetData } from "../inspector/style-picker.slint";
 export { TextPresetData }
@@ -37,6 +38,12 @@ export enum MediaKind { video, audio, image }
 /// shelf: what the editor read aloud, which the Media rows leave out.
 export enum MediaFilter { all, video, audio, images, speech, processed }
 
+/// A part of the path to the media folder that is open.
+export struct MediaCrumb {
+    id: int,
+    name: string,
+}
+
 export struct MediaItemData {
     id: int,
     name: string,
@@ -57,12 +64,23 @@ export struct MediaItemData {
     /// a file should look like itself wherever it is drawn.
     wave: string,
     selected: bool,
+    /// Folder rows use these fields; file rows keep their defaults.
+    folder: bool,
+    count: int,
+    renaming: bool,
 }
 
 export struct TemplateCardData {
     path: string,
     name: string,
     dimensions: string,
+}
+
+/// Text styles shared by the Rust shelf and the application UI.
+export global TextShelf {
+    in property <[TextCardData]> cards;
+    in property <[string]> groups;
+    callback shown();
 }
 
 // ── the page strip ───────────────────────────────────────────────────────────
@@ -1559,6 +1577,10 @@ export component MediaPane inherits Rectangle {
     property <bool> has-shelves: root.tab != 10
         && (!root.task-rail || (root.tab != 6 && root.tab != 9 && root.tab != 2));
     property <bool> folded: !root.kp-open && root.task-rail && root.has-shelves && root.page-w < 340px;
+    /// The page scroller reaches the pane edge, including the 10px content
+    /// gutter left by the workspace shell. Without this allowance its thumb
+    /// sits visibly inside the pane, unlike KaiPai's edge-aligned bar.
+    property <length> page-scroll-bleed: 10px;
     property <bool> browse;
     changed folded => { root.browse = false; }
     /// The bin, already narrowed to `filter`. Filtering happens on the Rust
@@ -1616,6 +1638,12 @@ export component MediaPane inherits Rectangle {
     callback captions-subtitles-out();
 
     callback import-media();
+    /// The folder currently open in the media bin and its navigation events.
+    in property <[MediaCrumb]> way;
+    callback open-folder(id: int);
+    callback folder-new();
+    callback renamed(id: int, name: string);
+    callback move-into(id: int, into: int);
     callback filter-changed(filter: MediaFilter);
     /// The sort dropdown beside the import button picked a new order.
     callback sort-changed(index: int);
@@ -1702,6 +1730,7 @@ export component MediaPane inherits Rectangle {
     /// The Audio page is up, or not: a drop of sound files on the window
     /// goes into the library while it is.
     changed tab => {
+        if (root.tab != 10 && Transcript.popup >= 0) { Transcript.dismiss(); }
         root.template-searching = false;
         root.kp-favorites = false;
         root.browse = false;
@@ -1864,7 +1893,9 @@ export component MediaPane inherits Rectangle {
         // which is why the hairline is a child of this row and not a border on
         // the pill below it.
         Rectangle {
-            height: 52px;
+            // The task rail already names the transcript on all its subpages.
+            height: root.task-rail && root.tab == 10 && Transcript.lines.length > 0 ? 0px : 52px;
+            visible: self.height > 0px;
 
             Rectangle {
                 y: parent.height - 1px;
@@ -2420,7 +2451,7 @@ export component MediaPane inherits Rectangle {
             pages := PaneScroll {
                 visible: root.tab != 10 && !root.browse;
                 x: root.sidebar > 0px ? root.sidebar + 1px : 0px;
-                width: Math.max(0px, parent.width - self.x);
+                width: Math.max(0px, parent.width - self.x + root.page-scroll-bleed);
                 height: parent.height;
 
                 if root.tab == 0: HorizontalLayout {

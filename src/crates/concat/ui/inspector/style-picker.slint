@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+
+import { TextAlignment } from "../timeline/model.slint";
+
+/// The text style data shared by the library shelf and the editor's text
+/// controls.  The visual picker was moved into the media pane, but this
+/// stable data contract remains imported by that pane and re-exported to the
+/// application UI.
+export struct TextPresetData {
+    id: string,
+    name: string,
+    language: string,
+    sample: string,
+    family: string,
+    weight: int,
+    italic: bool,
+    fill: color,
+    plate: color,
+    plated: bool,
+    stroke: color,
+    stroke-width: float,
+    align: TextAlignment,
+}

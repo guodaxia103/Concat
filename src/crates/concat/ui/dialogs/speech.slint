@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
 
+import { FlickScrollbar } from "../primitives/scrollbar.slint";
 import { ResizeBox } from "../primitives/resize-box.slint";
 import { I18n } from "../i18n.slint";
 import { Theme } from "../theme/theme.slint";
@@ -173,7 +174,7 @@ component SamplePicker inherits Rectangle {
             border-radius: Theme.r;
             clip: true;
 
-            Flickable {
+            flick := Flickable {
                 content-height: root.content-h;
 
                 VerticalLayout {
@@ -232,6 +233,13 @@ component SamplePicker inherits Rectangle {
                         }
                     }
                 }
+            }
+            FlickScrollbar {
+                x: parent.width - self.width;
+                y: flick.y;
+                height: flick.height;
+                content: flick.content-height;
+                content-y <=> flick.content-y;
             }
         }
     }

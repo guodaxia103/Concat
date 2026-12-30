@@ -603,7 +603,7 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
 
     // The window at the size the last session left it, maximised if it
     // was, while Settings > General remembers the layout. A size too big
-    // for this screen is maximised by `platform::fit_to_screen`.
+    // for this screen is clamped by `platform::fit_to_screen`.
     if let Some(layout) = studio
         .prefs
         .layout
@@ -616,6 +616,10 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         {
             app.window()
                 .set_size(slint::LogicalSize::new(width.max(900.0), height.max(560.0)));
+        }
+        if let (Some(x), Some(y)) = (layout.x, layout.y) {
+            app.window()
+                .set_position(slint::PhysicalPosition::new(x, y));
         }
         if layout.maximized {
             app.window().set_maximized(true);
@@ -995,9 +999,10 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     let editor = app.global::<Editor>();
 
     let shelf = studio::kaipai::connect(&app);
-    app.global::<ui::KaiPai>().on_choose(on_window!(|state, key: i32, apply: bool| {
-        shelf.choose(&mut state, key, apply);
-    }));
+    app.global::<ui::KaiPai>()
+        .on_choose(on_window!(|state, key: i32, apply: bool| {
+            shelf.choose(&mut state, key, apply);
+        }));
 
     // ── the launch screen ──
     app.on_start_compose(on_window!(|state| {
@@ -2008,6 +2013,19 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
                 state.handle(Msg::Transcript(M::Dragged { line, word }));
             }
         }));
+        page.on_toggle_row(on_window!(|state, index: i32| {
+            if let Ok(index) = usize::try_from(index) {
+                state.handle(Msg::Transcript(M::ToggleRow(index)));
+            }
+        }));
+        page.on_seek_row(on_window!(|state, index: i32| {
+            if let Ok(index) = usize::try_from(index) {
+                state.handle(Msg::Transcript(M::SeekRow(index)));
+            }
+        }));
+        page.on_select_pauses(on_window!(|state| {
+            state.handle(Msg::Transcript(M::SelectPauses));
+        }));
         page.on_select_all(on_window!(|state| {
             state.handle(Msg::Transcript(M::SelectAll));
         }));
@@ -2055,6 +2073,18 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         page.on_find_next(on_window!(|state, forward: bool| {
             state.handle(Msg::Transcript(M::FindNext(forward)));
         }));
+        page.on_toolbar_action(on_window!(
+            |state, action: i32, line: i32, word: i32, input: SharedString| {
+                if let Ok(action) = usize::try_from(action) {
+                    state.handle(Msg::Transcript(M::ToolbarAction(
+                        action,
+                        line as usize,
+                        word as usize,
+                        input.to_string(),
+                    )));
+                }
+            }
+        ));
     }
     app.global::<crate::ui::CaptionStyles>()
         .on_picked(on_window!(|state, id: SharedString| {

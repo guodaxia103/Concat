@@ -273,6 +273,30 @@ pub fn installed(models: &[ModelState]) -> Vec<&ModelState> {
     models.iter().filter(|model| model.installed).collect()
 }
 
+pub(super) fn chinese_speech(language: Option<&str>) -> bool {
+    match language {
+        None | Some("" | "auto") => crate::i18n::current().starts_with("zh"),
+        Some(code) => matches!(code, "zh" | "yue"),
+    }
+}
+
+/// Both entry points must resolve the same installed row without writing a
+/// preference. A model explicitly selected in Settings takes priority.
+pub(super) fn speech_index(studio: &Studio, language: Option<&str>) -> usize {
+    let rows = installed(&studio.settings.transcribers);
+    let preferred = studio.prefs.transcriber_model.as_deref();
+    let sense = concat_speech::sensevoice::ID;
+    let compatible = |id: &str| id != sense || concat_speech::sensevoice::supports(language);
+    rows.iter()
+        .position(|m| Some(m.id.as_str()) == preferred && compatible(&m.id))
+        .or_else(|| {
+            rows.iter()
+                .position(|m| m.id == sense && chinese_speech(language))
+        })
+        .or_else(|| rows.iter().position(|m| compatible(&m.id)))
+        .unwrap_or(0)
+}
+
 /// The settings sheet's state.
 #[derive(Default)]
 pub struct SettingsPane {
@@ -415,6 +439,8 @@ impl SettingsPane {
                     // on their way through `t`, the tree's through
                     // `I18n.lang`.
                     i18n::select(&language.code, &studio.host.dirs);
+                    // Both the localized notes and the automatic speech model depend on locale.
+                    self.refresh(studio);
                 }
                 studio.prefs.save(&studio.host.dirs);
             }
@@ -1098,7 +1124,9 @@ impl SettingsPane {
                         } else {
                             model.label.clone()
                         },
-                        note: if fast {
+                        note: if model.id == concat_speech::sensevoice::ID {
+                            t("settings.senseVoiceNote")
+                        } else if fast {
                             t("settings.fastCaptionsModelNote")
                         } else {
                             model.blurb.clone()
@@ -1158,6 +1186,15 @@ impl SettingsPane {
                     }
                 })
                 .collect();
+        }
+        if !self.transcribers.iter().any(|m| m.active && m.installed)
+            && chinese_speech(studio.prefs.caption_language.as_deref())
+            && let Some(m) = self
+                .transcribers
+                .iter_mut()
+                .find(|m| m.installed && m.id == concat_speech::sensevoice::ID)
+        {
+            m.active = true;
         }
         // With no voice model chosen, someone whose interface is in a
         // language other than English that the many-voices model reads

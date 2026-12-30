@@ -7,6 +7,7 @@
 // or a project shared from one that did - turns the trigger red and says
 // so, rather than quietly showing the face it fell back to.
 
+import { FlickScrollbar } from "../primitives/scrollbar.slint";
 import { I18n } from "../i18n.slint";
 import { Theme } from "../theme/theme.slint";
 import { Glyph, Icon } from "../icons.slint";
@@ -112,32 +113,43 @@ export component FontPicker inherits Rectangle {
 
                 // Virtual: a machine can have hundreds of families, and
                 // each row is set in its own face.
-                if FontSearch.matches.length > 0: ListView {
+                if FontSearch.matches.length > 0: Rectangle {
                     vertical-stretch: 1;
-                    for name in FontSearch.matches: Rectangle {
-                        height: 28px;
-                        border-radius: Theme.r-sm;
-                        background: row.has-hover ? Theme.field-hover : transparent;
+                    families := ListView {
+                        vertical-scrollbar-policy: always-off;
+                        horizontal-scrollbar-policy: always-off;
+                        for name in FontSearch.matches: Rectangle {
+                            height: 28px;
+                            border-radius: Theme.r-sm;
+                            background: row.has-hover ? Theme.field-hover : transparent;
 
-                        Text {
-                            x: 8px;
-                            width: parent.width - 16px;
-                            height: parent.height;
-                            text: name;
-                            font-family: name;
-                            font-size: Theme.fs;
-                            color: name == root.family ? Theme.accent : Theme.fg;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
+                            Text {
+                                x: 8px;
+                                width: parent.width - 16px;
+                                height: parent.height;
+                                text: name;
+                                font-family: name;
+                                font-size: Theme.fs;
+                                color: name == root.family ? Theme.accent : Theme.fg;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
 
-                        row := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => {
-                                root.picked(name);
-                                list.close();
+                            row := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.picked(name);
+                                    list.close();
+                                }
                             }
                         }
+                    }
+                    FlickScrollbar {
+                        x: parent.width - self.width;
+                        y: 0;
+                        height: parent.height;
+                        content: families.content-height;
+                        content-y <=> families.content-y;
                     }
                 }
             }

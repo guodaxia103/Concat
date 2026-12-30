@@ -87,19 +87,20 @@ impl Studio {
             if at >= 3600 {
                 format!("{}:{:02}:{:02}", at / 3600, at / 60 % 60, at % 60)
             } else {
-                format!("{}:{:02}", at / 60, at % 60)
+                format!("{:02}:{:02}", at / 60, at % 60)
             }
             .into()
         };
         let held = &mut *models.transcript_rows.borrow_mut();
         if held.0 != pane.laid {
+            let display = |text: &str| text.trim().to_string();
             let line = |row: &crate::panes::transcript::Row| {
                 let words: Vec<TranscriptWordData> = row
                     .pieces
                     .iter()
                     .map(|piece| match piece {
                         Piece::Said(word) => TranscriptWordData {
-                            text: word.text.as_str().into(),
+                            text: display(word.text.as_str()).into(),
                             kind: match word.filler {
                                 _ if word.text.is_empty() => TranscriptKind::Sound,
                                 Some(_) => TranscriptKind::Filler,
@@ -107,13 +108,24 @@ impl Studio {
                             },
                         },
                         Piece::Pause((from, to)) => TranscriptWordData {
-                            text: length(concat_footage::edits::seconds(*to - *from)),
+                            text: format!("{:.1}s", pane.pause_length(*from, *to)).into(),
                             kind: TranscriptKind::Pause,
                         },
                     })
                     .collect();
+                let chunks = row.glyphs();
+                let marked: Vec<bool> = chunks.iter().map(|(i, _)| row.marks.contains(i)).collect();
+                let wide = chunks
+                    .iter()
+                    .any(|(_, token)| token.is_ascii() && token.len() > 2);
+                let glyphs: Vec<SharedString> =
+                    chunks.into_iter().map(|(_, token)| token.into()).collect();
                 TranscriptLineData {
+                    wide,
+                    glyphs: ModelRc::from(Rc::new(VecModel::from(glyphs))),
+                    marked: ModelRc::from(Rc::new(VecModel::from(marked))),
                     time: clock(row.at),
+                    text: row.text().into(),
                     words: ModelRc::from(Rc::new(VecModel::from(words))),
                 }
             };
@@ -130,6 +142,7 @@ impl Studio {
             while lines.row_count() > pane.rows.len() {
                 lines.remove(lines.row_count() - 1);
             }
+            page.set_manuscript(pane.manuscript_text().into());
             *held = (pane.laid, pane.rows.clone());
         }
         let stage = pane.stage(self);
@@ -180,15 +193,39 @@ impl Studio {
         if !page.get_kinds().iter().eq(pane.kinds) {
             page.set_kinds(ModelRc::from(pane.kinds));
         }
+        page.set_checked_count(pane.checked.len() as i32);
+        page.set_can_undo_review(pane.can_undo_review());
+        page.set_match_script(pane.match_script);
+        let mut flags = vec![false; pane.rows.len()];
+        for i in pane.checked_terms() {
+            flags[i] = true;
+        }
+        if !page.get_flagged().iter().eq(flags.iter().copied()) {
+            page.set_flagged(ModelRc::from(Rc::new(VecModel::from(flags))));
+        }
+        if page.get_checked_rows().row_count() != pane.rows.len()
+            || !page
+                .get_checked_rows()
+                .iter()
+                .eq((0..pane.rows.len()).map(|i| pane.checked.contains(&i)))
+        {
+            let flags: Vec<_> = (0..pane.rows.len())
+                .map(|i| pane.checked.contains(&i))
+                .collect();
+            page.set_checked_rows(ModelRc::from(Rc::new(VecModel::from(flags))));
+        }
+        page.set_selected_time(length(pane.saving));
+        page.set_selected_invalid_count(pane.selected_invalid_count() as i32);
         match pane.selected_range() {
             Some(((from_line, from_word), (to_line, to_word))) => {
                 page.set_from_line(from_line as i32);
                 page.set_from_word(from_word as i32);
                 page.set_to_line(to_line as i32);
                 page.set_to_word(to_word as i32);
-                page.set_selected_time(length(pane.saving));
             }
-            None => page.set_from_line(-1),
+            None => {
+                page.set_from_line(-1);
+            }
         }
         let shorts: Vec<crate::ui::TranscriptShortData> = pane
             .shorts
@@ -209,6 +246,7 @@ impl Studio {
         let (find, finds) = pane
             .find_of()
             .map_or((-1, 0), |(at, count)| (at as i32, count as i32));
+        page.set_exact_count(pane.exact_matches() as i32);
         page.set_find(find);
         page.set_finds(finds);
     }
@@ -328,6 +366,9 @@ impl Studio {
         if !maximized && !window.is_fullscreen() && size.width >= 320.0 && size.height >= 240.0 {
             layout.width = Some(size.width);
             layout.height = Some(size.height);
+            let position = window.position();
+            layout.x = Some(position.x);
+            layout.y = Some(position.y);
         }
         if self.prefs.layout.as_ref() != Some(&layout) {
             self.prefs.layout = Some(layout);

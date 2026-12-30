@@ -84,6 +84,9 @@ impl Said {
         let which = which(stream, listener.model, listener.language);
         let mut said: Said = store.get(&key, &which).unwrap_or_default();
         said.exact = listener.exact;
+        // SenseVoice listens across VAD gaps. Snapping the result back to the
+        // detector would move a real word out of a missed speech interval.
+        let continuous = listener.model == concat_speech::SENSEVOICE_ID;
         for (from, to) in said.missing(wanted, sound) {
             if cancel.load(Ordering::Relaxed) {
                 return Err(Halt::Cancelled);
@@ -99,7 +102,11 @@ impl Said {
                         let start = word.start + from;
                         Word {
                             start,
-                            end: sound.said_until(start, word.end + from),
+                            end: if continuous {
+                                word.end + from
+                            } else {
+                                sound.said_until(start, word.end + from)
+                            },
                             ..word
                         }
                     })
@@ -107,7 +114,14 @@ impl Said {
             } else {
                 Vec::new()
             };
-            said.add((from, to), sound.settled(words));
+            said.add(
+                (from, to),
+                if continuous {
+                    words
+                } else {
+                    sound.settled(words)
+                },
+            );
             store.put(&key, &which, &said);
         }
         Ok(said)

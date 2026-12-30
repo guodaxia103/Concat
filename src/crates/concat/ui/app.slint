@@ -99,6 +99,7 @@ import { CaptionCardFrame, CaptionList, CaptionRowData, CaptionStyleCard, Captio
 import { Meters } from "timeline/vu-meter.slint";
 import { MotionPose, MotionTile, MotionTiles } from "inspector/motion-picker.slint";
 import { Workspace } from "workspace/workspace.slint";
+import { TranscriptTools } from "workspace/transcript-tools.slint";
 import {
     Backdrop,
     BackdropData,
@@ -859,6 +860,11 @@ export component App inherits Window {
                 vertical-stretch: 1;
             }
         }
+    }
+
+    if !root.on-start && Transcript.popup >= 0: TranscriptTools {
+        x: 0; y: 0;
+        width: root.width; height: root.height;
     }
 
     // The voiceover panel floats over the editor and under every sheet:

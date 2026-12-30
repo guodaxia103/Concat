@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Jareer Abdullah
 
+import { FlickScrollbar } from "scrollbar.slint";
 import { Theme } from "../theme/theme.slint";
 
 // The frame a block of typed words sits in: it scrolls the words a line
@@ -75,17 +76,13 @@ export component ResizeBox inherits Rectangle {
         @children
     }
 
-    // The words run past the bottom: a thumb on the trailing edge says
-    // how far, and where in them the frame is.
-    if flick.content-height > flick.height + 1px: Rectangle {
-        x: root.width - 5px;
-        y: 3px + (root.height - 6px - self.height) * Math.clamp(
-            -flick.content-y / Math.max(1px, flick.content-height - flick.height), 0, 1);
-        width: 3px;
-        height: Math.max(16px, (root.height - 6px) * flick.height / flick.content-height);
-        border-radius: 1.5px;
-        background: Theme.fg-dim;
-        opacity: 0.6;
+    // The bottom corner stays available for resizing.
+    FlickScrollbar {
+        x: parent.width - self.width;
+        y: 0;
+        height: Math.max(0px, root.height - grip.height);
+        content: self.height + flick.content-height - flick.height;
+        content-y <=> flick.content-y;
     }
 
     // The corner: two short strokes, as a browser draws it. Down makes

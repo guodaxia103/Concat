@@ -32,11 +32,16 @@ pub mod kokoro;
 pub mod parakeet;
 #[cfg(feature = "pocket")]
 pub mod pocket;
+#[cfg(feature = "sensevoice")]
+pub mod sensevoice;
 pub mod transcribe;
 pub mod tts;
 #[cfg(feature = "isolate")]
 pub mod vocals;
 pub mod words;
+
+/// SenseVoice cache key, also used by readers of stored transcripts.
+pub const SENSEVOICE_ID: &str = "sensevoice-small-int8";
 
 use concat_core::Halt;
 pub use transcribe::Transcriber;

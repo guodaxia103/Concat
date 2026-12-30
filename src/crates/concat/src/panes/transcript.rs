@@ -12,6 +12,11 @@
 //! processor's, and is done when a button asks for it - the pauses alone,
 //! or the words, which need them.
 
+mod alignment;
+mod manuscript;
+mod review;
+mod sentences;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 use std::path::Path;
@@ -87,6 +92,12 @@ pub enum TranscriptMsg {
         /// Its place in the line.
         word: usize,
     },
+    /// Toggle one row without extending the selection across other rows.
+    ToggleRow(usize),
+    /// Select or deselect the pause rows.
+    SelectPauses,
+    /// Navigate without changing deletion targets.
+    SeekRow(usize),
     /// Every word selected.
     SelectAll,
     /// Nothing selected.
@@ -97,6 +108,8 @@ pub enum TranscriptMsg {
     Find(String),
     /// The next place they are said, or the one before.
     FindNext(bool),
+    /// Explicit manuscript review operations, separate from destructive cuts.
+    ToolbarAction(usize, usize, usize, String),
     /// How long the shorts offered are: a place in [`LENGTHS`].
     ShortLength(usize),
     /// The frame they are made in: a place in [`FRAMES`], or past it for
@@ -213,6 +226,8 @@ pub struct Row {
     pub at: Tick,
     /// What is in it.
     pub pieces: Vec<Piece>,
+    /// Character offsets, never byte offsets.
+    pub(crate) marks: BTreeSet<usize>,
 }
 
 /// A place in the text: a line, and a piece in it.
@@ -266,7 +281,12 @@ pub enum Stage {
 pub struct TranscriptPane {
     /// The page is up.
     pub shown: bool,
+    recognition: Option<(String, Option<String>)>,
     facts: Facts,
+    aligned: Facts,
+    review: review::Review,
+    hints: Vec<sentences::Hint>,
+    pub match_script: bool,
     /// The file each fact is of: a clip linked to another file is looked
     /// at again.
     paths: BTreeMap<Source, String>,
@@ -298,6 +318,8 @@ pub struct TranscriptPane {
     /// How many fillers there are of each kind.
     pub counts: [usize; 3],
     selected: Option<(Place, Place)>,
+    /// Explicitly checked, possibly disjoint rows.
+    pub checked: BTreeSet<usize>,
     /// How much shorter taking the selection out leaves the video, in
     /// seconds.
     pub saving: f64,
@@ -320,7 +342,12 @@ impl Default for TranscriptPane {
     fn default() -> Self {
         TranscriptPane {
             shown: false,
+            recognition: None,
             facts: Facts::new(),
+            aligned: Facts::new(),
+            review: review::Review::default(),
+            hints: Vec::new(),
+            match_script: true,
             paths: BTreeMap::new(),
             failed: BTreeSet::new(),
             unheard: BTreeMap::new(),
@@ -329,7 +356,10 @@ impl Default for TranscriptPane {
             then_listen: false,
             progress: (0.0, 0.0),
             message: String::new(),
-            settings: Pauses::default(),
+            settings: Pauses {
+                shortest: 0.4,
+                ..Pauses::default()
+            },
             kinds: [true, true, false],
             lines: Vec::new(),
             rows: Vec::new(),
@@ -338,6 +368,7 @@ impl Default for TranscriptPane {
             fillers: None,
             counts: [0; 3],
             selected: None,
+            checked: BTreeSet::new(),
             saving: 0.0,
             of: None,
             turned: 0,
@@ -357,11 +388,27 @@ impl TranscriptPane {
     /// Applies one message.
     pub fn update(&mut self, msg: TranscriptMsg, studio: &mut Studio) {
         let before = self.selected;
+        let toggled = matches!(
+            msg,
+            TranscriptMsg::ToggleRow(_) | TranscriptMsg::SelectPauses
+        );
+        let was_empty = self.checked.is_empty();
+        if matches!(
+            msg,
+            TranscriptMsg::SelectNone
+                | TranscriptMsg::SelectAll
+                | TranscriptMsg::Pressed { .. }
+                | TranscriptMsg::ShortChosen(_)
+        ) {
+            self.checked.clear();
+        }
         self.take(msg, studio);
-        if self.selected != before {
-            self.saving = self
-                .selected
-                .map_or(0.0, |_| seconds(self.strike(studio.committed()).saved()));
+        if self.selected != before || toggled || was_empty != self.checked.is_empty() {
+            self.saving = if self.checked.is_empty() && self.selected.is_none() {
+                0.0
+            } else {
+                seconds(self.strike(studio.committed()).saved())
+            };
         }
     }
 
@@ -460,6 +507,25 @@ impl TranscriptPane {
                     *head = (line, word);
                 }
             }
+            TranscriptMsg::SeekRow(index) => {
+                if let Some(row) = self.rows.get(index) {
+                    studio.seek(doc_view::secs(row.at) as f32);
+                }
+            }
+            TranscriptMsg::ToggleRow(index) => {
+                if index < self.rows.len() {
+                    self.toggle_row(index);
+                }
+            }
+            TranscriptMsg::SelectPauses => {
+                self.selected = None;
+                let pauses = self.pause_indices();
+                if pauses.is_subset(&self.checked) {
+                    self.checked.retain(|i| !pauses.contains(i));
+                } else {
+                    self.checked.extend(pauses);
+                }
+            }
             TranscriptMsg::SelectAll => {
                 self.selected = self.rows.last().map(|row| {
                     (
@@ -486,8 +552,9 @@ impl TranscriptPane {
                     .get(self.find)
                     .and_then(|(from, _)| self.piece(*from))
                     .map_or_else(|| doc_view::tick(f64::from(studio.playhead)), Piece::from);
+                self.review.checking = false;
                 self.query = query;
-                self.finds = found(&self.rows, &self.query);
+                self.finds = self.matches();
                 self.find = self
                     .finds
                     .iter()
@@ -502,6 +569,9 @@ impl TranscriptPane {
                     self.find = (self.find + step) % count;
                     self.go_to_find(studio);
                 }
+            }
+            TranscriptMsg::ToolbarAction(action, line, word, input) => {
+                self.review_action(action, line, word, input, studio);
             }
             TranscriptMsg::ShortLength(length) => {
                 self.short_length = length.min(LENGTHS.len() - 1);
@@ -783,6 +853,12 @@ impl TranscriptPane {
         if !self.shown {
             return;
         }
+        let key = model(studio).map(|id| (id, language(studio)));
+        if self.work == Work::Idle && self.recognition != key {
+            self.recognition = key;
+            self.facts.clear();
+            self.failed.clear();
+        }
         let doc = studio.committed();
         let paths = &self.paths;
         self.facts.retain(|source, _| {
@@ -1027,12 +1103,51 @@ impl TranscriptPane {
         };
         if self.of.replace(sequence) != Some(sequence) {
             self.turned += 1;
+            self.review = review::Review::default();
+            self.query.clear();
+            self.finds.clear();
         }
-        self.lines = transcript::lines(doc, sequence, &self.facts);
-        let pauses = transcript::pauses(doc, sequence, &self.facts, &self.settings);
-        let rows = laid(&self.lines, &pauses.spans);
+        self.hints = if self.match_script {
+            sentences::hints(doc, sequence)
+        } else {
+            Vec::new()
+        };
+        self.aligned = alignment::aligned(
+            doc,
+            sequence,
+            &self.facts,
+            &self.hints,
+            language(studio).as_deref(),
+        );
+        self.lines = transcript::lines(doc, sequence, &self.aligned);
+        let pauses = talking_pauses(doc, sequence, &self.aligned, &self.settings, &self.hints);
+        let mut rows = sentences::lay(
+            &self.lines,
+            &pauses.spans,
+            &self.hints,
+            crate::i18n::current() == "zh-Hans",
+        );
+        if crate::i18n::current() == "zh-Hans" {
+            alignment::proofread(doc, &self.aligned, &mut rows, &self.hints);
+        }
+        if self.match_script {
+            manuscript::restore(doc, sequence, &mut rows);
+        }
         for (count, kind) in self.counts.iter_mut().zip(KINDS) {
-            *count = transcript::fillers(&self.lines, &[kind]).len();
+            let spots = transcript::fillers(&self.lines, &[kind]);
+            // Count a continuous restart once, even when each Han character
+            // has its own timing. Keep every spot for the actual edit.
+            *count = if kind == Kind::Repeat {
+                use transcript::What::Word;
+                spots
+                    .chunk_by(|a, b| {
+                        a.clip == b.clip
+                            && matches!((a.what, b.what), (Word(i), Word(j)) if j == i + 1)
+                    })
+                    .count()
+            } else {
+                spots.len()
+            };
         }
         let wanted: Vec<Kind> = KINDS
             .iter()
@@ -1040,7 +1155,7 @@ impl TranscriptPane {
             .filter_map(|(kind, on)| on.then_some(*kind))
             .collect();
         let gone = transcript::fillers(&self.lines, &wanted);
-        self.fillers = Some(transcript::strike(doc, &self.facts, &gone));
+        self.fillers = Some(transcript::strike(doc, &self.aligned, &gone));
         self.pauses = Some(pauses);
         let lengths = LENGTHS[self.short_length];
         // One that is short already is not offered as a short of itself.
@@ -1048,15 +1163,34 @@ impl TranscriptPane {
             Vec::new()
         } else {
             let language = language(studio);
-            moments::find(doc, &self.lines, &self.facts, lengths, language.as_deref())
+            moments::find(
+                doc,
+                &self.lines,
+                &self.aligned,
+                lengths,
+                language.as_deref(),
+            )
         };
         self.shorts.truncate(OFFERED);
-        if rows != self.rows {
+        if !self.review.keep(&rows) && rows != self.rows {
+            let first_text = !self
+                .rows
+                .iter()
+                .any(|r| matches!(r.pieces.first(), Some(Piece::Said(_))))
+                && rows
+                    .iter()
+                    .any(|r| matches!(r.pieces.first(), Some(Piece::Said(_))));
             self.rows = rows;
             self.laid += 1;
             // The places moved under the selection.
             self.selected = None;
-            self.finds = found(&self.rows, &self.query);
+            self.checked.clear();
+            self.saving = 0.0;
+            if first_text {
+                self.checked = self.pause_indices();
+                self.saving = self.pauses().1;
+            }
+            self.finds = self.matches();
             self.find = self.find.min(self.finds.len().saturating_sub(1));
         }
     }
@@ -1076,6 +1210,7 @@ impl TranscriptPane {
             );
         }
         self.selected = None;
+        self.checked.clear();
         let _told = crate::studio::Asked::told();
         studio.apply(command);
         // The pieces left are the whole video: selected, the next Delete
@@ -1097,7 +1232,7 @@ impl TranscriptPane {
                 Piece::Pause(span) => quiet.push(*span),
             }
         }
-        let mut plan = transcript::strike(doc, &self.facts, &words);
+        let mut plan = transcript::strike(doc, &self.aligned, &words);
         if !quiet.is_empty()
             && let Some(sequence) = doc_view::showing(doc)
         {
@@ -1143,7 +1278,9 @@ impl TranscriptPane {
                     .enumerate()
                     .map(move |(word, piece)| ((line, word), piece))
             })
-            .filter(move |(place, _)| (from..=to).contains(place))
+            .filter(move |(place, _)| {
+                self.checked.contains(&place.0) || (from..=to).contains(place)
+            })
             .map(|(_, piece)| piece)
     }
 
@@ -1152,15 +1289,44 @@ impl TranscriptPane {
         self.selected.map(|(a, b)| (a.min(b), a.max(b)))
     }
 
+    fn toggle_row(&mut self, index: usize) {
+        if let Some((from, to)) = self.selected_range() {
+            self.checked.extend(
+                (from.0..=to.0)
+                    .filter(|&i| (i, 0) >= from && (i, self.rows[i].pieces.len() - 1) <= to),
+            );
+            self.selected = None;
+        }
+        if !self.checked.remove(&index) {
+            self.checked.insert(index);
+        }
+    }
+
+    fn pause_indices(&self) -> BTreeSet<usize> {
+        self.rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| matches!(row.pieces.as_slice(), [Piece::Pause(_)]).then_some(i))
+            .collect()
+    }
+
+    /// How many standalone pause rows are included in the current selection.
+    pub fn selected_invalid_count(&self) -> usize {
+        self.selection()
+            .filter(|piece| matches!(piece, Piece::Pause(_)))
+            .count()
+    }
+
     fn piece(&self, (line, word): Place) -> Option<&Piece> {
         self.rows.get(line)?.pieces.get(word)
     }
 
-    /// Selects the find it is on, and takes the playhead there.
+    /// Search navigation must not arm the Delete key for a word or clip.
     fn go_to_find(&mut self, studio: &mut Studio) {
-        self.selected = self.finds.get(self.find).copied();
-        if let Some(piece) = self.selected.and_then(|(from, _)| self.piece(from)) {
-            studio.seek(doc_view::secs(piece.from()) as f32);
+        let hit = self.finds.get(self.find).copied();
+
+        if let Some(row) = hit.and_then(|(from, _)| self.rows.get(from.0)) {
+            studio.seek(doc_view::secs(row.at) as f32);
         }
     }
 
@@ -1186,7 +1352,7 @@ impl TranscriptPane {
         let pieces = &self.rows[line].pieces;
         let word = pieces
             .partition_point(|piece| piece.from() <= at)
-            .checked_sub(1)?;
+            .saturating_sub(1);
         let linger = TickDur::from_millis(400)?;
         (at < pieces[word].to() + linger).then_some((line, word))
     }
@@ -1194,6 +1360,11 @@ impl TranscriptPane {
     /// The shortest pause taken out, in seconds.
     pub fn shortest(&self) -> f64 {
         self.settings.shortest
+    }
+
+    /// The measured speech gap, distinct from the safely removable frames.
+    pub fn pause_length(&self, from: Tick, to: Tick) -> f64 {
+        alignment::gap(&self.hints, (from, to)).unwrap_or_else(|| seconds(to - from))
     }
 
     /// How many pauses there are, and the seconds they take.
@@ -1372,11 +1543,11 @@ fn left(known: &Known, windows: &[(f64, f64)]) -> f64 {
 
 /// The transcriber chosen, as the Captions page chooses it.
 fn model(studio: &Studio) -> Option<String> {
-    let installed = installed(&studio.settings.transcribers);
-    installed
-        .iter()
-        .find(|model| model.active)
-        .or_else(|| installed.first())
+    installed(&studio.settings.transcribers)
+        .get(super::settings::speech_index(
+            studio,
+            language(studio).as_deref(),
+        ))
         .map(|model| model.id.clone())
 }
 
@@ -1392,6 +1563,9 @@ fn language(studio: &Studio) -> Option<String> {
 /// What to fetch for somebody with nothing installed: what times words
 /// best in their language.
 pub fn best_model(studio: &Studio) -> &'static str {
+    if super::settings::chinese_speech(language(studio).as_deref()) {
+        return concat_speech::sensevoice::ID;
+    }
     let covered = language(studio).is_none_or(|code| concat_speech::parakeet::covers(&code));
     if covered {
         concat_speech::parakeet::ID
@@ -1410,28 +1584,68 @@ pub fn fetched(studio: &Studio) -> Option<f32> {
         .map(|part| part.clamp(0.0, 1.0))
 }
 
-/// The lines with the pauses between their words.
-fn laid(lines: &[Line], pauses: &[(Tick, Tick)]) -> Vec<Row> {
-    let mut rows: Vec<Row> = lines
-        .iter()
-        .map(|line| Row {
-            at: line.start(),
-            pieces: line.words.iter().cloned().map(Piece::Said).collect(),
+/// Ignore a soundtrack whose detected speech is entirely outside the edit.
+/// Keep the native planner's frame snapping, overlap guards and breath padding.
+fn talking_pauses(
+    doc: &Model,
+    sequence: SequenceId,
+    facts: &Facts,
+    settings: &Pauses,
+    hints: &[sentences::Hint],
+) -> Plan {
+    use concat_footage::edits::{Cuts, plan};
+    let cuts: Vec<_> = transcript::clips(doc, sequence)
+        .into_iter()
+        .filter_map(|(clip, source)| {
+            let (from, to) = window(doc.items.get(clip)?)?;
+            let known = facts.get(&source)?;
+            let sound = &known.sound;
+            if !sound
+                .speech
+                .iter()
+                .any(|&(start, end)| start < to && end > from)
+            {
+                return None;
+            }
+            let mut source = settings.find(sound, from, to);
+            // The VAD includes the edges of a breath. Consider near misses
+            // only inside a corroborating gap between two timed sentences.
+            if !hints.is_empty() {
+                let relaxed = Pauses {
+                    shortest: (settings.shortest - 0.08).max(0.2),
+                    ..*settings
+                };
+                let item = doc.items.get(clip)?;
+                let original = &source;
+                let extra: Vec<_> = relaxed
+                    .find(sound, from, to)
+                    .into_iter()
+                    .filter(|&(a, b)| {
+                        if original.binary_search_by(|p| p.0.total_cmp(&a)).is_ok() {
+                            return false;
+                        }
+                        let Some(span) =
+                            concat_doc::commands::plays(item, doc_view::tick(a), doc_view::tick(b))
+                        else {
+                            return false;
+                        };
+                        alignment::gap(hints, span).is_some_and(|gap| gap >= settings.shortest)
+                    })
+                    .collect();
+                source.extend(extra);
+            }
+            // The detector can miss a whole phrase under music. Never
+            // include a recognized word in a suggested silence cut.
+            if let Some(said) = &known.said {
+                source.retain(|&(a, b)| {
+                    let i = said.words.partition_point(|w| w.end <= a);
+                    said.words.get(i).is_none_or(|w| w.start >= b)
+                });
+            }
+            Some(Cuts { clip, source })
         })
         .collect();
-    for pause in pauses {
-        // After what was said last before it; one before anything is said
-        // begins the first line.
-        let line = rows
-            .partition_point(|row| row.at <= pause.0)
-            .saturating_sub(1);
-        if let Some(row) = rows.get_mut(line) {
-            let at = row.pieces.partition_point(|piece| piece.from() <= pause.0);
-            row.pieces.insert(at, Piece::Pause(*pause));
-            row.at = row.at.min(pause.0);
-        }
-    }
-    rows
+    plan(doc, &cuts)
 }
 
 /// The letters and digits of a text, small: what a search goes by.
@@ -1445,6 +1659,27 @@ fn plain(text: &str) -> String {
 /// Where `query` is said: its words one after another, the last of them as
 /// far as it is typed.
 fn found(rows: &[Row], query: &str) -> Vec<(Place, Place)> {
+    if query.chars().any(|c| ('一'..='鿿').contains(&c)) {
+        let needle = plain(query);
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let mut text = String::new();
+        let mut places = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            for (j, piece) in row.pieces.iter().enumerate() {
+                if let Piece::Said(word) = piece {
+                    let token = plain(&word.text);
+                    places.extend(std::iter::repeat_n((i, j), token.len()));
+                    text.push_str(&token);
+                }
+            }
+        }
+        return text
+            .match_indices(&needle)
+            .map(|(i, _)| (places[i], places[i + needle.len() - 1]))
+            .collect();
+    }
     let wanted: Vec<String> = query
         .split_whitespace()
         .map(plain)
@@ -1497,7 +1732,7 @@ mod tests {
         }
     }
 
-    fn rows() -> Vec<Row> {
+    pub(super) fn rows() -> Vec<Row> {
         let lines = [
             Line {
                 words: vec![word(0, 1.0, "So,"), word(1, 1.5, "we")],
@@ -1511,26 +1746,210 @@ mod tests {
             },
         ];
         let at = |s: f64| Tick::from_display_seconds(s).unwrap();
-        laid(&lines, &[(at(0.0), at(0.9)), (at(2.0), at(4.9))])
+        sentences::lay(
+            &lines,
+            &[(at(0.0), at(0.9)), (at(2.0), at(4.9))],
+            &[],
+            false,
+        )
     }
 
     #[test]
     fn pauses_stand_where_they_are_heard() {
         let rows = rows();
-        assert_eq!(rows.len(), 2);
-        assert!(matches!(rows[0].pieces[0], Piece::Pause(_)));
-        assert!(matches!(rows[0].pieces[3], Piece::Pause(_)));
-        assert_eq!(rows[0].at, Tick::ZERO, "the line begins with its pause");
-        assert_eq!(rows[1].pieces.len(), 3);
+        assert_eq!(rows.len(), 4);
+        assert!(matches!(rows[0].pieces.as_slice(), [Piece::Pause(_)]));
+        assert!(matches!(rows[2].pieces.as_slice(), [Piece::Pause(_)]));
+        assert_eq!(rows[0].at, Tick::ZERO, "the first row is the opening pause");
+        assert_eq!(rows[1].pieces.len(), 2);
+        assert_eq!(rows[3].pieces.len(), 3);
+    }
+
+    #[test]
+    fn disjoint_checks_do_not_include_intervening_speech() {
+        let mut pane = TranscriptPane {
+            rows: rows(),
+            ..TranscriptPane::default()
+        };
+        pane.checked = pane.pause_indices();
+        assert_eq!(pane.selected_invalid_count(), 2);
+        assert_eq!(pane.selection().count(), 2);
+        pane.toggle_row(0);
+        pane.toggle_row(3);
+        assert_eq!(pane.selected_invalid_count(), 1);
+        assert_eq!(pane.selection().count(), 4);
+    }
+
+    #[test]
+    fn chinese_short_pauses_do_not_orphan_particles_or_split_compounds() {
+        let lines = [Line {
+            words: vec![
+                word(0, 0.0, "大家"),
+                word(1, 0.4, "一起"),
+                word(2, 0.8, "學"),
+                word(3, 1.5, "習"),
+                word(4, 2.0, "吧？"),
+            ],
+        }];
+        let rows = sentences::lay(&lines, &[], &[], true);
+        assert_eq!(
+            rows.iter().map(Row::text).collect::<String>(),
+            "大家一起学习吧？"
+        );
+        assert!(rows.last().unwrap().text().ends_with("学习吧？"));
+    }
+
+    #[test]
+    fn character_timed_clauses_keep_quantities_and_suffixes_together() {
+        let source = "完成注册只需两步即可在五分钟内体验一下新功能。";
+        let line = Line {
+            words: source
+                .trim_end_matches('。')
+                .chars()
+                .enumerate()
+                .map(|(i, ch)| {
+                    let mut item = word(i, i as f64 * 0.21, &ch.to_string());
+                    item.to = doc_view::tick((i + 1) as f64 * 0.21);
+                    if ch == '能' {
+                        item.text.push('。');
+                    }
+                    item
+                })
+                .collect(),
+        };
+        let rows = sentences::lay(std::slice::from_ref(&line), &[], &[], true);
+        let text: Vec<_> = rows.iter().map(Row::text).collect();
+        assert_eq!(text.concat(), source.trim_end_matches('。'));
+        assert!(text.iter().any(|s| s.ends_with("两步")), "{text:?}");
+        assert!(text.iter().any(|s| s.contains("体验一下")), "{text:?}");
+        assert_eq!(line.words.last().unwrap().text, "能。");
+    }
+
+    #[test]
+    fn chinese_search_crosses_word_and_row_boundaries() {
+        let lines = [Line {
+            words: vec![word(0, 0.0, "學習"), word(1, 0.5, "剪"), word(2, 1.4, "輯")],
+        }];
+        let rows = sentences::lay(&lines, &[], &[], true);
+        assert_eq!(found(&rows, "剪辑"), [((0, 1), (1, 0))]);
+        assert_eq!(lines[0].words[2].text, "輯");
+    }
+
+    #[test]
+    #[ignore = "requires a local project and its cached transcript"]
+    fn preview_cached_transcript() {
+        let path = std::env::var("CONCAT_TEST_PROJECT").unwrap();
+        let data = std::env::var("CONCAT_TEST_CACHE").unwrap();
+        let model = std::env::var("CONCAT_TEST_MODEL").unwrap_or_else(|_| "small".into());
+        let language = std::env::var("CONCAT_TEST_LANGUAGE").unwrap_or_else(|_| "zh".into());
+        let language = (language != "auto").then_some(language.as_str());
+        let dirs = concat_host::dirs::AppDirs::under(Path::new(&data));
+        let opened = concat_doc::file::read(&std::fs::read(path).unwrap()).unwrap();
+        let doc = opened.document.tables();
+        let sequence = doc_view::showing(doc).unwrap();
+        let mut facts = Facts::new();
+        for (_, source) in transcript::clips(doc, sequence) {
+            let file = Path::new(&doc.media.get(source.0).unwrap().path);
+            let Some(sound) = Sound::known(&dirs, file, source.1) else {
+                continue;
+            };
+            let said = Said::known(&dirs, file, source.1, &model, language);
+            facts.insert(source, known(sound, said, language));
+        }
+        let hints = sentences::hints(doc, sequence);
+        let aligned = alignment::aligned(doc, sequence, &facts, &hints, language);
+        let lines = transcript::lines(doc, sequence, &aligned);
+        assert!(!lines.is_empty());
+        let settings = TranscriptPane::default().settings;
+        let pauses = talking_pauses(doc, sequence, &aligned, &settings, &hints);
+        let mut rows = sentences::lay(&lines, &pauses.spans, &hints, true);
+        alignment::proofread(doc, &aligned, &mut rows, &hints);
+        let expected: Vec<_> = lines
+            .iter()
+            .flat_map(|line| line.words.iter().map(|w| w.spot))
+            .collect();
+        let mut pane = TranscriptPane {
+            rows,
+            aligned,
+            hints,
+            facts,
+            ..TranscriptPane::default()
+        };
+        let actual: Vec<_> = pane.said().map(|(_, w)| w.spot).collect();
+        assert_eq!(actual, expected);
+        pane.checked = pane.pause_indices();
+        let cut = pane.strike(doc);
+        assert_eq!(cut.spans, pauses.spans);
+        for row in &pane.rows {
+            let text: String = row
+                .pieces
+                .iter()
+                .map(|piece| match piece {
+                    Piece::Said(w) => w.text.clone(),
+                    Piece::Pause((a, b)) => format!(
+                        "pause {:.3} cut {:.3}",
+                        pane.pause_length(*a, *b),
+                        seconds(*b - *a)
+                    ),
+                })
+                .collect();
+            println!("{:.2}\t{text}", doc_view::secs(row.at));
+        }
+        let mut edited = pane.rows.clone();
+        let row = edited
+            .iter_mut()
+            .find(|row| row.text() == "大家好")
+            .unwrap();
+        *row = row.corrected("大家早").unwrap();
+        row.marks.insert(2);
+        let command =
+            manuscript::publish(doc, sequence, &edited).expect("can publish the reviewed video");
+        let (updated, _) = made(&opened.document, &command).expect("valid native captions");
+        let saved = concat_doc::file::write(&updated);
+        let reopened = concat_doc::file::read(saved.as_bytes()).unwrap();
+        let active = reopened.document.tables();
+        let mut projected = pane.rows.clone();
+        manuscript::restore(active, sequence, &mut projected);
+        assert_eq!(
+            projected, edited,
+            "saved words and character emphasis survive reload"
+        );
+        assert_eq!(doc_view::duration(doc), doc_view::duration(active));
+        assert_eq!(
+            active
+                .lanes
+                .index()
+                .of(sequence)
+                .filter(|(id, _)| active
+                    .lanes
+                    .get(*id)
+                    .is_some_and(|l| l.visible && l.captions.is_some()))
+                .count(),
+            1
+        );
+        if let Some(command) = cut.command() {
+            made(&opened.document, &command).expect("pause edits must produce a valid document");
+        }
+    }
+
+    #[test]
+    fn each_pause_is_its_own_row() {
+        let rows = rows();
+        let pause_rows: Vec<_> = rows
+            .iter()
+            .filter(|row| matches!(row.pieces.as_slice(), [Piece::Pause(_)]))
+            .collect();
+        assert_eq!(pause_rows.len(), 2);
+        assert!(pause_rows.iter().all(|row| row.pieces.len() == 1));
     }
 
     #[test]
     fn words_are_found_across_lines_as_they_are_typed() {
         let rows = rows();
         assert_eq!(found(&rows, ""), []);
-        assert_eq!(found(&rows, "we"), [((0, 2), (0, 2)), ((1, 0), (1, 0))]);
-        assert_eq!(found(&rows, "WE ca"), [((1, 0), (1, 1))]);
-        assert_eq!(found(&rows, "we we cant g"), [((0, 2), (1, 2))]);
+        assert_eq!(found(&rows, "we"), [((1, 1), (1, 1)), ((3, 0), (3, 0))]);
+        assert_eq!(found(&rows, "WE ca"), [((3, 0), (3, 1))]);
+        assert_eq!(found(&rows, "we we cant g"), [((1, 1), (3, 2))]);
         assert_eq!(found(&rows, "gone"), []);
     }
 
@@ -1541,9 +1960,9 @@ mod tests {
             rows: rows(),
             ..TranscriptPane::default()
         };
-        assert_eq!(pane.playing(1.2), Some((0, 1)));
-        assert_eq!(pane.playing(3.0), Some((0, 3)), "the pause");
-        assert_eq!(pane.playing(5.6), Some((1, 1)));
+        assert_eq!(pane.playing(1.2), Some((1, 0)));
+        assert_eq!(pane.playing(3.0), Some((2, 0)), "the pause");
+        assert_eq!(pane.playing(5.6), Some((3, 1)));
         assert_eq!(pane.playing(9.0), None);
     }
 }

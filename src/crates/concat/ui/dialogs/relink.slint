@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
 
+import { FlickScrollbar } from "../primitives/scrollbar.slint";
 import { I18n } from "../i18n.slint";
 import { Theme } from "../theme/theme.slint";
 import { Glyph, Icon } from "../icons.slint";
@@ -72,7 +73,7 @@ export component RelinkDialog inherits Modal {
             border-radius: Theme.r;
             clip: true;
 
-            Flickable {
+            flick := Flickable {
                 x: 1px;
                 y: 1px;
                 width: parent.width - 2px;
@@ -175,6 +176,13 @@ export component RelinkDialog inherits Modal {
                         }
                     }
                 }
+            }
+            FlickScrollbar {
+                x: parent.width - self.width;
+                y: flick.y;
+                height: flick.height;
+                content: flick.content-height;
+                content-y <=> flick.content-y;
             }
         }
 

@@ -6,7 +6,7 @@ import { Theme } from "theme/theme.slint";
 import { CopyChip, Modal } from "primitives/modal.slint";
 import { FocusRing } from "primitives/focus-ring.slint";
 import { Glyph, Icon } from "icons.slint";
-import { ThinScrollbar } from "primitives/scrollbar.slint";
+import { ThinScrollbar, FlickScrollbar } from "primitives/scrollbar.slint";
 import { Tip } from "primitives/tooltip.slint";
 import { Focus } from "util.slint";
 import { NumberField } from "primitives/number-field.slint";
@@ -2145,6 +2145,13 @@ component NarrowHome inherits Rectangle {
                 }
             }
         }
+    }
+    FlickScrollbar {
+        x: parent.width - self.width;
+        y: flick.y;
+        height: flick.height;
+        content: flick.content-height;
+        content-y <=> flick.content-y;
     }
 }
 

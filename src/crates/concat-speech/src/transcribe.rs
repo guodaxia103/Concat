@@ -1017,6 +1017,13 @@ impl Transcriber {
                     downloaded: dir.join(format!("ggml-{}.bin", model.id)).is_file(),
                 })
                 .chain(fast_model_status(dirs))
+                .chain({
+                    #[cfg(feature = "sensevoice")]
+                    let extra = Some(crate::sensevoice::status(dirs));
+                    #[cfg(not(feature = "sensevoice"))]
+                    let extra: Option<ModelStatus> = None;
+                    extra
+                })
                 .collect(),
         })
     }
@@ -1034,6 +1041,10 @@ impl Transcriber {
         mut progress: impl FnMut(DownloadProgress),
     ) -> Result<(), Halt> {
         let job = self.downloads.begin("model download")?;
+        #[cfg(feature = "sensevoice")]
+        if id == crate::sensevoice::ID {
+            return crate::sensevoice::download(dirs, job.cancel_flag(), &mut progress);
+        }
         #[cfg(feature = "parakeet")]
         if id == crate::parakeet::ID {
             return crate::parakeet::download(dirs, job.cancel_flag(), &mut progress);
@@ -1072,6 +1083,10 @@ impl Transcriber {
     /// browser and hand the file to [`concat_host::models::supply`] under
     /// that name. `None` for a model Concat does not know.
     pub fn model_sources(id: &str) -> Option<(String, Vec<String>)> {
+        #[cfg(feature = "sensevoice")]
+        if id == crate::sensevoice::ID {
+            return Some(crate::sensevoice::sources());
+        }
         #[cfg(feature = "parakeet")]
         if id == crate::parakeet::ID {
             return Some(crate::parakeet::sources());
@@ -1089,6 +1104,14 @@ impl Transcriber {
 
     /// Removes a downloaded model file, unless a transcription is using it.
     pub fn delete_model(&self, dirs: &AppDirs, id: &str) -> Result<(), String> {
+        #[cfg(feature = "sensevoice")]
+        if id == crate::sensevoice::ID {
+            let _job = self
+                .gate
+                .begin("transcription")
+                .map_err(|e| e.to_string())?;
+            return crate::sensevoice::delete(dirs);
+        }
         #[cfg(feature = "parakeet")]
         if id == crate::parakeet::ID {
             if self.gate.is_busy() {
@@ -1140,6 +1163,22 @@ impl Transcriber {
     ) -> Result<Vec<Segment>, Halt> {
         let job = self.gate.begin("transcription")?;
         let cancel = job.cancel_handle();
+
+        #[cfg(feature = "sensevoice")]
+        if request.model_id == crate::sensevoice::ID {
+            let language = asked_language(request.language.as_deref())?;
+            if !request.window.is_finite() || request.window <= 0.0 {
+                return Err("invalid transcription window".into());
+            }
+            progress(JobStage::Reading);
+            let samples = read_16k(
+                &request.path,
+                request.source_start,
+                Some(request.window),
+                request.audio_stream,
+            )?;
+            return crate::sensevoice::transcribe(dirs, &samples, language, &cancel, &mut progress);
+        }
 
         // The fast model chosen hears its own languages and hands the rest
         // to whisper; see `fast_hears`.
@@ -1581,6 +1620,12 @@ fn fast_hears(dirs: &AppDirs, fast_chosen: bool, language: Option<&str>) -> bool
 /// and its words roughly - on a test line it gave four words no length at
 /// all - which a caption forgives and a cut does not.
 pub fn hearing(dirs: &AppDirs, model: &str, language: Option<&str>) -> (String, bool) {
+    #[cfg(feature = "sensevoice")]
+    if model == crate::sensevoice::ID {
+        // The end of a CTC emission is estimated. Do not invent extra
+        // hesitations from intervals that have no recognized words.
+        return (model.to_owned(), false);
+    }
     let language = language.filter(|code| !code.is_empty() && *code != "auto");
     #[cfg(feature = "parakeet")]
     if fast_hears(dirs, is_fast(model), language) {
@@ -2219,7 +2264,9 @@ mod tests {
         let status = Transcriber::status(&AppDirs::under(&scratch)).expect("status");
         assert_eq!(
             status.models.len(),
-            KNOWN_MODELS.len() + usize::from(cfg!(feature = "parakeet"))
+            KNOWN_MODELS.len()
+                + usize::from(cfg!(feature = "parakeet"))
+                + usize::from(cfg!(feature = "sensevoice"))
         );
         assert!(status.models.iter().all(|model| !model.downloaded));
         let _ = std::fs::remove_dir_all(&scratch);

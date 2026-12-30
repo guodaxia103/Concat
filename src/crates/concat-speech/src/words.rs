@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::transcribe::Segment;
 
+pub mod chinese;
+
 /// One word, as it was heard.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -157,7 +159,11 @@ pub fn captions(words: &[Word], layout: Layout) -> Vec<Segment> {
     for (index, word) in words.iter().enumerate() {
         phrase.push(word);
         let next = words.get(index + 1);
-        let pause = next.is_some_and(|next| next.start - word.end >= PAUSE);
+        let pause = next.is_some_and(|next| {
+            let gap = next.start - word.end;
+            (gap >= PAUSE && (gap >= 0.75 || !chinese::hesitation(&next.text)))
+                || chinese::clause(&word.text, &next.text, next.start - word.start)
+        });
         if next.is_none() || pause || ends_sentence(word.text.trim()) {
             lay(&phrase, layout, &mut out);
             phrase.clear();
@@ -276,6 +282,7 @@ fn lay(phrase: &[&Word], layout: Layout, out: &mut Vec<Segment>) {
     }
     let room = Room::of(layout);
     let widths = Widths::of(phrase);
+    let protected = chinese::protected(phrase.iter().map(|w| w.text.as_str()));
     // best[j]: the fewest screens and least cost for the first j words,
     // and where the last of them starts. Of two as good, the one whose
     // last screen starts later: the earlier ones fuller.
@@ -299,6 +306,9 @@ fn lay(phrase: &[&Word], layout: Layout, out: &mut Vec<Segment>) {
             let mut cost = cost + (length * length) as f64;
             if end < n {
                 let last = phrase[end - 1].text.trim();
+                if protected[end - 1] {
+                    cost += 10_000.0;
+                }
                 if leans(last) {
                     cost += LEAN_COST;
                 }
@@ -325,7 +335,7 @@ fn lay(phrase: &[&Word], layout: Layout, out: &mut Vec<Segment>) {
     }
     for range in cuts.into_iter().rev() {
         let words = &phrase[range.clone()];
-        let breaks = line_breaks(&widths.part(range), words, &room);
+        let breaks = line_breaks(&widths.part(range.clone()), words, &room, &protected[range]);
         out.push(segment_of(words, &breaks));
     }
 }
@@ -335,7 +345,7 @@ fn lay(phrase: &[&Word], layout: Layout, out: &mut Vec<Segment>) {
 /// ways to break them into that many, the one with the least sum of the
 /// lines' lengths squared - the most even - and never after a word that
 /// leans on the next where another break holds.
-fn line_breaks(widths: &Widths, words: &[&Word], room: &Room) -> Vec<usize> {
+fn line_breaks(widths: &Widths, words: &[&Word], room: &Room, protected: &[bool]) -> Vec<usize> {
     let n = widths.words.len();
     let lines = room.lines_for(widths, 0..n);
     if lines <= 1 {
@@ -359,6 +369,9 @@ fn line_breaks(widths: &Widths, words: &[&Word], room: &Room) -> Vec<usize> {
                 let mut cost = cost + (length * length) as f64;
                 if end < n && leans(words[end - 1].text.trim()) {
                     cost += LEAN_COST;
+                }
+                if end < n && protected[end - 1] {
+                    cost += 10_000.0;
                 }
                 if best[k][end].is_none_or(|(held, _)| cost < held) {
                     best[k][end] = Some((cost, start));

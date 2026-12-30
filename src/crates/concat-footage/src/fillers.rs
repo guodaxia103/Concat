@@ -12,6 +12,8 @@
 use crate::sound::Sound;
 use crate::words::{Said, Word, around};
 
+mod chinese;
+
 /// Why something is thought a filler.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -83,11 +85,12 @@ fn plain(word: &Word) -> String {
 /// said in, English when nobody says.
 pub fn find(said: &Said, sound: &Sound, language: Option<&str>) -> Vec<Filler> {
     let plain: Vec<String> = said.words.iter().map(plain).collect();
+    let zh = chinese::enabled(language, &plain);
     let mut taken = vec![false; plain.len()];
     let mut out = Vec::new();
 
     for (index, text) in plain.iter().enumerate() {
-        if HESITATIONS.contains(&text.as_str()) {
+        if HESITATIONS.contains(&text.as_str()) || (zh && chinese::filler(&plain, index)) {
             taken[index] = true;
             out.push((Kind::Hesitation, index..index + 1));
         }
@@ -96,7 +99,8 @@ pub fn find(said: &Said, sound: &Sound, language: Option<&str>) -> Vec<Filler> {
     let spoken: Vec<usize> = (0..plain.len()).filter(|index| !taken[*index]).collect();
     let mut at = 0;
     while at < spoken.len() {
-        let again = (1..=3).rev().find(|length| {
+        let limit = if zh { 24 } else { 3 };
+        let again = (1..=limit).rev().find(|length| {
             let (Some(first), Some(second)) = (
                 spoken.get(at..at + length),
                 spoken.get(at + length..at + 2 * length),
@@ -104,6 +108,12 @@ pub fn find(said: &Said, sound: &Sound, language: Option<&str>) -> Vec<Filler> {
                 return false;
             };
             let gap = said.words[second[0]].start - said.words[first[length - 1]].end;
+            if zh && first.iter().any(|&i| chinese::han(&plain[i])) {
+                return chinese::restart(said, &plain, &spoken, at, *length);
+            }
+            if *length > 3 {
+                return false;
+            }
             let same = first
                 .iter()
                 .zip(second)
@@ -229,7 +239,7 @@ mod tests {
 
     /// Words a third of a second long, a tenth apart, as one stretch of
     /// speech.
-    fn said(text: &str) -> (Said, Sound) {
+    pub(super) fn said(text: &str) -> (Said, Sound) {
         let mut at = 1.0;
         let words: Vec<Word> = text
             .split(' ')

@@ -229,10 +229,10 @@ struct DropHandler {
 
 use slint::winit_030::winit::window::{CursorIcon, ResizeDirection};
 
-/// How far in from the frame a press still resizes, in logical pixels.
+/// How far in from the frame a press still resizes, in physical pixels.
 /// Wide enough to find without aiming, narrow enough to leave the strip's
 /// buttons and the panes' own edges theirs.
-const EDGE: f64 = 6.0;
+const EDGE: f64 = 10.0;
 
 /// The edge of a `width` × `height` window that (`x`, `y`) is on, all in
 /// physical pixels, with `band` the depth of an edge. Corners first, so the
@@ -695,6 +695,7 @@ pub fn select_backend(
         selector = selector.with_winit_window_attributes_hook(|attributes| {
             attributes
                 .with_decorations(false)
+                .with_resizable(true)
                 .with_undecorated_shadow(true)
         });
     }
@@ -896,16 +897,14 @@ pub fn minimize(window: &slint::Window) {
     });
 }
 
-/// Maximises a window that opened larger than its screen. The window asks
-/// for 1400 by 900 and may not shrink past 900 by 560, both in logical
-/// pixels, and a 1920 by 1080 laptop at 150 % has 1280 by 720 of them less
-/// its taskbar: the window opened past the screen's edges, with its corner
-/// handles out of reach, and could not be moved back or made smaller
-/// (#347). Maximised it fills the work area, taskbar and all, and the
-/// title strip's double-click restores it.
-/// macOS shrinks a window to its screen by itself, so there it is left be.
+/// Keeps an oversized undecorated window inside the current display without
+/// changing its maximised state. A clamped ordinary size leaves the title bar
+/// movable and the four resize edges available.
 fn fit_to_screen(window: &WinitWindow) {
     if cfg!(target_os = "macos") {
+        return;
+    }
+    if window.is_maximized() || window.fullscreen().is_some() {
         return;
     }
     let Some(monitor) = window.current_monitor() else {
@@ -914,16 +913,24 @@ fn fit_to_screen(window: &WinitWindow) {
     let (screen, size) = (monitor.size(), window.outer_size());
     // A taskbar or a dock takes up to about a tenth of the height; winit
     // knows the monitor and not its work area.
-    let room = f64::from(screen.height) * 0.9;
-    if size.width > screen.width || f64::from(size.height) > room {
+    let room = (f64::from(screen.height) * 0.9) as u32;
+    let max_width = screen.width.saturating_sub(32);
+    let max_height = room.saturating_sub(32);
+    let width = size.width.min(max_width);
+    let height = size.height.min(max_height);
+    if width < size.width || height < size.height {
         log::info!(
-            "display: the window's {}x{} does not fit the screen's {}x{} · maximised",
+            "display: the window's {}x{} exceeds the screen's {}x{} · clamped to {}x{}",
             size.width,
             size.height,
             screen.width,
-            screen.height
+            screen.height,
+            width,
+            height,
         );
-        window.set_maximized(true);
+        let _ = window.request_inner_size(slint::winit_030::winit::dpi::PhysicalSize::new(
+            width, height,
+        ));
     }
 }
 

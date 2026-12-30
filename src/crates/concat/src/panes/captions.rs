@@ -317,6 +317,7 @@ impl CaptionsPane {
             CaptionsMsg::ModelChanged(index) => self.model = index.max(0) as usize,
             CaptionsMsg::LanguageChanged(index) => {
                 self.language = language_at(index);
+                self.model = super::settings::speech_index(studio, self.language.as_deref());
                 studio.prefs.caption_language = self.language.clone();
                 studio.prefs.save(&studio.host.dirs);
             }
@@ -739,8 +740,7 @@ impl CaptionsPane {
     }
 
     fn open_on(&mut self, studio: &Studio, clip: Option<String>, voice: bool) {
-        let installed = installed(&studio.settings.transcribers);
-        let model = installed.iter().position(|model| model.active).unwrap_or(0);
+        let model = super::settings::speech_index(studio, studio.prefs.caption_language.as_deref());
         let sources = sources(studio);
         let sounding = clip.filter(|id| sources.iter().any(|source| &source.id == id));
         // A timeline with sound is captioned from its sound: the script is

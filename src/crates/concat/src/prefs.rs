@@ -281,6 +281,11 @@ pub struct SavedLayout {
     /// so a maximised window restored comes back to that size.
     pub width: Option<f32>,
     pub height: Option<f32>,
+    /// The window's last ordinary outer position in physical screen pixels.
+    /// Keeping the position with the size lets a multi-monitor setup reopen
+    /// the editor where it was left. Missing values preserve older settings.
+    pub x: Option<i32>,
+    pub y: Option<i32>,
     pub maximized: bool,
 }
 

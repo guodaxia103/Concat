@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import { FlickScrollbar } from "../primitives/scrollbar.slint";
 import { IconButton } from "../primitives/panel.slint";
 import { SearchField } from "../inspector/controls.slint";
 import { Focus } from "../util.slint";
@@ -370,13 +371,12 @@ component Gallery inherits Rectangle {
             }
         }
     }
-    if grid.content-height>grid.height: Rectangle {
-        // Gallery is the scroll viewport. Keep its thumb on the outer pane
-        // edge, as in Kaipai, instead of leaving a second right gutter.
-        x: parent.width - self.width; width: 3px; border-radius:1.5px;
-        height: Math.max(22px,grid.height*grid.height/grid.content-height);
-        y: grid.y + (-grid.content-y)*(grid.height - self.height)/Math.max(1px,grid.content-height - grid.height);
-        background: Theme.line-strong;
+    FlickScrollbar {
+        x: parent.width - self.width;
+        y: grid.y;
+        height: grid.height;
+        content: grid.content-height;
+        content-y <=> grid.content-y;
     }
 }
 

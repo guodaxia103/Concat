@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Concat contributors
+
+//! Candidate false starts only. Never remove the final take, or treat a
+//! doubled character ("看看", "等等") as a repeated sentence.
+use crate::words::Said;
+use concat_speech::words::chinese::hesitation;
+
+pub(super) fn enabled(language: Option<&str>, plain: &[String]) -> bool {
+    matches!(language, Some("zh" | "yue"))
+        || (matches!(language, None | Some("" | "auto")) && plain.iter().any(|s| han(s)))
+}
+pub(super) fn han(s: &str) -> bool {
+    s.chars().any(|c| matches!(c, '一'..='鿿'))
+}
+
+pub(super) fn filler(plain: &[String], i: usize) -> bool {
+    hesitation(&plain[i])
+        && !matches!(
+            (plain[i].as_str(), plain.get(i + 1).map(String::as_str)),
+            ("呃", Some("逆")) | ("唔", Some("系" | "係" | "得" | "知" | "好"))
+        )
+}
+
+/// Compare the original adjacent token ranges, skipping only trailing
+/// hesitation sounds. Never bridge an intervening, unrelated sentence.
+pub(super) fn restart(
+    said: &Said,
+    plain: &[String],
+    spoken: &[usize],
+    at: usize,
+    len: usize,
+) -> bool {
+    let Some(both) = spoken.get(at..at + 2 * len) else {
+        return false;
+    };
+    let (a, b) = both.split_at(len);
+    let words = &said.words;
+    let last = a[len - 1];
+    let gap = words[b[0]].start - words[last].end;
+    let hesitated = b[0] > last + 1;
+    if a[0] + len - 1 != last
+        || b[0] + len - 1 != b[len - 1]
+        || gap > 2.4
+        || (!hesitated && (gap > 0.85 || gap < 0.0))
+        || words[last]
+            .text
+            .ends_with(['。', '！', '？', '；', '!', '?', '.'])
+        || !a
+            .iter()
+            .zip(b)
+            .all(|(&x, &y)| !plain[x].is_empty() && plain[x] == plain[y])
+        || !a.iter().any(|&i| han(&plain[i]))
+    {
+        return false;
+    }
+    let chars: usize = a.iter().map(|&i| plain[i].chars().count()).sum();
+    if chars < 2 || (!hesitated && chars < 4 && gap < 0.18) {
+        return false;
+    }
+    if !hesitated && words[last].text.ends_with(['，', ',', '、', '：']) {
+        return false;
+    }
+    [a, b].iter().all(|part| {
+        part.windows(2).all(|p| {
+            let left = &words[p[0]];
+            !left.text.ends_with(['。', '！', '？', '；', '!', '?', '.'])
+                && words[p[1]].start - left.end < 0.65
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Kind, find, tests::said};
+    #[test]
+    fn keeps_final_attempt_and_separates_hesitations() {
+        let (mut s, sound) = said("今 天 嗯 今 天 嗯 今 天 带 大 家");
+        s.exact = false; // CTC ends are estimates, so there are no synthetic gap fillers.
+        for (i, w) in s.words.iter_mut().enumerate() {
+            let shift = (i / 3) as f64;
+            w.start += shift;
+            w.end += shift;
+        }
+        let f = find(&s, &sound, None);
+        let ranges = |k| {
+            f.iter()
+                .filter(|x| x.kind == k)
+                .map(|x| x.words.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ranges(Kind::Hesitation), [2..3, 5..6]);
+        assert_eq!(ranges(Kind::Repeat), [0..2, 3..5]);
+    }
+    #[test]
+    fn preserves_doubled_characters_and_complete_sentences() {
+        for text in [
+            "好 好 学 习 等 等",
+            "非 常 ， 非 常 好",
+            "开 始。 开 始 录 制",
+            "呃 逆",
+            "对 对",
+            "试 一 试",
+        ] {
+            let (s, sound) = said(text);
+            assert!(find(&s, &sound, Some("zh")).is_empty(), "{text}");
+        }
+        let (s, sound) = said("今 天 我 们 今 天 我 们 开 始");
+        assert_eq!(find(&s, &sound, Some("zh"))[0].words, 0..4);
+    }
+}
