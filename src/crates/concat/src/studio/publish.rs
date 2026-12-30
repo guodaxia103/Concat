@@ -121,6 +121,15 @@ impl Studio {
                 let glyphs: Vec<SharedString> =
                     chunks.into_iter().map(|(_, token)| token.into()).collect();
                 TranscriptLineData {
+                    suggestion: match row.suggestion() {
+                        Some(concat_footage::fillers::Kind::Repeat) => {
+                            crate::i18n::t("transcript.repeats").into()
+                        }
+                        Some(concat_footage::fillers::Kind::Hesitation) => {
+                            crate::i18n::t("transcript.hesitations").into()
+                        }
+                        _ => SharedString::default(),
+                    },
                     wide,
                     glyphs: ModelRc::from(Rc::new(VecModel::from(glyphs))),
                     marked: ModelRc::from(Rc::new(VecModel::from(marked))),
@@ -215,6 +224,7 @@ impl Studio {
             page.set_checked_rows(ModelRc::from(Rc::new(VecModel::from(flags))));
         }
         page.set_selected_time(length(pane.saving));
+        page.set_invalid_count(pane.invalid_count() as i32);
         page.set_selected_invalid_count(pane.selected_invalid_count() as i32);
         match pane.selected_range() {
             Some(((from_line, from_word), (to_line, to_word))) => {

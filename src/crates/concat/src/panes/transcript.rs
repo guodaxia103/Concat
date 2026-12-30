@@ -13,6 +13,7 @@
 //! or the words, which need them.
 
 mod alignment;
+mod invalid;
 mod manuscript;
 mod review;
 mod sentences;
@@ -519,11 +520,11 @@ impl TranscriptPane {
             }
             TranscriptMsg::SelectPauses => {
                 self.selected = None;
-                let pauses = self.pause_indices();
-                if pauses.is_subset(&self.checked) {
-                    self.checked.retain(|i| !pauses.contains(i));
+                let candidates = self.invalid_indices();
+                if candidates.is_subset(&self.checked) {
+                    self.checked.retain(|i| !candidates.contains(i));
                 } else {
-                    self.checked.extend(pauses);
+                    self.checked.extend(candidates);
                 }
             }
             TranscriptMsg::SelectAll => {
@@ -1101,7 +1102,8 @@ impl TranscriptPane {
         let Some(sequence) = doc_view::showing(doc) else {
             return;
         };
-        if self.of.replace(sequence) != Some(sequence) {
+        let switched = self.of.replace(sequence) != Some(sequence);
+        if switched {
             self.turned += 1;
             self.review = review::Review::default();
             self.query.clear();
@@ -1119,17 +1121,20 @@ impl TranscriptPane {
             &self.hints,
             language(studio).as_deref(),
         );
-        self.lines = transcript::lines(doc, sequence, &self.aligned);
-        let pauses = talking_pauses(doc, sequence, &self.aligned, &self.settings, &self.hints);
-        let mut rows = sentences::lay(
-            &self.lines,
-            &pauses.spans,
+        let sensevoice = self
+            .recognition
+            .as_ref()
+            .is_some_and(|(id, _)| id == concat_speech::sensevoice::ID);
+        let (lines, pauses, mut rows) = review_rows(
+            doc,
+            sequence,
+            &self.aligned,
+            &self.settings,
             &self.hints,
+            sensevoice,
             crate::i18n::current() == "zh-Hans",
         );
-        if crate::i18n::current() == "zh-Hans" {
-            alignment::proofread(doc, &self.aligned, &mut rows, &self.hints);
-        }
+        self.lines = lines;
         if self.match_script {
             manuscript::restore(doc, sequence, &mut rows);
         }
@@ -1172,14 +1177,15 @@ impl TranscriptPane {
             )
         };
         self.shorts.truncate(OFFERED);
-        if !self.review.keep(&rows) && rows != self.rows {
-            let first_text = !self
-                .rows
-                .iter()
-                .any(|r| matches!(r.pieces.first(), Some(Piece::Said(_))))
-                && rows
+        if switched || (!self.review.keep(&rows) && rows != self.rows) {
+            let first_text = switched
+                || !self
+                    .rows
                     .iter()
-                    .any(|r| matches!(r.pieces.first(), Some(Piece::Said(_))));
+                    .any(|r| matches!(r.pieces.first(), Some(Piece::Said(_))))
+                    && rows
+                        .iter()
+                        .any(|r| matches!(r.pieces.first(), Some(Piece::Said(_))));
             self.rows = rows;
             self.laid += 1;
             // The places moved under the selection.
@@ -1187,8 +1193,8 @@ impl TranscriptPane {
             self.checked.clear();
             self.saving = 0.0;
             if first_text {
-                self.checked = self.pause_indices();
-                self.saving = self.pauses().1;
+                self.checked = self.invalid_indices();
+                self.saving = seconds(self.strike(doc).saved());
             }
             self.finds = self.matches();
             self.find = self.find.min(self.finds.len().saturating_sub(1));
@@ -1232,7 +1238,8 @@ impl TranscriptPane {
                 Piece::Pause(span) => quiet.push(*span),
             }
         }
-        let mut plan = transcript::strike(doc, &self.aligned, &words);
+        let followers = invalid::matching_captions(doc, &self.rows, &self.checked);
+        let mut plan = transcript::strike_with_captions(doc, &self.aligned, &words, &followers);
         if !quiet.is_empty()
             && let Some(sequence) = doc_view::showing(doc)
         {
@@ -1302,18 +1309,28 @@ impl TranscriptPane {
         }
     }
 
-    fn pause_indices(&self) -> BTreeSet<usize> {
+    fn invalid_indices(&self) -> BTreeSet<usize> {
         self.rows
             .iter()
             .enumerate()
-            .filter_map(|(i, row)| matches!(row.pieces.as_slice(), [Piece::Pause(_)]).then_some(i))
+            .filter_map(|(i, row)| row.invalid().then_some(i))
             .collect()
     }
 
-    /// How many standalone pause rows are included in the current selection.
+    pub fn invalid_count(&self) -> usize {
+        self.rows.iter().filter(|r| r.invalid()).count()
+    }
+
     pub fn selected_invalid_count(&self) -> usize {
-        self.selection()
-            .filter(|piece| matches!(piece, Piece::Pause(_)))
+        let range = self.selected_range();
+        self.rows
+            .iter()
+            .enumerate()
+            .filter(|&(i, r)| {
+                r.invalid()
+                    && (self.checked.contains(&i)
+                        || range.is_some_and(|(a, b)| a <= (i, 0) && b >= (i, r.pieces.len() - 1)))
+            })
             .count()
     }
 
@@ -1364,7 +1381,23 @@ impl TranscriptPane {
 
     /// The measured speech gap, distinct from the safely removable frames.
     pub fn pause_length(&self, from: Tick, to: Tick) -> f64 {
-        alignment::gap(&self.hints, (from, to)).unwrap_or_else(|| seconds(to - from))
+        if let Some(gap) = alignment::gap(&self.hints, (from, to)) {
+            return gap;
+        }
+        // Describe the heard pause, not just the part left after padding.
+        let i = self.rows.partition_point(|row| row.at < from);
+        let before = i.checked_sub(1).and_then(|n| self.rows[n].pieces.last());
+        let after = self.rows.get(i + 1).and_then(|r| r.pieces.first());
+        let start = before.map(Piece::to).unwrap_or(Tick::ZERO);
+        if let Some(Piece::Said(right)) = after
+            && start <= from
+            && to <= right.from
+            && seconds(from - start) <= 0.45
+            && seconds(right.from - to) <= 0.6
+        {
+            return seconds(right.from - start);
+        }
+        seconds(to - from)
     }
 
     /// How many pauses there are, and the seconds they take.
@@ -1584,6 +1617,29 @@ pub fn fetched(studio: &Studio) -> Option<f32> {
         .map(|part| part.clamp(0.0, 1.0))
 }
 
+fn review_rows(
+    doc: &Model,
+    sequence: SequenceId,
+    facts: &Facts,
+    settings: &Pauses,
+    hints: &[sentences::Hint],
+    sensevoice: bool,
+    simplify: bool,
+) -> (Vec<Line>, Plan, Vec<Row>) {
+    let mut lines = transcript::lines(doc, sequence, facts);
+    invalid::visible_repeats(&mut lines);
+    let pauses = talking_pauses(doc, sequence, facts, settings, hints, sensevoice);
+    let mut rows = sentences::lay(&lines, &pauses.spans, hints, simplify);
+    if simplify {
+        alignment::proofread(doc, facts, &mut rows, hints);
+    }
+    invalid::isolate(&mut rows);
+    if sensevoice && hints.is_empty() {
+        alignment::caption_times(&mut rows);
+    }
+    (lines, pauses, rows)
+}
+
 /// Ignore a soundtrack whose detected speech is entirely outside the edit.
 /// Keep the native planner's frame snapping, overlap guards and breath padding.
 fn talking_pauses(
@@ -1592,6 +1648,7 @@ fn talking_pauses(
     facts: &Facts,
     settings: &Pauses,
     hints: &[sentences::Hint],
+    sensevoice: bool,
 ) -> Plan {
     use concat_footage::edits::{Cuts, plan};
     let cuts: Vec<_> = transcript::clips(doc, sequence)
@@ -1608,9 +1665,18 @@ fn talking_pauses(
                 return None;
             }
             let mut source = settings.find(sound, from, to);
-            // The VAD includes the edges of a breath. Consider near misses
-            // only inside a corroborating gap between two timed sentences.
-            if !hints.is_empty() {
+            // Near a threshold require a second signal. CTC blanks alone can
+            // also occur inside speech. Always retain the acoustic safety pads.
+            let adjacent = |a: f64, b: f64| {
+                let words = &known.said.as_ref()?.words;
+                let i = words.partition_point(|w| w.end <= a);
+                let left = words.get(i.checked_sub(1)?)?;
+                let right = words.get(i)?;
+                // Adjacent words can lie across an edit in the same source file.
+                // Only the acoustic cut itself must stay inside the clip.
+                (right.start >= b).then_some((left, right))
+            };
+            if sensevoice || !hints.is_empty() {
                 let relaxed = Pauses {
                     shortest: (settings.shortest - 0.08).max(0.2),
                     ..*settings
@@ -1623,6 +1689,14 @@ fn talking_pauses(
                     .filter(|&(a, b)| {
                         if original.binary_search_by(|p| p.0.total_cmp(&a)).is_ok() {
                             return false;
+                        }
+                        if sensevoice
+                            && adjacent(a, b).is_some_and(|(l, r)| {
+                                concat_speech::words::chinese::hesitation(&l.text)
+                                    && r.start - l.end >= settings.shortest + 0.1
+                            })
+                        {
+                            return true;
                         }
                         let Some(span) =
                             concat_doc::commands::plays(item, doc_view::tick(a), doc_view::tick(b))
@@ -1639,7 +1713,16 @@ fn talking_pauses(
             if let Some(said) = &known.said {
                 source.retain(|&(a, b)| {
                     let i = said.words.partition_point(|w| w.end <= a);
-                    said.words.get(i).is_none_or(|w| w.start >= b)
+                    if said.words.get(i).is_some_and(|w| w.start < b) {
+                        return false;
+                    }
+                    if sensevoice
+                        && b - a < settings.shortest
+                        && let Some((l, r)) = adjacent(a, b)
+                    {
+                        return r.start - l.end >= settings.shortest + 0.1;
+                    }
+                    true
                 });
             }
             Some(Cuts { clip, source })
@@ -1771,7 +1854,7 @@ mod tests {
             rows: rows(),
             ..TranscriptPane::default()
         };
-        pane.checked = pane.pause_indices();
+        pane.checked = pane.invalid_indices();
         assert_eq!(pane.selected_invalid_count(), 2);
         assert_eq!(pane.selection().count(), 2);
         pane.toggle_row(0);
@@ -1858,12 +1941,11 @@ mod tests {
         }
         let hints = sentences::hints(doc, sequence);
         let aligned = alignment::aligned(doc, sequence, &facts, &hints, language);
-        let lines = transcript::lines(doc, sequence, &aligned);
-        assert!(!lines.is_empty());
         let settings = TranscriptPane::default().settings;
-        let pauses = talking_pauses(doc, sequence, &aligned, &settings, &hints);
-        let mut rows = sentences::lay(&lines, &pauses.spans, &hints, true);
-        alignment::proofread(doc, &aligned, &mut rows, &hints);
+        let sv = model == concat_speech::sensevoice::ID;
+        let (lines, pauses, rows) =
+            review_rows(doc, sequence, &aligned, &settings, &hints, sv, true);
+        assert!(!lines.is_empty());
         let expected: Vec<_> = lines
             .iter()
             .flat_map(|line| line.words.iter().map(|w| w.spot))
@@ -1877,9 +1959,39 @@ mod tests {
         };
         let actual: Vec<_> = pane.said().map(|(_, w)| w.spot).collect();
         assert_eq!(actual, expected);
-        pane.checked = pane.pause_indices();
+        pane.checked = pane.invalid_indices();
         let cut = pane.strike(doc);
-        assert_eq!(cut.spans, pauses.spans);
+        assert!(
+            pauses
+                .spans
+                .iter()
+                .all(|(a, b)| cut.spans.iter().any(|(x, y)| x <= a && y >= b))
+        );
+        println!(
+            "checked {} pauses {} saved {:.3}",
+            pane.checked.len(),
+            pauses.spans.len(),
+            seconds(cut.saved())
+        );
+        for (_, w) in pane.said() {
+            println!(
+                "word {:.4} {:.4} {}",
+                doc_view::secs(w.from),
+                doc_view::secs(w.to),
+                w.text
+            );
+        }
+        if sv {
+            assert_eq!(
+                pane.rows
+                    .iter()
+                    .filter(|r| r.suggestion() == Some(Kind::Repeat))
+                    .count(),
+                2
+            );
+            assert_eq!(pane.checked.len(), pauses.spans.len() + 2);
+            assert_eq!(pauses.spans.len(), 7);
+        }
         for row in &pane.rows {
             let text: String = row
                 .pieces
@@ -1928,8 +2040,91 @@ mod tests {
             1
         );
         if let Some(command) = cut.command() {
-            made(&opened.document, &command).expect("pause edits must produce a valid document");
+            let (shorter, _) = made(&opened.document, &command).expect("valid batch deletion");
+            if sv {
+                let kept: String = transcript::lines(shorter.tables(), sequence, &pane.aligned)
+                    .into_iter()
+                    .flat_map(|l| l.words)
+                    .map(|w| plain(&w.text))
+                    .collect();
+                let expected: String = lines
+                    .iter()
+                    .flat_map(|l| &l.words)
+                    .map(|w| plain(&w.text))
+                    .collect();
+                assert_eq!(
+                    kept,
+                    expected.replace("今天嗯今天嗯今天带大家", "今天带大家")
+                );
+                assert!(!kept.contains('嗯'));
+                let remaining = sentences::hints(shorter.tables(), sequence);
+                assert!(!remaining.iter().any(|h| h.text.contains("今天嗯")));
+                for id in invalid::matching_captions(doc, &pane.rows, &pane.checked) {
+                    assert!(shorter.tables().items.get(id).is_none());
+                }
+            }
         }
+    }
+
+    #[test]
+    fn mixed_sentence_only_selects_hesitation_and_correction_disarms_it() {
+        let mut line = Line {
+            words: vec![word(0, 0.0, "大家"), word(1, 0.4, "嗯"), word(2, 0.8, "好")],
+        };
+        line.words[1].filler = Some(Kind::Hesitation);
+        let mut rows = sentences::lay(&[line], &[], &[], true);
+        invalid::isolate(&mut rows);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1].suggestion(), Some(Kind::Hesitation));
+        assert!(!rows[1].corrected("真").unwrap().invalid());
+        let mut pane = TranscriptPane {
+            rows,
+            ..Default::default()
+        };
+        pane.checked = pane.invalid_indices();
+        assert_eq!(pane.selection().count(), 1);
+        assert_eq!(pane.checked, BTreeSet::from([1]));
+    }
+
+    #[test]
+    fn trimmed_retake_is_not_suggested_for_removal() {
+        let mut lines = [Line {
+            words: vec![
+                word(0, 0.0, "明天"),
+                word(1, 0.4, "嗯"),
+                word(2, 0.8, "明天"),
+            ],
+        }];
+        lines[0].words[0].filler = Some(Kind::Repeat);
+        lines[0].words[1].filler = Some(Kind::Hesitation);
+        invalid::visible_repeats(&mut lines);
+        assert_eq!(lines[0].words[0].filler, Some(Kind::Repeat));
+        lines[0].words.pop();
+        invalid::visible_repeats(&mut lines);
+        assert_eq!(lines[0].words[0].filler, None);
+    }
+
+    #[test]
+    fn caption_smoothing_preserves_pause_and_source_identity() {
+        let mut a = word(0, 0.0, "大");
+        a.to = doc_view::tick(0.12);
+        let b = word(1, 0.12, "家");
+        let c = word(2, 0.68, "好");
+        let mut rows = vec![Row {
+            at: a.from,
+            pieces: vec![
+                Piece::Said(a.clone()),
+                Piece::Said(b),
+                Piece::Said(c.clone()),
+            ],
+            marks: BTreeSet::new(),
+        }];
+        alignment::caption_times(&mut rows);
+        let pieces = &rows[0].pieces;
+        assert!(pieces[0].to() > a.to && pieces[0].to() <= doc_view::tick(0.18));
+        assert_eq!(pieces[0].to(), pieces[1].from());
+        assert_eq!(pieces[2].from(), c.from);
+        assert!(matches!(&pieces[0],Piece::Said(w) if w.spot==a.spot));
     }
 
     #[test]

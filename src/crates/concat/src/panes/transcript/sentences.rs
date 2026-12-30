@@ -289,7 +289,26 @@ fn chinese_breaks(words: &[Placed], pauses: &[(Tick, Tick)]) -> BTreeSet<usize> 
         .map(|t| {
             byte += t.len();
             let (before, after) = text.split_at(byte);
-            phrase_cost(before, after)
+            // In a long enumeration, keep the leading verb with its objects
+            // and avoid stranding the final "等等" or "之类" on its own.
+            let tail: String = after
+                .chars()
+                .take(18)
+                .take_while(|c| ('一'..='鿿').contains(c))
+                .collect();
+            let list = tail.find("等等").or_else(|| tail.find("之类"));
+            match list.map(|end| tail[..end].chars().count()) {
+                Some(2) => -3.0,
+                Some(4..)
+                    if ["匹配", "包含", "提供", "添加", "支持", "包括"]
+                        .iter()
+                        .any(|v| after.starts_with(v)) =>
+                {
+                    -4.0
+                }
+                Some(3..) => phrase_cost(before, after) + 2.0,
+                _ => phrase_cost(before, after),
+            }
         })
         .collect();
     let mut cost = vec![0.0; words.len() + 1];
@@ -339,6 +358,9 @@ fn chinese_breaks(words: &[Placed], pauses: &[(Tick, Tick)]) -> BTreeSet<usize> 
                         && !concat_speech::words::chinese::hesitation(right)
                     {
                         let onset = doc_view::secs(next.from) - doc_view::secs(words[i].from);
+                        if right == "一" && phrases[i] < 0.0 && onset >= 0.28 {
+                            score -= 1.8;
+                        }
                         score -= (onset - 0.3).clamp(0.0, 0.2) * 12.0;
                     }
                     if i == start

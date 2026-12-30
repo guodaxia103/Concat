@@ -128,6 +128,51 @@ pub(super) fn aligned(
     facts
 }
 
+/// Smooth CTC quantization inside contiguous Han runs on the caption copy.
+/// Never move a cut, a sentence onset, a hesitation or a manually aligned cue.
+pub(super) fn caption_times(rows: &mut [Row]) {
+    let syllable = |w: &Placed| {
+        let mut chars = w.text.chars().filter(|c| c.is_alphanumeric());
+        w.filler.is_none() && matches!(chars.next(), Some('一'..='鿿')) && chars.next().is_none()
+    };
+    for row in rows {
+        let mut previous = None;
+        for i in 1..row.pieces.len() {
+            let (left, right) = row.pieces.split_at_mut(i);
+            let (Piece::Said(a), Piece::Said(b)) = (&mut left[i - 1], &mut right[0]) else {
+                continue;
+            };
+            let start = previous.unwrap_or(a.from);
+            previous = Some(b.from);
+            if a.to != b.from || !syllable(a) || !syllable(b) || a.spot.clip != b.spot.clip {
+                continue;
+            }
+            let l = seconds(a.to - start);
+            let r = seconds(b.to - b.from);
+            if l.min(r) < 0.10 || l.max(r) > 0.46 {
+                continue;
+            }
+            // Halfway towards even spacing, limited to one encoder frame.
+            let mid =
+                doc_view::tick(doc_view::secs(b.from) + ((r - l) * 0.25).clamp(-0.060, 0.060));
+            if a.from < mid && mid < b.to {
+                a.to = mid;
+                b.from = mid;
+            }
+        }
+        for piece in &mut row.pieces {
+            if let Piece::Said(w) = piece
+                && syllable(w)
+            {
+                let excess = seconds(w.to - w.from) - 0.30;
+                if excess > 0.0 {
+                    w.to = doc_view::tick(doc_view::secs(w.to) - (excess * 0.75).min(0.14));
+                }
+            }
+        }
+    }
+}
+
 /// Silence shown is a gap in matched speech. The cut remains bounded by VAD,
 /// breath padding, other tracks and video frames.
 pub(super) fn gap(hints: &[Hint], (from, to): (Tick, Tick)) -> Option<f64> {

@@ -33,6 +33,7 @@ export struct TranscriptWordData {
 
 /// A few words said on from one another.
 export struct TranscriptLineData {
+    suggestion: string,
     time: string,
     /// Display-ready sentence text. The Rust side keeps the word timings in
     /// `words` for selection and cuts, while this field provides a readable
@@ -137,6 +138,7 @@ export global Transcript {
     callback pressed(line: int, word: int, extend: bool);
     callback dragged(line: int, word: int);
     in property <[bool]> checked-rows;
+    in property <int> invalid-count;
     in property <int> checked-count;
     callback toggle-row(index: int);
     callback select-pauses();
@@ -255,7 +257,7 @@ component TranscriptRow inherits Rectangle {
         width: parent.width - root.inset;
         height: parent.height - 4px;
         border-radius: 8px;
-        background: root.chosen || (Transcript.highlight-enabled && Transcript.playing-line == root.index) || (!root.pause && root.checked)
+        background: root.chosen || (Transcript.highlight-enabled && Transcript.playing-line == root.index) || (!root.pause && !root.suggested && root.checked)
             ? (Theme.dark ? #181e30 : #e6edff) : (hit.has-hover ? Manuscript.rule : transparent);
         hit := TouchArea {
             mouse-cursor: pointer;
@@ -275,15 +277,38 @@ component TranscriptRow inherits Rectangle {
         font-size: 11px;
         vertical-alignment: center;
     }
-    sentence := Text {
+    property <bool> suggested: !root.marking && root.line.suggestion != "";
+    badge := Rectangle {
         x: stamp.x + stamp.width + 6px;
+        visible: root.suggested;
+        height: 20px;
+        width: root.suggested ? Math.min(parent.width * 0.35, label.preferred-width + 12px) : 0px;
+        border-radius: 4px;
+        background: #533978;
+        label := Text {
+            text: root.line.suggestion;
+            font-size: 11px;
+            color: white;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+    sentence := Text {
+        x: badge.x + badge.width + (root.suggested ? 6px : 0px);
         width: Math.max(1px, parent.width - self.x - root.inset);
         text: root.pause || root.marking ? "" : root.line.text;
-        color: Transcript.flagged[root.index] ? #ec9831 : Manuscript.ink;
+        color: root.suggested && root.checked ? #4065ff : Transcript.flagged[root.index] ? #ec9831 : Manuscript.ink;
         font-size: 14px;
         font-weight: 400;
         vertical-alignment: center;
         wrap: word-wrap;
+    }
+    if root.suggested && root.checked && sentence.preferred-width <= sentence.width: Rectangle {
+        x: sentence.x;
+        width: sentence.preferred-width;
+        height: 1px;
+        background: #4065ff;
     }
     if root.marking && !root.pause: Rectangle {
         x: sentence.x;
@@ -1251,7 +1276,7 @@ export component TranscriptPage inherits Rectangle {
                 }
             }
         }
-        if root.has-text && root.tool < 0 && Transcript.popup != 4 && (Transcript.pauses > 0 || Transcript.checked-count > 0 || Transcript.from-line >= 0): Rectangle {
+        if root.has-text && root.tool < 0 && Transcript.popup != 4 && (Transcript.invalid-count > 0 || Transcript.checked-count > 0 || Transcript.from-line >= 0): Rectangle {
             height: root.stacked ? 66px : 41px;
             Rectangle { y: 0px; height: 1px; background: Manuscript.rule; }
             HorizontalLayout {
@@ -1263,8 +1288,8 @@ export component TranscriptPage inherits Rectangle {
                 spacing: 8px;
                 VerticalLayout {
                     alignment: center;
-                    if Transcript.pauses > 0: TickBox {
-                        checked: Transcript.selected-invalid-count == Transcript.pauses;
+                    if Transcript.invalid-count > 0: TickBox {
+                        checked: Transcript.selected-invalid-count == Transcript.invalid-count;
                         toggled => { Transcript.select-pauses(); }
                     }
                 }

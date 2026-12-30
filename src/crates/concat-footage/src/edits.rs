@@ -68,6 +68,12 @@ impl Plan {
 /// - Each stretch is held to whole frames, inwards, so every piece starts
 ///   on a frame and no word loses one.
 pub fn plan(model: &Model, cuts: &[Cuts]) -> Plan {
+    plan_with_followers(model, cuts, &[])
+}
+
+/// Explicitly matched captions may follow the words they describe even
+/// without a native heard link. Other overlays retain the usual protection.
+pub(crate) fn plan_with_followers(model: &Model, cuts: &[Cuts], followers: &[ItemId]) -> Plan {
     let mut clips = Vec::new();
     let mut gone = Vec::new();
     let mut kept = Vec::new();
@@ -105,6 +111,17 @@ pub fn plan(model: &Model, cuts: &[Cuts]) -> Plan {
         };
     };
     let mut spans = without(joined(gone), &joined(kept));
+    clips.extend(followers.iter().copied().filter(|&id| {
+        model.items.get(id).is_some_and(|item| {
+            model
+                .lanes
+                .get(item.lane)
+                .is_some_and(|lane| lane.sequence == sequence && lane.captions.is_some())
+                && spans
+                    .iter()
+                    .any(|&(a, b)| item.start >= a && item.start + item.len <= b)
+        })
+    }));
     spans = without(spans.clone(), &inside(model, sequence, &clips, &spans));
     if let Some(rate) = model.sequences.get(sequence).map(|s| s.frame.rate) {
         spans = spans

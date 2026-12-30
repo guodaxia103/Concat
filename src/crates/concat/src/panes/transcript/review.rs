@@ -126,6 +126,12 @@ impl Row {
                 }
             })
             .collect();
+        // A correction supersedes the recognizer's deletion suggestion.
+        for piece in &mut row.pieces {
+            if let Piece::Said(w) = piece {
+                w.filler = None;
+            }
+        }
         // Retain word boundaries on same-length corrections.
         let old = self.text();
         let letters = next;
@@ -157,7 +163,7 @@ impl Row {
         Some(row)
     }
 
-    fn split(&self, word: usize) -> Option<Vec<Self>> {
+    pub(super) fn split(&self, word: usize) -> Option<Vec<Self>> {
         if word == 0 || word >= self.pieces.len() {
             return None;
         }
@@ -379,14 +385,13 @@ impl TranscriptPane {
         input: String,
         studio: &mut Studio,
     ) {
-        let pauses: BTreeSet<_> = self
+        let suggestions: BTreeSet<_> = self
             .checked
             .iter()
             .filter_map(|&i| self.rows.get(i))
-            .filter_map(|row| match row.pieces.first()? {
-                Piece::Pause((at, _)) => Some(*at),
-                _ => None,
-            })
+            .filter(|row| row.invalid())
+            .flat_map(|row| &row.pieces)
+            .map(Piece::from)
             .collect();
         match action {
             15 => {
@@ -560,9 +565,14 @@ impl TranscriptPane {
         self.laid += 1;
         self.selected = None;
         self.checked = self
-            .pause_indices()
+            .invalid_indices()
             .into_iter()
-            .filter(|i| pauses.contains(&self.rows[*i].pieces[0].from()))
+            .filter(|i| {
+                self.rows[*i]
+                    .pieces
+                    .iter()
+                    .all(|p| suggestions.contains(&p.from()))
+            })
             .collect();
         self.saving = seconds(self.strike(studio.committed()).saved());
         self.finds = self.matches();

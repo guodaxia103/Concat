@@ -217,6 +217,16 @@ fn broken(mut words: Vec<Placed>) -> Vec<Line> {
 
 /// The cut that takes `gone` out of the edit.
 pub fn strike(model: &Model, facts: &Facts, gone: &[Spot]) -> Plan {
+    strike_with_captions(model, facts, gone, &[])
+}
+
+/// As `strike`, with caption items known to represent the selected speech.
+pub fn strike_with_captions(
+    model: &Model,
+    facts: &Facts,
+    gone: &[Spot],
+    captions: &[ItemId],
+) -> Plan {
     let mut by_clip: BTreeMap<ItemId, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
     for spot in gone {
         let (words, sounds) = by_clip.entry(spot.clip).or_default();
@@ -240,7 +250,7 @@ pub fn strike(model: &Model, facts: &Facts, gone: &[Spot]) -> Plan {
             Some(Cuts { clip, source })
         })
         .collect();
-    plan(model, &cuts)
+    crate::edits::plan_with_followers(model, &cuts, captions)
 }
 
 /// The cut that takes the pauses out of a sequence's talking.
