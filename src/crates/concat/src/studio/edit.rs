@@ -528,6 +528,7 @@ impl Studio {
     fn apply_as(&mut self, fold: Fold<'_>, command: Command, words: String) -> Option<AnyId> {
         self.echo = None;
         let selection = self.selected_ids();
+        let quick_cut = self.transcript.starts_placement(self.committed(), &command);
         let session = self.session.as_mut()?;
         session.set_selection(selection);
         let chosen = matches!(command, Command::SetTimelineVideo { .. });
@@ -538,6 +539,12 @@ impl Studio {
                 let after = colour_of_showing(&self.document);
                 if let Some(selection) = &change.applied.selection {
                     self.selection = selection.iter().map(ItemId::to_string).collect();
+                }
+                if quick_cut && !self.captions.running {
+                    self.close_source();
+                    let mut pane = std::mem::take(&mut self.transcript);
+                    pane.start_placement(self);
+                    self.transcript = pane;
                 }
                 self.after_change();
                 if !chosen {

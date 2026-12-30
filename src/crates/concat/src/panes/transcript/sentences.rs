@@ -358,6 +358,20 @@ fn chinese_breaks(words: &[Placed], pauses: &[(Tick, Tick)]) -> BTreeSet<usize> 
                         && !concat_speech::words::chinese::hesitation(right)
                     {
                         let onset = doc_view::secs(next.from) - doc_view::secs(words[i].from);
+                        // A held step number at the beginning of a clause is
+                        // often a spoken heading. Leave ordinary compounds intact.
+                        if token == "步"
+                            && onset >= 0.38
+                            && i == start + 2
+                            && tokens[start] == "第"
+                            && tokens[start + 1]
+                                .chars()
+                                .all(|c| "一二三四五六七八九十0123456789".contains(c))
+                            && words.len() >= i + 4
+                            && !protected[i]
+                        {
+                            score -= 5.0;
+                        }
                         if right == "一" && phrases[i] < 0.0 && onset >= 0.28 {
                             score -= 1.8;
                         }

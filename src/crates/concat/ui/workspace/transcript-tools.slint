@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
 
 import { ListView } from "std-widgets.slint";
-import { Transcript, ReviewAction } from "transcript-page.slint";
+import { Transcript, TranscriptKind, ReviewOption, ReviewAction } from "transcript-page.slint";
 import { I18n } from "../i18n.slint";
 import { FlickScrollbar } from "../primitives/scrollbar.slint";
 import { Rail } from "../inspector/controls.slint";
@@ -45,6 +45,21 @@ component Entry inherits Rectangle {
 // matching a complete script blocks the editor behind the card.
 export component TranscriptTools inherits FocusScope {
     property <int> mode: Transcript.popup;
+    changed mode => {
+        root.pending = false;
+        root.last-query = "";
+        root.query = "";
+        root.replacement = "";
+        root.line = Transcript.popup-line;
+        root.boundary = 1;
+        root.input = root.fix && root.valid ? Transcript.lines[root.line].text : "";
+    }
+    property <bool> silence: true;
+    property <bool> repeats: true;
+    property <bool> hesitation: true;
+    property <int> candidates: (silence ? Transcript.suggestions[0] : 0)
+        + (repeats ? Transcript.suggestions[1] : 0) + (hesitation ? Transcript.suggestions[2] : 0);
+    property <bool> simplify: root.mode == 7;
     property <bool> match: mode == 0;
     property <bool> split: mode == 4;
     property <bool> search: mode == 3;
@@ -66,6 +81,11 @@ export component TranscriptTools inherits FocusScope {
         if (event.text == Key.Escape) { Transcript.dismiss(); }
         return accept;
     }
+    property <bool> can-fix: root.valid && root.input != "" && root.input.character-count <= 256
+        && root.input != Transcript.lines[root.line].text;
+    function apply-fix() {
+        if (root.can-fix) { root.pending = true; Transcript.toolbar-action(1,root.line,0,root.input); }
+    }
     function find() {
         if (self.query != "") {
             if (self.last-query == self.query && Transcript.finds > 0) { Transcript.find-next(true); }
@@ -78,9 +98,10 @@ export component TranscriptTools inherits FocusScope {
         background: #000000ad;
         TouchArea { scroll-event(e) => { return accept; } }
     }
+    if root.simplify: TouchArea { clicked => { Transcript.dismiss(); } }
     panel := Rectangle {
-        property <length> desired-w: root.match ? 480px : root.split ? 320px : 332px;
-        property <length> desired-h: root.match ? 580px : root.split ? 550px : root.search ? 236px : 212px;
+        property <length> desired-w: root.simplify ? 296px : root.match ? 480px : root.split ? 320px : 332px;
+        property <length> desired-h: root.simplify ? 96px : root.match ? 580px : root.split ? 550px : root.search ? 236px : 246px;
         width: Math.min(self.desired-w, parent.width - 20px);
         height: Math.min(self.desired-h, parent.height - 20px);
         x: root.match ? (parent.width - self.width)/2
@@ -97,7 +118,47 @@ export component TranscriptTools inherits FocusScope {
         drop-shadow-color: #00000058;
         drop-shadow-blur: 18px;
         TouchArea { }
-        Text {
+        if root.simplify: VerticalLayout {
+            padding: 10px;
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 5px;
+                ReviewOption {
+                    label: I18n.t("transcript.silence") + " (" + Transcript.suggestions[0] + ")";
+                    ink: #f2f4fa;
+                    checked: root.silence;
+                    toggled => { root.silence = !root.silence; }
+                }
+                ReviewOption {
+                    label: I18n.t("transcript.repeats") + " (" + Transcript.suggestions[1] + ")";
+                    ink: #f2f4fa;
+                    checked: root.repeats;
+                    toggled => { root.repeats = !root.repeats; }
+                }
+                ReviewOption {
+                    label: I18n.t("transcript.hesitations") + " (" + Transcript.suggestions[2] + ")";
+                    ink: #f2f4fa;
+                    checked: root.hesitation;
+                    toggled => { root.hesitation = !root.hesitation; }
+                }
+            }
+            Rectangle { height: 1px; background: #2b2d31; }
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: end;
+                ReviewAction { label: I18n.t("common.cancel"); clicked => { Transcript.dismiss(); } }
+                ReviewAction {
+                    label: I18n.t1("transcript.reviewCuts", "\{root.candidates}");
+                    enabled: root.candidates > 0;
+                    primary: true;
+                    clicked => {
+                        Transcript.toolbar-action(20,0,(root.silence ? 1 : 0) + (root.repeats ? 2 : 0) + (root.hesitation ? 4 : 0),"");
+                        Transcript.dismiss();
+                    }
+                }
+            }
+        }
+        if !root.simplify: Text {
             x: root.match ? 38px : 14px;
             y: 0;
             width: parent.width - self.x - 38px;
@@ -110,7 +171,7 @@ export component TranscriptTools inherits FocusScope {
             font-size: root.split ? 12px : 14px;
             wrap: word-wrap;
         }
-        Rectangle {
+        if !root.simplify: Rectangle {
             width: 32px; height: 32px;
             x: parent.width - 40px; y: root.search ? 14px : 6px;
             border-radius: 5px;
@@ -160,7 +221,11 @@ export component TranscriptTools inherits FocusScope {
             HorizontalLayout {
                 y: parent.height - 98px; height: 34px; x: 16px; width: parent.width - 32px;
                 spacing: 6px;
-                Rectangle { horizontal-stretch: 1; }
+                Text {
+                    text: root.pending ? I18n.t("transcript.scriptMismatch") : I18n.t("transcript.matchTip");
+                    font-size: 12px; color: root.pending ? #ffae73 : #a5adbe;
+                    horizontal-stretch: 1; wrap: word-wrap; vertical-alignment: center;
+                }
                 Text { text: "\{root.input.character-count}/5000"; color: root.input.character-count > 5000 ? #ff8078 : #cdd3de; vertical-alignment: center; font-size: 11px; }
             }
             HorizontalLayout {
@@ -181,33 +246,42 @@ export component TranscriptTools inherits FocusScope {
                 placeholder: I18n.t("transcript.findWords");
                 init => { self.focus-input(); }
                 edited(text) => {
-                    root.last-query = "";
-                    Transcript.find-edited("");
+                    root.last-query = text;
+                    Transcript.find-edited(text);
                 }
                 submit => { root.find(); }
             }
             HorizontalLayout {
                 height: 32px;
                 Text { text: I18n.t("transcript.replacement"); font-size: 12px; color: #bec3cd; vertical-alignment: center; horizontal-stretch: 1; }
+                spacing: 5px;
                 if root.last-query != "": Text {
                     text: Transcript.finds == 0 ? I18n.t("transcript.noTerms") : "\{Transcript.find}/\{Transcript.finds}";
                     font-size: 12px; color: #bec3cd; vertical-alignment: center;
+                }
+                if Transcript.finds > 0 && root.last-query != "": ReviewAction {
+                    minimum: 48px; label: I18n.t("transcript.previous");
+                    clicked => { Transcript.find-next(false); }
+                }
+                if Transcript.finds > 0 && root.last-query != "": ReviewAction {
+                    minimum: 48px; label: I18n.t("transcript.next");
+                    clicked => { Transcript.find-next(true); }
                 }
             }
             Entry { value <=> root.replacement; placeholder: I18n.t("transcript.enterReplacement"); submit => { root.find(); } }
             Rectangle { vertical-stretch: 1; }
             HorizontalLayout {
                 spacing: 8px;
-                ReviewAction { label: I18n.t("transcript.findAction"); primary: true; clicked => { root.find(); } }
+                ReviewAction { label: I18n.t("transcript.findAction"); primary: true; enabled: root.query != ""; clicked => { Transcript.find-edited(root.query); root.last-query = root.query; } }
                 Rectangle { horizontal-stretch: 1; }
                 ReviewAction {
                     label: I18n.t("export.replace");
-                    enabled: Transcript.exact-count > 0 && root.replacement != "" && root.last-query == root.query;
+                    enabled: Transcript.exact-count > 0 && root.replacement != "" && root.replacement != root.query && root.last-query == root.query;
                     clicked => { Transcript.toolbar-action(3,0,0,root.replacement); }
                 }
                 ReviewAction {
                     label: I18n.t("transcript.replaceAll");
-                    enabled: Transcript.exact-count > 0 && root.replacement != "" && root.last-query == root.query;
+                    enabled: Transcript.exact-count > 0 && root.replacement != "" && root.replacement != root.query && root.last-query == root.query;
                     clicked => { Transcript.toolbar-action(7,0,0,root.replacement); }
                 }
             }
@@ -219,6 +293,12 @@ export component TranscriptTools inherits FocusScope {
             Entry {
                 init => { root.input = root.valid ? Transcript.lines[root.line].text : ""; self.focus-input(); }
                 value <=> root.input;
+                submit => { root.apply-fix(); }
+            }
+            Text {
+                text: "\{root.input.character-count}/256";
+                color: root.input.character-count > 256 ? #ff8078 : #bec3cd;
+                font-size: 11px; horizontal-alignment: right;
             }
             Text { text: I18n.t("transcript.textOnly"); font-size: 12px; color: #b6bdc8; wrap: word-wrap; }
             HorizontalLayout {
@@ -228,8 +308,8 @@ export component TranscriptTools inherits FocusScope {
                 ReviewAction { label: I18n.t("common.cancel"); clicked => { Transcript.dismiss(); } }
                 ReviewAction {
                     primary: true; label: I18n.t("common.apply");
-                    enabled: root.valid && root.input != "" && root.input != Transcript.lines[root.line].text;
-                    clicked => { root.pending = true; Transcript.toolbar-action(1,root.line,0,root.input); }
+                    enabled: root.can-fix;
+                    clicked => { root.apply-fix(); }
                 }
             }
         }
@@ -240,17 +320,35 @@ export component TranscriptTools inherits FocusScope {
                 vertical-scrollbar-policy: always-off;
                 horizontal-scrollbar-policy: always-off;
                 for line[i] in Transcript.lines: Rectangle {
-                    height: line.text == "" ? 0px : Math.max(50px, body.preferred-height + 12px);
+                    property <int> columns: Math.max(1,Math.floor((self.width - 70px)/36px));
+                    height: line.text == "" ? 0px : Math.max(50px, body.preferred-height + 12px)
+                        + (root.line == i && line.words.length > 1 && line.words[1].kind != TranscriptKind.sound ? Math.ceil(line.words.length / self.columns)*30px : 0px);
                     visible: self.height > 0px;
                     background: root.line == i ? #263251 : pick.has-hover ? #34383e : transparent;
-                    Text { x: 14px; width: 38px; text: line.time; font-size: 11px; color: #bdc5d3; vertical-alignment: center; }
+                    property <length> head: Math.max(50px,body.preferred-height + 12px);
+                    Text { x: 14px; y: 0; height: parent.head; width: 38px; text: line.time; font-size: 11px; color: #bdc5d3; vertical-alignment: center; }
                     body := Text {
-                        x: 54px; width: parent.width - 68px;
+                        x: 54px; y: 0; height: parent.head; width: parent.width - 68px;
                         text: line.text; font-size: 14px; color: white; wrap: word-wrap; vertical-alignment: center;
                     }
                     pick := TouchArea {
                         mouse-cursor: pointer;
                         clicked => { root.line = i; root.boundary = 1; Transcript.seek-row(i); }
+                    }
+                    if root.line == i && line.words.length > 1 && line.words[1].kind != TranscriptKind.sound: Rectangle {
+                        x: 54px; y: parent.head;
+                        property <int> cols: parent.columns;
+                        for token[j] in line.words: Rectangle {
+                            x: Math.mod(j,parent.cols)*36px; y: Math.floor(j/parent.cols)*30px;
+                            width: 32px; height: 25px; border-radius: 4px;
+                            background: root.boundary == j+1 ? #284bfa : #343941;
+                            Text { text: token.text; font-size: 12px; color: white; overflow: elide; horizontal-alignment: center; vertical-alignment: center; }
+                            TouchArea {
+                                enabled: j+1 < line.words.length && line.words[j+1].kind != TranscriptKind.sound;
+                                mouse-cursor: self.enabled ? pointer : default;
+                                clicked => { root.boundary = j+1; }
+                            }
+                        }
                     }
                 }
             }
@@ -264,19 +362,19 @@ export component TranscriptTools inherits FocusScope {
                     spacing: 4px;
                     ReviewAction { minimum: 24px; label: "‹"; enabled: root.boundary > 1; clicked => { root.boundary -= 1; } }
                     Text {
-                        text: root.boundary < Transcript.lines[root.line].words.length ?
+                        text: root.boundary < Transcript.lines[root.line].words.length && Transcript.lines[root.line].words[root.boundary].kind != TranscriptKind.sound ?
                             I18n.t1("transcript.afterWord",Transcript.lines[root.line].words[root.boundary - 1].text) : "—";
                         color: white; font-size: 12px; horizontal-stretch: 1; horizontal-alignment: center; vertical-alignment: center; overflow: elide;
                     }
-                    ReviewAction { minimum: 24px; label: "›"; enabled: root.boundary + 1 < Transcript.lines[root.line].words.length; clicked => { root.boundary += 1; } }
+                    ReviewAction { minimum: 24px; label: "›"; enabled: root.boundary + 1 < Transcript.lines[root.line].words.length && Transcript.lines[root.line].words[root.boundary+1].kind != TranscriptKind.sound; clicked => { root.boundary += 1; } }
                     ReviewAction {
                         minimum: 40px; label: I18n.t("phoneEditor.split");
-                        enabled: root.boundary < Transcript.lines[root.line].words.length;
+                        enabled: root.boundary < Transcript.lines[root.line].words.length && Transcript.lines[root.line].words[root.boundary].kind != TranscriptKind.sound;
                         clicked => { Transcript.toolbar-action(4,root.line,root.boundary,""); root.boundary = 1; }
                     }
                     ReviewAction {
                         minimum: 56px; label: I18n.t("transcript.join");
-                        enabled: root.line + 1 < Transcript.lines.length && Transcript.lines[root.line+1].text != "";
+                        enabled: root.line < Transcript.joinable.length && Transcript.joinable[root.line];
                         clicked => { Transcript.toolbar-action(5,root.line,0,""); root.boundary = 1; }
                     }
                 }
@@ -288,7 +386,7 @@ export component TranscriptTools inherits FocusScope {
                 }
                 HorizontalLayout {
                     spacing: 6px; alignment: end;
-                    ReviewAction { minimum: 48px; label: I18n.t("transcript.resetBreaks"); clicked => { root.line = -1; Transcript.toolbar-action(16,0,0,""); } }
+                    ReviewAction { minimum: 48px; label: I18n.t("transcript.resetBreaks"); enabled: Transcript.split-pending; clicked => { root.line = -1; Transcript.toolbar-action(16,0,0,""); } }
                     ReviewAction {
                         minimum: 48px; label: I18n.t("transcript.confirmBreaks"); primary: true;
                         clicked => { Transcript.toolbar-action(18,0,0,""); Transcript.popup = -1; }

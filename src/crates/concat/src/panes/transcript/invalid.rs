@@ -51,6 +51,39 @@ pub(super) fn isolate(rows: &mut Vec<Row>) {
     *rows = out;
 }
 
+/// The recognizer can mark every attempt before a longer take sharing
+/// the same prefix. For identical complete attempts keep the last one;
+/// pauses remain independent choices and a clip boundary ends the run.
+pub(super) fn keep_last_attempt(rows: &mut [Row]) {
+    let mut group = None;
+    let mut preserve = BTreeSet::new();
+    for (i, row) in rows.iter().enumerate() {
+        let Some(Piece::Said(first)) = row.pieces.first() else {
+            continue;
+        };
+        if row.suggestion() != Some(Kind::Repeat) {
+            group = None;
+            continue;
+        }
+        let key = (first.spot.clip, plain(&row.text()));
+        if let Some((previous, index)) = &group
+            && previous == &key
+            && !key.1.is_empty()
+        {
+            preserve.remove(index);
+            preserve.insert(i);
+        }
+        group = Some((key, i));
+    }
+    for i in preserve {
+        for piece in &mut rows[i].pieces {
+            if let Piece::Said(w) = piece {
+                w.filler = None;
+            }
+        }
+    }
+}
+
 /// The file-level recognizer may have heard the retake outside the trimmed clip.
 /// Only offer removal if a matching continuation is still present on this clip.
 pub(super) fn visible_repeats(lines: &mut [Line]) {

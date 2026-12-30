@@ -2073,6 +2073,10 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         page.on_find_next(on_window!(|state, forward: bool| {
             state.handle(Msg::Transcript(M::FindNext(forward)));
         }));
+        page.on_over_limit(|text, limit| {
+            crate::panes::transcript::TranscriptPane::over_limit(&text, limit.max(1) as usize)
+                as i32
+        });
         page.on_toolbar_action(on_window!(
             |state, action: i32, line: i32, word: i32, input: SharedString| {
                 if let Ok(action) = usize::try_from(action) {
@@ -3229,6 +3233,7 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
 
     // The drag payloads: plain text, because a drag that says "media:12" is
     // one that can be read in a log.
+    app.global::<Payload>().set_local_video(cfg!(windows));
     app.global::<Payload>().on_of(DataTransfer::from);
     app.global::<Payload>()
         .on_text(|payload| payload.plain_text().unwrap_or_default());

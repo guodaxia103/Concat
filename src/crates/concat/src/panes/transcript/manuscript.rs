@@ -4,7 +4,6 @@
 //! Publish a proofread transcript as ordinary, undoable Concat captions.
 //! The source titles (including bilingual and animated layers) stay intact.
 use super::*;
-use concat_doc::commands::LaneFlag;
 use concat_doc::model::{Color, LaneId, TimedWord, Title, WordLook, WordLooks};
 
 fn emphasis() -> WordLook {
@@ -170,46 +169,62 @@ fn cue(row: &Row, stop: Tick, aligned_end: Option<Tick>) -> Option<Cue> {
 }
 
 pub(super) fn publish(doc: &Model, seq: SequenceId, rows: &[Row]) -> Option<Command> {
+    sync(doc, seq, &[], rows)
+}
+
+/// Change just the affected cues, keeping the lane, other clips and their styling.
+/// Require the old manuscript to match all titles before touching any of them.
+/// A hand made, translated, mixed or animated track must never be hidden.
+pub(super) fn sync(
+    doc: &Model,
+    seq: SequenceId,
+    previous: &[Row],
+    rows: &[Row],
+) -> Option<Command> {
     let mut commands = Vec::new();
-    let mut base = None;
+    let mut target = None;
+    let mut existing = BTreeMap::new();
+    let old: BTreeMap<_, _> = previous
+        .iter()
+        .filter(|r| !r.text().is_empty())
+        .map(|r| (r.at, r))
+        .collect();
     for (lane, _) in doc.lanes.index().of(seq) {
         let l = doc.lanes.get(lane)?;
-        if !l.visible || l.captions.is_none() {
+        if !l.visible || l.captions.is_none() || doc.items.index().on_lane(lane).next().is_none() {
             continue;
         }
-        let mut items = doc.items.index().on_lane(lane);
-        let Some((id, _, _)) = items.next() else {
-            continue;
-        };
-        let item = doc.items.get(id)?;
-        let title = doc_view::title(item)?;
-        if !items.all(|(id, _, _)| {
-            doc.items
-                .get(id)
-                .and_then(|item| doc_view::title(item))
-                .is_some()
-        }) {
+        if target.is_some() || !review_lane(doc, lane) {
             return None;
         }
-        if base.is_none() {
-            base = Some(CaptionLook::of(title, item.picture.offset_y.value));
+        target = Some(lane);
+        for (id, start, _) in doc.items.index().on_lane(lane) {
+            let title = doc_view::title(doc.items.get(id)?)?;
+            let before = old.get(&start)?;
+            if title.content != before.text()
+                || title.words.is_empty()
+                || title.words.iter().any(|w| {
+                    w.to != w.from + 1 || w.keyword != before.marks.contains(&(w.from as usize))
+                })
+                || existing.insert(start, id).is_some()
+            {
+                return None;
+            }
         }
-        commands.push(Command::SetTrackFlag {
-            lane,
-            flag: LaneFlag::Visible,
-            value: false,
-        });
+        if existing.len() != old.len() {
+            return None;
+        }
     }
-    let mut look = base.unwrap_or_else(|| {
-        CaptionLook::of(
-            &Title {
-                font_size: 0.055,
-                stroke_width: 0.002,
-                ..Default::default()
-            },
-            0.30,
-        )
-    });
+    // Leave room for a full spoken line on portrait canvases.
+    let (width, height) = doc_view::frame_size(doc);
+    let mut look = CaptionLook::of(
+        &Title {
+            font_size: (0.070 * f64::from(width) / f64::from(height.max(1))).clamp(0.032, 0.055),
+            stroke_width: 0.002,
+            ..Default::default()
+        },
+        0.30,
+    );
     look.title.max_width = 0.9;
     look.title.word_looks = Some(Box::new(WordLooks {
         keyword: emphasis(),
@@ -221,6 +236,10 @@ pub(super) fn publish(doc: &Model, seq: SequenceId, rows: &[Row]) -> Option<Comm
     let hints = sentences::hints(doc, seq);
     let ends: BTreeMap<_, _> = hints.iter().map(|h| (h.start, h.end)).collect();
     while let Some(row) = spoken.next() {
+        if existing.contains_key(&row.at) && old.get(&row.at).is_some_and(|&before| before == row) {
+            existing.remove(&row.at);
+            continue;
+        }
         cues.push(cue(
             row,
             spoken.peek().map_or(end, |r| r.at),
@@ -230,10 +249,16 @@ pub(super) fn publish(doc: &Model, seq: SequenceId, rows: &[Row]) -> Option<Comm
     if cues.is_empty() {
         return None;
     }
+    if !existing.is_empty() {
+        commands.push(Command::RemoveClips {
+            items: existing.into_values().collect(),
+            ripple: false,
+        });
+    }
     commands.push(Command::PlaceCaptions {
         cues,
         look,
-        lane: None,
+        lane: target,
     });
     Some(Command::Batch { commands })
 }

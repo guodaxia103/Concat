@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
 
-//! Proofreading before explicit publication to native captions. A text edit never creates word timings or writes
-//! the recording. Only explicit cuts change the timeline.
+//! Commit corrections with the native timeline history. Only a split dialog
+//! holds pending changes until the user accepts or cancels its preview.
 use super::*;
 
 #[derive(Default)]
@@ -21,6 +21,7 @@ impl Review {
         }
         self.original = None;
         self.undo.clear();
+        self.segmentation = None;
         false
     }
 
@@ -126,6 +127,41 @@ impl Row {
                 }
             })
             .collect();
+        // A script often adds punctuation to every line. Keep timed tokens
+        // (and any restart flags) when only the sentence ending changed.
+        let ending = |c: char| {
+            matches!(
+                c,
+                '，' | '。'
+                    | '！'
+                    | '？'
+                    | '、'
+                    | '：'
+                    | '；'
+                    | '…'
+                    | ','
+                    | '.'
+                    | '!'
+                    | '?'
+                    | ':'
+                    | ';'
+            )
+        };
+        let old = self.text();
+        let stem = old.trim_end_matches(ending);
+        if !stem.is_empty()
+            && stem == text.trim_end_matches(ending)
+            && let Some(Piece::Said(last)) = row
+                .pieces
+                .iter_mut()
+                .rev()
+                .find(|p| matches!(p, Piece::Said(w) if !w.text.trim().is_empty()))
+            && let Some(word) = last.text.trim().strip_suffix(&old[stem.len()..])
+            && !word.is_empty()
+        {
+            last.text = format!("{word}{}", &text[stem.len()..]);
+            return Some(row);
+        }
         // A correction supersedes the recognizer's deletion suggestion.
         for piece in &mut row.pieces {
             if let Piece::Said(w) = piece {
@@ -133,7 +169,6 @@ impl Row {
             }
         }
         // Retain word boundaries on same-length corrections.
-        let old = self.text();
         let letters = next;
         if old.chars().count() == letters.len()
             && old
@@ -188,7 +223,7 @@ impl Row {
         Some(vec![left, right])
     }
 
-    fn join(&self, other: &Row) -> Option<Self> {
+    pub(crate) fn join(&self, other: &Row) -> Option<Self> {
         if self.speech()?.spot.clip != other.speech()?.spot.clip
             || other.at <= self.at
             || doc_view::secs(other.at) - doc_view::secs(self.pieces.last()?.to()) > 0.8
@@ -254,10 +289,38 @@ fn shorten(rows: &[Row], target: usize) -> Option<Vec<Row>> {
                     let left = pair[0].text();
                     let len = left.chars().count();
                     let orphan = len.min(n.saturating_sub(len)) < 2;
-                    let penalty = sentences::phrase_cost(&left, &pair[1].text()).round() as i32;
+                    let right = pair[1].text();
+                    let penalty = sentences::phrase_cost(&left, &right).round() as i32;
+                    let compound = [
+                        "高质量",
+                        "高效率",
+                        "高清晰",
+                        "高精度",
+                        "低成本",
+                        "性价比",
+                        "视频剪辑",
+                        "口播剪辑",
+                        "一键包装",
+                        "智能识别",
+                        "文字快剪",
+                        "关键词",
+                        "短视频",
+                        "人工智能",
+                        "自动识别",
+                        "语音识别",
+                        "字幕高亮",
+                        "动态字幕",
+                        "背景音乐",
+                    ]
+                    .iter()
+                    .any(|term| {
+                        term.char_indices().skip(1).any(|(index, _)| {
+                            left.ends_with(&term[..index]) && right.starts_with(&term[index..])
+                        })
+                    });
                     (
                         len > target,
-                        protected[*i - 1],
+                        compound || protected[*i - 1],
                         orphan,
                         len.abs_diff(ideal) as i32 * 2 + penalty,
                     )
@@ -272,6 +335,14 @@ fn shorten(rows: &[Row], target: usize) -> Option<Vec<Row>> {
     (out.len() > rows.len()).then_some(out)
 }
 
+// ASCII folding preserves byte offsets, including in mixed Chinese/English captions.
+fn occurrences(text: &str, query: &str) -> Vec<usize> {
+    text.to_ascii_lowercase()
+        .match_indices(&query.to_ascii_lowercase())
+        .map(|(pos, _)| pos)
+        .collect()
+}
+
 fn replace(rows: &[Row], query: &str, input: &str, current: Option<usize>) -> Option<Vec<Row>> {
     if query.trim().is_empty() || input.trim().is_empty() || query == input.trim() {
         return None;
@@ -282,40 +353,135 @@ fn replace(rows: &[Row], query: &str, input: &str, current: Option<usize>) -> Op
         let text = row.text();
         let mut result = String::new();
         let mut from = 0;
-        for (pos, hit) in text.match_indices(query) {
+        for pos in occurrences(&text, query) {
             if current.is_none_or(|n| n == index) {
                 result.push_str(&text[from..pos]);
                 result.push_str(input.trim());
-                from = pos + hit.len();
+                from = pos + query.len();
             }
             index += 1;
         }
         if from > 0 {
             result.push_str(&text[from..]);
-            *row = row.corrected(&result)?;
+            if result != text {
+                *row = row.corrected(&result)?;
+            }
         }
     }
     (out != rows).then_some(out)
 }
 
-impl TranscriptPane {
-    pub(crate) fn manuscript_text(&self) -> String {
-        let mut text = String::new();
-        for row in &self.rows {
-            if let Some(Piece::Pause((a, b))) = row.pieces.first() {
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str(&format!("[{:.1}s] ", self.pause_length(*a, *b)));
-            } else {
-                if !text.is_empty() && !text.ends_with(' ') {
-                    text.push_str(" ｜ ");
-                }
-                text.push_str(&row.text().replace('｜', "|"));
-            }
-        }
-        text
+// Shared by the manuscript category counts and the review selection.
+fn suggestion_kind(row: &Row) -> Option<usize> {
+    if matches!(row.pieces.as_slice(), [Piece::Pause(_)]) {
+        return Some(0);
     }
+    match row.suggestion()? {
+        Kind::Repeat => Some(1),
+        Kind::Hesitation => Some(2),
+        Kind::Phrase => None,
+    }
+}
+
+impl TranscriptPane {
+    pub(crate) fn split_pending(&self) -> bool {
+        self.review
+            .segmentation
+            .is_some_and(|start| self.review.undo.len() > start)
+    }
+
+    pub(crate) fn suggestions_by_kind(&self) -> [i32; 3] {
+        let mut counts = [0; 3];
+        for kind in self.rows.iter().filter_map(suggestion_kind) {
+            counts[kind] += 1;
+        }
+        counts
+    }
+
+    fn select_suggestions(&mut self, mask: usize) {
+        self.selected = None;
+        self.checked = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| {
+                let kind = suggestion_kind(row)?;
+                (mask & (1 << kind) != 0).then_some(i)
+            })
+            .collect();
+    }
+
+    pub(crate) fn over_limit(script: &str, limit: usize) -> usize {
+        script
+            .split(['｜', '\n'])
+            .filter(|part| {
+                let part = part.trim();
+                let speech = part
+                    .strip_prefix('[')
+                    .and_then(|p| p.split_once("s]"))
+                    .filter(|(n, _)| n.parse::<f64>().is_ok())
+                    .map_or(part, |(_, rest)| rest);
+                speech.chars().filter(|c| !c.is_whitespace()).count() > limit
+            })
+            .count()
+    }
+
+    pub(crate) fn current_terms(&self) -> String {
+        if !self.review.checking {
+            return String::new();
+        }
+        let Some(((i, _), _)) = self.finds.get(self.find) else {
+            return String::new();
+        };
+        let line = plain(&self.rows[*i].text());
+        self.query
+            .split([',', '，', '、', ';', '；'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .take(100)
+            .filter(|s| {
+                let pattern = plain(s);
+                !pattern.is_empty() && line.contains(&pattern)
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join("、")
+    }
+
+    /// A read-only record of the last quick cut. Never put removed words
+    /// back into the editable manuscript or the speech recognizer input.
+    pub(crate) fn last_cut_text(&self) -> String {
+        let Some((rows, selected)) = &self.before_cut else {
+            return String::new();
+        };
+        selected
+            .iter()
+            .filter_map(|i| {
+                let row = rows.get(*i)?;
+                let at = doc_view::secs(row.at) as u64;
+                let label = if let [Piece::Pause((a, b))] = row.pieces.as_slice() {
+                    format!("{} {:.1}s", t("transcript.silence"), seconds(*b - *a))
+                } else {
+                    row.text()
+                };
+                Some(format!("{:02}:{:02}  {label}", at / 60, at % 60))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    pub(crate) fn manuscript_text(&self) -> String {
+        self.rows
+            .iter()
+            .map(|row| match row.pieces.first() {
+                Some(Piece::Pause((a, b))) => format!("[{:.1}s]", self.pause_length(*a, *b)),
+                _ => row.text().replace('｜', "|"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     fn correct_manuscript(&self, input: &str) -> Option<Vec<Row>> {
         // Match each pause to its original position; it must never turn into
         // subtitle text, nor move another line onto a different time span.
@@ -350,7 +516,7 @@ impl TranscriptPane {
         }
         self.rows
             .iter()
-            .map(|row| row.text().matches(&self.query).count())
+            .map(|row| occurrences(&row.text(), &self.query).len())
             .sum()
     }
     pub(crate) fn can_undo_review(&self) -> bool {
@@ -366,8 +532,24 @@ impl TranscriptPane {
             if !self.query.trim().is_empty() {
                 let mut hits = Vec::new();
                 for (i, row) in self.rows.iter().enumerate() {
-                    for _ in row.text().matches(&self.query) {
-                        hits.push(((i, 0), (i, row.pieces.len() - 1)));
+                    let matches = occurrences(&row.text(), &self.query);
+                    if matches.is_empty() {
+                        continue;
+                    }
+                    let mut text = String::new();
+                    let mut ends = Vec::new();
+                    for piece in &row.pieces {
+                        if let Piece::Said(w) = piece
+                            && !w.text.trim().is_empty()
+                        {
+                            append_transcript_token(&mut text, w.text.trim());
+                        }
+                        ends.push(text.len());
+                    }
+                    for pos in matches {
+                        let from = ends.partition_point(|&end| end <= pos);
+                        let to = ends.partition_point(|&end| end < pos + self.query.len());
+                        hits.push(((i, from), (i, to)));
                     }
                 }
                 if !hits.is_empty() {
@@ -394,6 +576,13 @@ impl TranscriptPane {
             .map(Piece::from)
             .collect();
         match action {
+            20 => {
+                self.select_suggestions(word);
+                if !self.checked.is_empty() {
+                    self.take(TranscriptMsg::CutSelected, studio);
+                }
+                return;
+            }
             15 => {
                 self.review.segmentation = Some(self.review.undo.len());
                 return;
@@ -410,7 +599,9 @@ impl TranscriptPane {
             }
             18 => {
                 self.review.segmentation = None;
-                return;
+                if self.review.undo.is_empty() {
+                    return;
+                }
             }
             19 => {
                 studio.notify(&t("transcript.noVoiceHere"), false);
@@ -451,8 +642,15 @@ impl TranscriptPane {
                 }
             }
             // A single edit in the review undo stack, even for a whole script.
-            3 | 7 | 8 | 9 | 14 => {
+            3 | 7 | 8 | 9 | 14 | 21 => {
                 let next = match action {
+                    21 => {
+                        let mut next = self.rows.clone();
+                        for row in &mut next {
+                            row.marks.clear();
+                        }
+                        (next != self.rows).then_some(next)
+                    }
                     14 => shorten(&self.rows, word),
                     8 => manuscript::align(&self.rows, &input).filter(|v| v != &self.rows),
                     9 => self.correct_manuscript(&input),
@@ -475,23 +673,6 @@ impl TranscriptPane {
                 };
                 let count = self.rows.len();
                 self.review.change(&mut self.rows, 0, count, next);
-                studio.notify(&t("transcript.staged"), false);
-            }
-            11 => {
-                let Some(command) = self
-                    .of
-                    .and_then(|seq| manuscript::publish(studio.committed(), seq, &self.rows))
-                else {
-                    studio.notify(&t("transcript.noReviewChange"), true);
-                    return;
-                };
-                if studio.apply(command).is_some() {
-                    self.review = Review::default();
-                    self.match_script = true;
-                    self.lay(studio);
-                    studio.notify(&t("transcript.published"), false);
-                }
-                return;
             }
             13 => {
                 use crate::panes::speech::SpeechMsg;
@@ -509,14 +690,6 @@ impl TranscriptPane {
                     studio.handle(Msg::Speech(SpeechMsg::TextEdited(input)));
                 }
                 return;
-            }
-            12 => {
-                if let Some(original) = self.review.original.take() {
-                    self.rows = original;
-                    self.review.undo.clear();
-                } else {
-                    return;
-                }
             }
             _ => {
                 let Some(row) = self.rows.get(line) else {
@@ -556,10 +729,31 @@ impl TranscriptPane {
                     studio.notify(&t("transcript.noReviewChange"), false);
                     return;
                 };
-                if action == 10 {
-                    studio.seek(doc_view::secs(row.at) as f32);
-                }
                 self.review.change(&mut self.rows, line, count, new);
+            }
+        }
+        if self.review.segmentation.is_none()
+            && let Some(before) = self.review.original.take()
+        {
+            self.review.undo.clear();
+            let command = self
+                .of
+                .and_then(|seq| manuscript::sync(studio.committed(), seq, &before, &self.rows));
+            if let Some(command) = command {
+                if studio.apply(command).is_some() {
+                    self.match_script = true;
+                    self.lay(studio);
+                    if matches!(action, 1 | 10)
+                        && let Some(row) = self.rows.get(line)
+                    {
+                        self.show_caption(studio, row, row.at);
+                    }
+                } else {
+                    self.rows = before;
+                }
+            } else {
+                self.rows = before;
+                studio.notify(&t("transcript.protectedCaptions"), true);
             }
         }
         self.laid += 1;
@@ -576,7 +770,12 @@ impl TranscriptPane {
             .collect();
         self.saving = seconds(self.strike(studio.committed()).saved());
         self.finds = self.matches();
-        self.find = self.find.min(self.finds.len().saturating_sub(1));
+        if action == 3 && !self.finds.is_empty() {
+            let inserted = occurrences(input.trim(), &self.query).len();
+            self.find = (self.find + inserted) % self.finds.len();
+        } else {
+            self.find = self.find.min(self.finds.len().saturating_sub(1));
+        }
         if action == 3 || action == 7 {
             self.go_to_find(studio)
         }
@@ -639,6 +838,63 @@ mod tests {
     }
 
     #[test]
+    fn category_review_selects_only_requested_intervals_and_never_edits_rows() {
+        let mut pane = TranscriptPane {
+            rows: super::super::tests::rows(),
+            ..Default::default()
+        };
+        for (i, kind) in [(1, Kind::Repeat), (3, Kind::Hesitation)] {
+            for piece in &mut pane.rows[i].pieces {
+                if let Piece::Said(word) = piece {
+                    word.filler = Some(kind);
+                }
+            }
+        }
+        let original = pane.rows.clone();
+        assert_eq!(pane.suggestions_by_kind(), [2, 1, 1]);
+        pane.select_suggestions(1);
+        assert_eq!(pane.checked, BTreeSet::from([0, 2]));
+        pane.select_suggestions(2);
+        assert_eq!(pane.checked, BTreeSet::from([1]));
+        pane.select_suggestions(4);
+        assert_eq!(pane.checked, BTreeSet::from([3]));
+        pane.select_suggestions(7);
+        assert_eq!(pane.checked, pane.invalid_indices());
+        assert_eq!(pane.rows, original);
+    }
+
+    #[test]
+    fn manuscript_length_and_bilingual_search_preserve_time_markers() {
+        assert_eq!(
+            TranscriptPane::over_limit("[0.8s] Hello ｜ 大家好\n[1.1s] 开拍", 3),
+            1
+        );
+        let row = super::super::tests::rows()[1]
+            .corrected("开拍Ai口播AI")
+            .unwrap();
+        assert_eq!(occurrences(&row.text(), "ai"), [6, 14]);
+        let result = replace(&[row], "ai", "AI", None).unwrap();
+        assert_eq!(result[0].text(), "开拍AI口播AI");
+    }
+
+    #[test]
+    fn punctuation_after_matching_keeps_word_slots_splittable() {
+        let rows = super::super::tests::rows();
+        let line = rows[1].corrected("今天").unwrap();
+        // Use the original two timed words; changing their lengths would
+        // intentionally coalesce them.
+        let punctuated = rows[1].corrected("So, we，").unwrap();
+        let halves = punctuated.split(1).unwrap();
+        assert_eq!(halves[1].text(), "we，");
+        assert_eq!(halves[1].at, rows[1].pieces[1].from());
+        assert_eq!(
+            punctuated.corrected("So, we").unwrap().text(),
+            rows[1].text()
+        );
+        assert!(line.split(1).is_none());
+    }
+
+    #[test]
     fn review_boundaries_preserve_marks() {
         let mut rows = super::super::tests::rows();
         rows[1].marks.extend([0, 4]);
@@ -679,6 +935,8 @@ mod tests {
             ..Default::default()
         };
         let text = pane.manuscript_text().replace("So, we", "Hello");
+        assert_eq!(text.lines().count(), pane.rows.len());
+        assert!(!text.contains('｜'));
         let edited = pane.correct_manuscript(&text).unwrap();
         assert_eq!(edited[1].text(), "Hello");
         assert_eq!(edited[2], pane.rows[2]);
@@ -703,6 +961,29 @@ mod tests {
         assert_eq!(rows, prior);
         assert!(review.undo(&mut rows));
         assert_eq!(rows, super::super::tests::rows());
+    }
+
+    #[test]
+    fn split_keeps_compounds_whole_without_changing_the_transcript() {
+        let mut row = super::super::tests::rows()[1].clone();
+        let Piece::Said(word) = row.pieces[0].clone() else {
+            panic!()
+        };
+        let original = "剪辑一条高质量的口播视频";
+        row.pieces = original
+            .chars()
+            .enumerate()
+            .map(|(i, ch)| {
+                let mut w = word.clone();
+                w.from = doc_view::tick(1.0 + i as f64 * 0.2);
+                w.to = doc_view::tick(1.2 + i as f64 * 0.2);
+                w.text = ch.to_string();
+                Piece::Said(w)
+            })
+            .collect();
+        let lines = shorten(&[row], 8).unwrap();
+        assert!(lines.iter().any(|r| r.text().contains("高质量")));
+        assert_eq!(lines.iter().map(Row::text).collect::<String>(), original);
     }
 
     #[test]

@@ -1717,6 +1717,25 @@ export component Lanes inherits Rectangle {
         // not the ruler: a drop is a placement on a track, and the ruler is
         // where time is scrubbed.
         landing := DropArea {
+            // Convert from window coordinates at the receiving lane, using
+            // the same scroll offsets, hit area and placement as native drops.
+            property <int> video-event: Payload.video-event;
+            property <length> vx: Payload.video-x - self.absolute-position.x;
+            property <length> vy: Payload.video-y - self.absolute-position.y;
+            property <bool> over-video: Payload.moving-video != ""
+                && self.vx >= 0px && self.vx < self.width
+                && self.vy >= 0px && self.vy < self.height;
+            changed video-event => {
+                if (self.over-video) {
+                    if (Payload.video-released) {
+                        root.dropped(Payload.moving-video, root.seconds-at(self.vx), root.stack-y(self.vy));
+                    } else {
+                        root.drag-hovered(Payload.moving-video, root.seconds-at(self.vx), root.stack-y(self.vy));
+                    }
+                }
+                if (Payload.video-released) { Payload.moving-video = ""; }
+            }
+
             x: 0;
             y: root.ruler-height;
             width: parent.width;
@@ -1748,7 +1767,7 @@ export component Lanes inherits Rectangle {
         // `has-drag` as well as on Rust's verdict: a drag that leaves the
         // lanes gets an Exit and no further hover, so without it the ghost
         // would sit there after the pointer had gone.
-        if root.drop.active && landing.has-drag: Rectangle {
+        if root.drop.active && (landing.has-drag || landing.over-video): Rectangle {
             x: root.at(root.drop.start);
             y: root.row-y(root.drop.row) + 4px;
             width: Math.max(2px, root.drop.duration * root.px-per-second);

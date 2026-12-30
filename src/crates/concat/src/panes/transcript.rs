@@ -9,14 +9,16 @@
 //! file, kept by `concat-footage`: found once by a worker here, and read
 //! from there ever after. Opening the page shows what is known already and
 //! works nothing out: hearing an hour of sound through is a minute of the
-//! processor's, and is done when a button asks for it - the pauses alone,
-//! or the words, which need them.
+//! processor's. The first talking video placed on a fresh timeline can also
+//! request these same local workers and publish their result.
 
 mod alignment;
+mod automatic;
 mod invalid;
 mod manuscript;
 mod review;
 mod sentences;
+mod timing;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
@@ -69,6 +71,8 @@ pub enum TranscriptMsg {
     Progress(f32, f32),
     /// A worker is done with the files it was given.
     Ended(Result<(), Halt>),
+    /// Place captions after returning from the original drag gesture.
+    PublishPlacement,
     /// The shortest pause taken out, in seconds.
     ShortestChanged(f64),
     /// Every pause taken out.
@@ -282,10 +286,15 @@ pub enum Stage {
 pub struct TranscriptPane {
     /// The page is up.
     pub shown: bool,
+    /// A new drop opens quick cut once, without stealing focus when it finishes.
+    pub open_request: i32,
+    automatic: Option<automatic::Placement>,
     recognition: Option<(String, Option<String>)>,
     facts: Facts,
     aligned: Facts,
     review: review::Review,
+    // Only reinstate suggested checks on a return to the exact uncut rows.
+    before_cut: Option<(Vec<Row>, BTreeSet<usize>)>,
     hints: Vec<sentences::Hint>,
     pub match_script: bool,
     /// The file each fact is of: a clip linked to another file is looked
@@ -343,10 +352,13 @@ impl Default for TranscriptPane {
     fn default() -> Self {
         TranscriptPane {
             shown: false,
+            open_request: 0,
+            automatic: None,
             recognition: None,
             facts: Facts::new(),
             aligned: Facts::new(),
             review: review::Review::default(),
+            before_cut: None,
             hints: Vec::new(),
             match_script: true,
             paths: BTreeMap::new(),
@@ -439,6 +451,7 @@ impl TranscriptPane {
             }
             TranscriptMsg::FindPauses => self.hear(studio),
             TranscriptMsg::Cancel => {
+                self.automatic = None;
                 self.then_listen = false;
                 self.cancel.store(true, Ordering::Relaxed);
                 studio.host.transcriber.cancel();
@@ -461,7 +474,11 @@ impl TranscriptPane {
                 self.lay(studio);
             }
             TranscriptMsg::Progress(done, next) => self.progress = (done, next),
+            TranscriptMsg::PublishPlacement => self.publish_placement(studio),
             TranscriptMsg::Ended(result) => {
+                if result.is_err() && self.automatic.take().is_some() {
+                    self.then_listen = false;
+                }
                 self.work = Work::Idle;
                 if let Err(Halt::Failed(error)) = result {
                     log::warn!("transcript: not everything was heard: {error}");
@@ -510,7 +527,7 @@ impl TranscriptPane {
             }
             TranscriptMsg::SeekRow(index) => {
                 if let Some(row) = self.rows.get(index) {
-                    studio.seek(doc_view::secs(row.at) as f32);
+                    self.show_caption(studio, row, row.at);
                 }
             }
             TranscriptMsg::ToggleRow(index) => {
@@ -839,6 +856,7 @@ impl TranscriptPane {
             short_captions: self.short_captions,
             laid: self.laid + 1,
             turned: self.turned,
+            open_request: self.open_request,
             ..TranscriptPane::default()
         };
     }
@@ -851,7 +869,8 @@ impl TranscriptPane {
     /// Brings the page up to the timeline: what is known laid out again,
     /// and a worker sent for what is not.
     pub fn follow(&mut self, studio: &Studio) {
-        if !self.shown {
+        self.check_placement(studio);
+        if !self.shown && self.automatic.is_none() {
             return;
         }
         let key = model(studio).map(|id| (id, language(studio)));
@@ -894,6 +913,7 @@ impl TranscriptPane {
                     self.listen(studio);
                 }
             }
+            self.finish_placement(studio);
         }
     }
 
@@ -1106,6 +1126,7 @@ impl TranscriptPane {
         if switched {
             self.turned += 1;
             self.review = review::Review::default();
+            self.before_cut = None;
             self.query.clear();
             self.finds.clear();
         }
@@ -1192,7 +1213,16 @@ impl TranscriptPane {
             self.selected = None;
             self.checked.clear();
             self.saving = 0.0;
-            if first_text {
+            if self
+                .before_cut
+                .as_ref()
+                .is_some_and(|(before, _)| *before == self.rows)
+            {
+                if let Some((_, checked)) = self.before_cut.take() {
+                    self.checked = checked;
+                    self.saving = seconds(self.strike(doc).saved());
+                }
+            } else if first_text {
                 self.checked = self.invalid_indices();
                 self.saving = seconds(self.strike(doc).saved());
             }
@@ -1215,6 +1245,13 @@ impl TranscriptPane {
                 spans.len()
             );
         }
+        self.before_cut = (self.selected.is_none()
+            && !self.checked.is_empty()
+            && self
+                .checked
+                .iter()
+                .all(|&i| self.rows.get(i).is_some_and(Row::invalid)))
+        .then(|| (self.rows.clone(), self.checked.clone()));
         self.selected = None;
         self.checked.clear();
         let _told = crate::studio::Asked::told();
@@ -1240,6 +1277,9 @@ impl TranscriptPane {
         }
         let followers = invalid::matching_captions(doc, &self.rows, &self.checked);
         let mut plan = transcript::strike_with_captions(doc, &self.aligned, &words, &followers);
+        if self.selected.is_none() && self.hints.is_empty() {
+            timing::bound_retakes(doc, &self.aligned, &self.rows, &self.checked, &mut plan);
+        }
         if !quiet.is_empty()
             && let Some(sequence) = doc_view::showing(doc)
         {
@@ -1339,11 +1379,50 @@ impl TranscriptPane {
     }
 
     /// Search navigation must not arm the Delete key for a word or clip.
+    /// Seek inside the first visible frame. A fractional ASR timestamp
+    /// rounded down to a video frame can otherwise show the previous cue.
+    fn show_caption(&self, studio: &mut Studio, row: &Row, at: Tick) {
+        let spoken = matches!(row.pieces.first(), Some(Piece::Said(_)));
+        if spoken {
+            studio.flush_commit();
+            let doc = studio.committed();
+            let caption = self.of.and_then(|seq| {
+                doc.lanes
+                    .index()
+                    .of(seq)
+                    .filter(|(lane, _)| {
+                        manuscript::review_lane(doc, *lane)
+                            && doc.lanes.get(*lane).is_some_and(|l| l.visible)
+                    })
+                    .find_map(|(lane, _)| {
+                        doc.items
+                            .index()
+                            .on_lane(lane)
+                            .find(|(_, start, _)| *start == row.at)
+                            .map(|(id, _, _)| id.to_string())
+                    })
+            });
+            if let Some(id) = caption {
+                studio.selection = vec![id];
+            }
+        }
+        let time = doc_view::secs(at.max(row.at));
+        let fps = f64::from(studio.frame_rate().max(1.0));
+        let target = if spoken {
+            ((time * fps - 1e-6).ceil() + 0.01) / fps
+        } else {
+            time
+        };
+        studio.seek(target as f32);
+    }
+
     fn go_to_find(&mut self, studio: &mut Studio) {
         let hit = self.finds.get(self.find).copied();
 
-        if let Some(row) = hit.and_then(|(from, _)| self.rows.get(from.0)) {
-            studio.seek(doc_view::secs(row.at) as f32);
+        if let Some((from, _)) = hit
+            && let Some(piece) = self.piece(from)
+        {
+            self.show_caption(studio, &self.rows[from.0], piece.from());
         }
     }
 
@@ -1634,7 +1713,9 @@ fn review_rows(
         alignment::proofread(doc, facts, &mut rows, hints);
     }
     invalid::isolate(&mut rows);
+    invalid::keep_last_attempt(&mut rows);
     if sensevoice && hints.is_empty() {
+        timing::caption_starts(doc, sequence, facts, &mut rows);
         alignment::caption_times(&mut rows);
     }
     (lines, pauses, rows)
@@ -1707,6 +1788,12 @@ fn talking_pauses(
                     })
                     .collect();
                 source.extend(extra);
+            }
+            if sensevoice
+                && hints.is_empty()
+                && let Some(said) = &known.said
+            {
+                timing::pauses(sound, said, settings, (from, to), &mut source);
             }
             // The detector can miss a whole phrase under music. Never
             // include a recognized word in a suggested silence cut.
@@ -1835,6 +1922,23 @@ mod tests {
             &[],
             false,
         )
+    }
+
+    #[test]
+    fn repeated_attempts_leave_one_take_and_do_not_change_pauses() {
+        let attempt = |i: usize| {
+            let mut w = word(i, i as f64, "重来");
+            w.filler = Some(Kind::Repeat);
+            Row {
+                at: w.from,
+                pieces: vec![Piece::Said(w)],
+                marks: Default::default(),
+            }
+        };
+        let mut rows = vec![attempt(1), rows()[2].clone(), attempt(2), attempt(3)];
+        invalid::keep_last_attempt(&mut rows);
+        assert!(rows[0].invalid() && rows[1].invalid() && rows[2].invalid());
+        assert!(!rows[3].invalid());
     }
 
     #[test]
@@ -1987,10 +2091,22 @@ mod tests {
                     .iter()
                     .filter(|r| r.suggestion() == Some(Kind::Repeat))
                     .count(),
-                2
+                1
             );
-            assert_eq!(pane.checked.len(), pauses.spans.len() + 2);
-            assert_eq!(pauses.spans.len(), 7);
+            assert_eq!(pane.checked.len(), pauses.spans.len() + 1);
+            assert_eq!(
+                pauses.spans.len(),
+                if pane.hints.is_empty() { 8 } else { 7 }
+            );
+        }
+        if sv && pane.hints.is_empty() {
+            let all = pane.checked.clone();
+            pane.checked
+                .retain(|&idx| pane.rows[idx].suggestion() == Some(Kind::Repeat));
+            let repeat = pane.strike(doc);
+            println!("repeat-only {:.3}", seconds(repeat.saved()));
+            assert!((1.4..1.85).contains(&seconds(repeat.saved())));
+            pane.checked = all;
         }
         for row in &pane.rows {
             let text: String = row
@@ -2039,6 +2155,51 @@ mod tests {
                 .count(),
             1
         );
+        if pane.hints.is_empty() {
+            let correction = manuscript::sync(active, sequence, &edited, &pane.rows)
+                .expect("sync proofreading in place");
+            let (synced, _) = made(&reopened.document, &correction).expect("native in-place edit");
+            let mut reloaded = pane.rows.clone();
+            manuscript::restore(synced.tables(), sequence, &mut reloaded);
+            assert_eq!(reloaded, pane.rows);
+            assert_eq!(
+                synced.tables().lanes.index().of(sequence).count(),
+                active.lanes.index().of(sequence).count()
+            );
+            let same = |doc: &Model| {
+                doc.lanes
+                    .index()
+                    .of(sequence)
+                    .flat_map(|(lane, _)| doc.items.index().on_lane(lane).map(|(id, _, _)| id))
+                    .collect::<BTreeSet<_>>()
+            };
+            assert_eq!(same(active).difference(&same(synced.tables())).count(), 1);
+            let (trimmed, _) = made(&synced, &pane.strike(synced.tables()).command().unwrap())
+                .expect("trim with captions");
+            let doc = trimmed.tables();
+            let (_, _, mut rows) =
+                review_rows(doc, sequence, &pane.aligned, &settings, &[], sv, true);
+            manuscript::restore(doc, sequence, &mut rows);
+            let captions = doc
+                .lanes
+                .index()
+                .of(sequence)
+                .filter(|(lane, _)| manuscript::review_lane(doc, *lane))
+                .map(|(lane, _)| doc.items.index().on_lane(lane).count())
+                .sum::<usize>();
+            println!(
+                "trimmed transcript {}/{} captions",
+                rows.iter().filter(|r| !r.text().is_empty()).count(),
+                captions
+            );
+            let mut changed = rows.clone();
+            let first = changed.iter_mut().find(|r| !r.text().is_empty()).unwrap();
+            *first = first.corrected("new").unwrap();
+            assert!(
+                manuscript::sync(doc, sequence, &rows, &changed).is_some(),
+                "must still be able to edit after a cut"
+            );
+        }
         if let Some(command) = cut.command() {
             let (shorter, _) = made(&opened.document, &command).expect("valid batch deletion");
             if sv {
@@ -2052,13 +2213,9 @@ mod tests {
                     .flat_map(|l| &l.words)
                     .map(|w| plain(&w.text))
                     .collect();
-                assert_eq!(
-                    kept,
-                    expected.replace("今天嗯今天嗯今天带大家", "今天带大家")
-                );
-                assert!(!kept.contains('嗯'));
-                let remaining = sentences::hints(shorter.tables(), sequence);
-                assert!(!remaining.iter().any(|h| h.text.contains("今天嗯")));
+                assert_eq!(kept, expected.replacen("今天嗯今天嗯", "今天嗯", 1));
+                assert!(kept.contains("今天嗯今天带大家"));
+
                 for id in invalid::matching_captions(doc, &pane.rows, &pane.checked) {
                     assert!(shorter.tables().items.get(id).is_none());
                 }

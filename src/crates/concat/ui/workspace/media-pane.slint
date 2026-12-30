@@ -442,7 +442,9 @@ export component MediaCard inherits Rectangle {
 
     /// Faded while it is in the air, so the ghost on the timeline reads as
     /// this card moved rather than as a second copy of it.
-    opacity: drag.dragging ? 0.45 : 1.0;
+    property <bool> local-video: Payload.local-video && root.item.kind == MediaKind.video;
+    property <bool> carrying;
+    opacity: drag.dragging || root.carrying ? 0.45 : 1.0;
 
     /// Ctrl/Cmd toggles one card; Shift selects a range from the anchor (#696).
     callback clicked(toggle: bool, range: bool);
@@ -471,6 +473,7 @@ export component MediaCard inherits Rectangle {
     // press has travelled far enough to be a drag, so the TouchArea inside
     // keeps its click and its double-click.
     drag := DragArea {
+        enabled: !root.local-video;
         // Copy, not move: the bin keeps the file. A DragArea whose data is
         // empty never starts a drag, which is the whole of the opt-out.
         data: Payload.of("media:\{root.item.id}");
@@ -495,6 +498,21 @@ export component MediaCard inherits Rectangle {
         // descendant that grabs a press still stops the press from reaching it.
         card := TouchArea {
             mouse-cursor: pointer;
+            function send-video(released: bool) {
+                Payload.video-x = self.absolute-position.x + self.mouse-x;
+                Payload.video-y = self.absolute-position.y + self.mouse-y;
+                Payload.video-released = released;
+                Payload.moving-video = "media:\{root.item.id}";
+                Payload.video-event += 1;
+            }
+            moved => {
+                if (root.local-video && self.pressed && (root.carrying
+                    || Math.abs(self.mouse-x - self.pressed-x) > 5px
+                    || Math.abs(self.mouse-y - self.pressed-y) > 5px)) {
+                    root.carrying = true;
+                    self.send-video(false);
+                }
+            }
             pointer-event(event) => {
                 // The right button asks for the menu and does nothing
                 // else, on the release rather than the press, for the
@@ -503,6 +521,17 @@ export component MediaCard inherits Rectangle {
                     if (event.kind == PointerEventKind.up) {
                         root.context(self.mouse-x, self.mouse-y);
                     }
+                    return;
+                }
+                if (root.local-video && event.kind == PointerEventKind.cancel) {
+                    root.carrying = false;
+                    Payload.moving-video = "";
+                    return;
+                }
+                if (root.local-video && event.button == PointerEventButton.left
+                    && event.kind == PointerEventKind.up && root.carrying) {
+                    root.carrying = false;
+                    self.send-video(true);
                     return;
                 }
                 if (event.kind == PointerEventKind.down) {
@@ -621,6 +650,23 @@ export component MediaCard inherits Rectangle {
                         glyph: SourcePreview.playing ? Glyph.pause : Glyph.play;
                         size: 12px;
                         tint: Theme.on-scrim;
+                    }
+                }
+
+                if root.item.kind == MediaKind.video && (card.has-hover || root.item.selected): Rectangle {
+                    x: 4px;
+                    y: parent.height - self.height - 4px;
+                    width: 22px;
+                    height: 22px;
+                    border-radius: 6px;
+                    background: add-video.has-hover ? #4264ff : #254bfa;
+                    accessible-role: button;
+                    accessible-label: I18n.t("transcript.addVideo");
+                    accessible-action-default => { root.activated(); }
+                    Icon { glyph: Glyph.plus; size: 14px; tint: white; }
+                    add-video := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.activated(); }
                     }
                 }
 
@@ -1607,6 +1653,11 @@ export component MediaPane inherits Rectangle {
     changed jump-token => {
         root.browse = false;
         root.tab = 0;
+    }
+    property <int> quick-cut-request: Transcript.open-request;
+    changed quick-cut-request => {
+        root.browse = false;
+        root.tab = 10;
     }
     /// Captions, on the Captions page; see Editor.captions.
     in property <CaptionsSheetData> captions;

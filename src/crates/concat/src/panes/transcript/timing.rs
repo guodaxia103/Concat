@@ -1,0 +1,295 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Refine approximate local CTC timings. All measurements are in the source
+//! clock; only mapped timeline positions are used by the editor.
+use super::*;
+use concat_footage::sound::LEVELS;
+use concat_footage::transcript::What;
+
+/// The first CTC token often starts in the blank preceding the sound. Use
+/// sustained energy, bounded by the first token. A continuous utterance
+/// has no clear attack, so use the centre of the first encoder interval.
+fn onset(sound: &Sound, word: &Word, floor: i8) -> f64 {
+    let width = (word.end - word.start).clamp(0., 0.24);
+    let bins = sound.levels_in(word.start, word.start + width);
+    let Some(i) = bins.windows(3).position(|w| w.iter().all(|&v| v > floor)) else {
+        return word.start;
+    };
+    let attack = i as f64 / LEVELS as f64;
+    let delay = if i <= 1 { width * 0.5 } else { attack + 0.02 };
+    word.start + delay.min(width * 0.8)
+}
+
+pub(super) fn caption_starts(doc: &Model, sequence: SequenceId, facts: &Facts, rows: &mut [Row]) {
+    let clips: BTreeMap<_, _> = transcript::clips(doc, sequence).into_iter().collect();
+    let floors: BTreeMap<_, _> = facts
+        .iter()
+        .filter_map(|(src, k)| Some((*src, k.sound.speech_level()?.saturating_sub(9))))
+        .collect();
+    // Existing projects may have been authored on the original CTC boundary.
+    let anchors: BTreeSet<_> = doc
+        .lanes
+        .index()
+        .of(sequence)
+        .filter(|(lane, _)| manuscript::review_lane(doc, *lane))
+        .flat_map(|(lane, _)| doc.items.index().on_lane(lane).map(|(_, start, _)| start))
+        .collect();
+    for row in rows {
+        let Some(Piece::Said(first)) = row.pieces.first() else {
+            continue;
+        };
+        if anchors.contains(&row.at) || row.at != first.from {
+            continue;
+        }
+        let What::Word(i) = first.spot.what else {
+            continue;
+        };
+        let Some(source) = clips.get(&first.spot.clip) else {
+            continue;
+        };
+        let Some(known) = facts.get(source) else {
+            continue;
+        };
+        let Some(said) = known.said.as_ref().filter(|s| !s.exact) else {
+            continue;
+        };
+        let (Some(word), Some(&floor), Some(item)) = (
+            said.words.get(i),
+            floors.get(source),
+            doc.items.get(first.spot.clip),
+        ) else {
+            continue;
+        };
+        let start = onset(&known.sound, word, floor);
+        if let Some((at, _)) =
+            concat_doc::commands::plays(item, doc_view::tick(start), doc_view::tick(word.end))
+            && at > row.at
+            && at < first.to
+        {
+            row.at = at;
+        }
+    }
+}
+
+/// A word gap alone can be a missed word. Require both a VAD gap and a
+/// continuous low-energy interior. Keep the native decision under music.
+pub(super) fn pauses(
+    sound: &Sound,
+    said: &Said,
+    settings: &Pauses,
+    range: (f64, f64),
+    cuts: &mut Vec<(f64, f64)>,
+) {
+    if said.exact {
+        return;
+    }
+    let Some(level) = sound.speech_level() else {
+        return;
+    };
+    let floor = level.saturating_sub(12).min(-36);
+    let (from, to) = range;
+    let first = said.words.partition_point(|w| w.end <= from);
+    let mut next = 0;
+    cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut added = vec![];
+    for pair in said.words[first..].windows(2) {
+        let (a, b) = (pair[0].end, pair[1].start);
+        if b >= to {
+            break;
+        }
+        if a < from || b - a < (settings.shortest + 0.1).max(0.5) {
+            continue;
+        }
+        let bins = sound.levels_in(a, b);
+        let Some((idx, len)) = bins
+            .split(|&v| v > floor)
+            .scan(0usize, |pos, run| {
+                let start = *pos;
+                *pos += run.len() + 1;
+                Some((start, run.len()))
+            })
+            .max_by_key(|&(_, n)| n)
+        else {
+            continue;
+        };
+        let left = a + idx as f64 / LEVELS as f64;
+        let right = (left + len as f64 / LEVELS as f64).min(b);
+        if right - left < settings.shortest.max(0.36) {
+            continue;
+        }
+        let padding = settings.keep.min(0.04);
+        let quiet = (left + padding, right - padding);
+        while next < cuts.len() && cuts[next].1 <= a {
+            next += 1
+        }
+        if let Some(cut) = cuts.get_mut(next).filter(|span| span.0 >= a && span.1 <= b) {
+            if quiet.0 <= cut.1 && cut.0 <= quiet.1 {
+                cut.0 = cut.0.min(quiet.0);
+                cut.1 = cut.1.max(quiet.1);
+            }
+        } else if cuts.get(next).is_none_or(|span| span.0 >= b) && b - a >= settings.shortest + 0.2
+        {
+            let i = sound.speech.partition_point(|&(_, end)| end <= left);
+            if let Some(speech) = sound.speech.get(i)
+                && (speech.0.min(right) - left) >= 0.2
+            {
+                added.push(quiet);
+            } else if let Some([prev, after]) = sound.speech.get(i..i + 2)
+                && after.0.min(right) - prev.1.max(left) >= 0.2
+            {
+                added.push(quiet);
+            }
+        }
+    }
+    cuts.extend(added);
+}
+
+// CTC boundaries can sit in the leading blank or just before the final
+// vowel decays. Prefer a quiet frame on either side, never exceeding the
+// range the native edit planner has already approved.
+fn retake_edges(doc: &Model, facts: &Facts, first: &Piece, last: &Piece) -> Option<(Tick, Tick)> {
+    let (Piece::Said(a), Piece::Said(b)) = (first, last) else {
+        return None;
+    };
+    let (What::Word(i), What::Word(j)) = (a.spot.what, b.spot.what) else {
+        return None;
+    };
+    if a.spot.clip != b.spot.clip {
+        return None;
+    }
+    let item = doc.items.get(a.spot.clip)?;
+    let cut = concat_footage::edits::cut_of(item)?;
+    let known = facts.get(&(cut.media, cut.stream))?;
+    let said = known.said.as_ref().filter(|s| !s.exact)?;
+    let start = said.words.get(i)?.start;
+    let end = said.words.get(j)?.end;
+    let sound = &known.sound;
+    let quiet = |bin: &i8| *bin <= -40;
+    let prefix = sound
+        .levels_in(start, (start + 0.10).min(said.words[i].end))
+        .iter()
+        .take_while(|v| quiet(v))
+        .count();
+    let tail = sound
+        .levels_in(end, end + 0.12)
+        .windows(3)
+        .position(|run| run.iter().all(quiet))
+        .unwrap_or(0);
+    let from = start + prefix.saturating_sub(2) as f64 / LEVELS as f64;
+    let to = end + tail as f64 / LEVELS as f64;
+    concat_doc::commands::plays(item, doc_view::tick(from), doc_view::tick(to))
+}
+
+/// Selecting a whole retake must not implicitly select the independent
+/// pauses next to it. Only narrow the native planner's already-safe spans.
+pub(super) fn bound_retakes(
+    doc: &Model,
+    facts: &Facts,
+    rows: &[Row],
+    checked: &BTreeSet<usize>,
+    plan: &mut Plan,
+) {
+    let Some(seq) = doc_view::showing(doc).and_then(|s| doc.sequences.get(s)) else {
+        return;
+    };
+    let rate = seq.frame.rate;
+    for &i in checked {
+        let Some(row) = rows.get(i).filter(|r| r.suggestion() == Some(Kind::Repeat)) else {
+            continue;
+        };
+        let (Some(first), Some(last)) = (row.pieces.first(), row.pieces.last()) else {
+            continue;
+        };
+        let (a, b) = retake_edges(doc, facts, first, last).unwrap_or((first.from(), last.to()));
+        let Some(start) = rate.frame_at(a).and_then(|n| rate.frame_start(n)) else {
+            continue;
+        };
+        let Some(end) = rate.frame_at(b).and_then(|n| {
+            rate.frame_start(n).and_then(|t| {
+                if t < b {
+                    rate.frame_start(n + 1)
+                } else {
+                    Some(t)
+                }
+            })
+        }) else {
+            continue;
+        };
+        let pause = |idx: usize| {
+            !checked.contains(&idx)
+                && rows
+                    .get(idx)
+                    .is_some_and(|r| matches!(&r.pieces[..], [Piece::Pause(_)]))
+        };
+        for (left, right) in &mut plan.spans {
+            if *left >= b || *right <= a {
+                continue;
+            }
+            if i > 0 && pause(i - 1) {
+                *left = (*left).max(start);
+            }
+            if pause(i + 1) {
+                *right = (*right).min(end);
+            }
+        }
+    }
+    plan.spans.retain(|(a, b)| a < b);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn word(start: f64, end: f64) -> Word {
+        Word {
+            start,
+            end,
+            text: "说".into(),
+            confidence: 0.9,
+            keyword: false,
+        }
+    }
+    #[test]
+    fn quiet_word_gap_needs_acoustic_and_vad_confirmation() {
+        let mut sound = Sound {
+            seconds: 2.,
+            levels: vec![-20; 200],
+            speech: vec![(0., 0.75), (1.05, 2.)],
+        };
+        let mut said = Said {
+            words: vec![word(0.2, 0.5), word(1.2, 1.5)],
+            ..Default::default()
+        };
+        let run = |s: &Sound, w: &Said| {
+            let mut cuts = vec![];
+            pauses(
+                s,
+                w,
+                &TranscriptPane::default().settings,
+                (0., 2.),
+                &mut cuts,
+            );
+            cuts
+        };
+        assert!(run(&sound, &said).is_empty());
+        sound.levels[50..120].fill(-60);
+        assert_eq!(run(&sound, &said).len(), 1);
+        said.exact = true;
+        assert!(run(&sound, &said).is_empty());
+        said.exact = false;
+        sound.speech = vec![(0., 2.)];
+        assert!(run(&sound, &said).is_empty());
+    }
+
+    #[test]
+    fn onset_is_bounded_and_ignores_isolated_transients() {
+        let mut s = Sound {
+            levels: vec![-70; 100],
+            ..Default::default()
+        };
+        s.levels[2] = -10;
+        assert_eq!(onset(&s, &word(0., 0.3), -35), 0.);
+        s.levels[10..16].fill(-23);
+        let at = onset(&s, &word(0., 0.3), -35);
+        assert!((0.10..0.15).contains(&at));
+    }
+}

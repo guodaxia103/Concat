@@ -77,6 +77,8 @@ impl Studio {
             Transcript, TranscriptKind, TranscriptLineData, TranscriptStage, TranscriptWordData,
         };
         let pane = &self.transcript;
+        app.global::<Transcript>()
+            .set_open_request(pane.open_request);
         if !pane.shown {
             return;
         }
@@ -144,7 +146,11 @@ impl Studio {
             for (index, row) in pane.rows.iter().enumerate() {
                 if index >= lines.row_count() {
                     lines.push(line(row));
-                } else if held.1.get(index) != Some(row) {
+                } else if held.1.get(index) != Some(row)
+                    // A pause can be laid out before recognition finishes. Its trim
+                    // bounds stay put, but adjacent words change the displayed gap.
+                    || matches!(row.pieces.first(), Some(Piece::Pause(_)))
+                {
                     lines.set_row_data(index, line(row));
                 }
             }
@@ -152,6 +158,16 @@ impl Studio {
                 lines.remove(lines.row_count() - 1);
             }
             page.set_manuscript(pane.manuscript_text().into());
+            page.set_last_cut(pane.last_cut_text().into());
+            page.set_suggestions(ModelRc::from(pane.suggestions_by_kind()));
+            page.set_mark_count(pane.rows.iter().map(|r| r.marks.len() as i32).sum());
+            let joins: Vec<_> = pane
+                .rows
+                .windows(2)
+                .map(|pair| pair[0].join(&pair[1]).is_some())
+                .chain([false])
+                .collect();
+            page.set_joinable(ModelRc::from(Rc::new(VecModel::from(joins))));
             *held = (pane.laid, pane.rows.clone());
         }
         let stage = pane.stage(self);
@@ -203,6 +219,8 @@ impl Studio {
             page.set_kinds(ModelRc::from(pane.kinds));
         }
         page.set_checked_count(pane.checked.len() as i32);
+        page.set_current_terms(pane.current_terms().into());
+        page.set_split_pending(pane.split_pending());
         page.set_can_undo_review(pane.can_undo_review());
         page.set_match_script(pane.match_script);
         let mut flags = vec![false; pane.rows.len()];
