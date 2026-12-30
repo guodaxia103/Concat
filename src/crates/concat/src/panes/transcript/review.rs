@@ -5,6 +5,14 @@
 //! holds pending changes until the user accepts or cancels its preview.
 use super::*;
 
+/// One batch, in the current timeline only. The original rows restore the
+/// selection on undo. The removed rows are read-only and timed after ripple.
+pub(super) struct CutReview {
+    pub(super) original: Vec<Row>,
+    pub(super) checked: BTreeSet<usize>,
+    removed: Vec<(Tick, String)>,
+}
+
 #[derive(Default)]
 pub(super) struct Review {
     // One snapshot before the first edit. Discard if the source rows change.
@@ -223,6 +231,75 @@ impl Row {
         Some(vec![left, right])
     }
 
+    /// The native Slint caret counts UTF-8 bytes, whereas highlights count
+    /// characters. Prefer the recognizer's boundary. Only interpolate when
+    /// the caret falls inside a timed token (or a corrected phrase).
+    fn split_at_caret(&self, byte: usize) -> Option<Vec<Self>> {
+        let text = self.text();
+        let (head, tail) = text.split_at_checked(byte)?;
+        if head.trim().is_empty() || tail.trim().is_empty() {
+            return None;
+        }
+        let mut cursor = 0;
+        for (i, piece) in self.pieces.iter().enumerate() {
+            let Piece::Said(word) = piece else {
+                return None;
+            };
+            let token = word.text.trim();
+            if token.is_empty() {
+                continue;
+            }
+            let start = cursor + text[cursor..].find(token)?;
+            cursor = start + token.len();
+            if byte <= start {
+                return self.split(i);
+            }
+            if byte >= cursor {
+                continue;
+            }
+            let (prefix, suffix) = token.split_at_checked(byte - start)?;
+            if prefix.trim().is_empty() || suffix.trim().is_empty() {
+                return None;
+            }
+            let from = self.at.max(word.from);
+            let duration = word.to.checked_since(from)?.get();
+            let offset =
+                duration.checked_mul(prefix.chars().count() as i64)? / token.chars().count() as i64;
+            let at = from + TickDur::new(offset);
+            if at <= from || at >= word.to {
+                return None;
+            }
+            let mut left = self.clone();
+            let mut right = left.pieces.split_off(i);
+            let mut first = word.clone();
+            first.text = prefix.trim_end().into();
+            first.to = at;
+            let Piece::Said(next) = &mut right[0] else {
+                return None;
+            };
+            next.text = suffix.trim_start().into();
+            next.from = at;
+            left.pieces.push(Piece::Said(first));
+            let keep = head.trim_end().chars().count();
+            let shift = text.chars().count() - tail.trim_start().chars().count();
+            left.marks.retain(|n| *n < keep);
+            let marks = self
+                .marks
+                .iter()
+                .filter_map(|n| n.checked_sub(shift))
+                .collect();
+            return Some(vec![
+                left,
+                Row {
+                    at,
+                    pieces: right,
+                    marks,
+                },
+            ]);
+        }
+        None
+    }
+
     pub(crate) fn join(&self, other: &Row) -> Option<Self> {
         if self.speech()?.spot.clip != other.speech()?.spot.clip
             || other.at <= self.at
@@ -232,7 +309,18 @@ impl Row {
             return None;
         }
         let mut row = self.clone();
-        row.pieces.extend_from_slice(&other.pieces);
+        // Rejoining two halves of one word must not insert a Latin space.
+        if let (Some(Piece::Said(a)), Some(Piece::Said(b))) =
+            (row.pieces.last_mut(), other.pieces.first())
+            && a.spot == b.spot
+            && a.to == b.from
+        {
+            a.text.push_str(&b.text);
+            a.to = b.to;
+            row.pieces.extend_from_slice(&other.pieces[1..]);
+        } else {
+            row.pieces.extend_from_slice(&other.pieces);
+        }
         let offset = row.text().chars().count() - other.text().chars().count();
         row.marks.extend(other.marks.iter().map(|n| offset + n));
         Some(row)
@@ -449,26 +537,62 @@ impl TranscriptPane {
             .join("、")
     }
 
-    /// A read-only record of the last quick cut. Never put removed words
-    /// back into the editable manuscript or the speech recognizer input.
-    pub(crate) fn last_cut_text(&self) -> String {
-        let Some((rows, selected)) = &self.before_cut else {
-            return String::new();
-        };
-        selected
+    pub(super) fn retained_suggestions(&self, rows: &[Row]) -> BTreeSet<usize> {
+        self.checked
             .iter()
-            .filter_map(|i| {
-                let row = rows.get(*i)?;
-                let at = doc_view::secs(row.at) as u64;
-                let label = if let [Piece::Pause((a, b))] = row.pieces.as_slice() {
-                    format!("{} {:.1}s", t("transcript.silence"), seconds(*b - *a))
-                } else {
-                    row.text()
-                };
-                Some(format!("{:02}:{:02}  {label}", at / 60, at % 60))
+            .filter_map(|&old| {
+                let row = self.rows.get(old).filter(|r| r.invalid())?;
+                let index = rows.partition_point(|r| r.at < row.at);
+                (rows.get(index) == Some(row)).then_some(index)
             })
-            .collect::<Vec<_>>()
-            .join("\n")
+            .collect()
+    }
+
+    /// Map each removed row to the real cut edge, after subtracting earlier
+    /// cuts once. Adjacent pauses and retakes may share a single joined span.
+    pub(super) fn capture_cut(&self, spans: &[(Tick, Tick)]) -> Option<CutReview> {
+        if self.selected.is_some() || self.checked.is_empty() {
+            return None;
+        }
+        let mut removed = Vec::new();
+        let mut elapsed = TickDur::ZERO;
+        let mut spans = spans.iter().copied().peekable();
+        for &index in &self.checked {
+            let row = self.rows.get(index)?;
+            if !row.invalid() {
+                return None;
+            }
+            let start = row.pieces.first()?.from();
+            let end = row.pieces.last()?.to();
+            while let Some((a, b)) = spans.next_if(|&(_, b)| b <= start) {
+                elapsed = elapsed + (b - a);
+            }
+            let Some(&(edge, _)) = spans.peek() else {
+                break;
+            };
+            if edge >= end {
+                continue;
+            }
+            let text = if let [Piece::Pause((a, b))] = row.pieces.as_slice() {
+                format!(
+                    "{} {:.1}s",
+                    t("transcript.silence"),
+                    self.pause_length(*a, *b)
+                )
+            } else {
+                row.text()
+            };
+            removed.push((edge - elapsed, text));
+        }
+        (!removed.is_empty()).then(|| CutReview {
+            original: self.rows.clone(),
+            checked: self.checked.clone(),
+            removed,
+        })
+    }
+
+    pub(crate) fn removed_rows(&self) -> &[(Tick, String)] {
+        self.before_cut.as_ref().map_or(&[], |cut| &cut.removed)
     }
 
     pub(crate) fn manuscript_text(&self) -> String {
@@ -546,6 +670,12 @@ impl TranscriptPane {
             .map(Piece::from)
             .collect();
         match action {
+            22 => {
+                if let Some((edge, _)) = self.removed_rows().get(line) {
+                    studio.seek(doc_view::secs(*edge) as f32);
+                }
+                return;
+            }
             20 => {
                 self.select_suggestions(word);
                 if !self.checked.is_empty() {
@@ -685,6 +815,12 @@ impl TranscriptPane {
                         }
                         Some((1, vec![changed]))
                     }
+                    23 => {
+                        if row.text() != input || word == 0 || word >= input.len() {
+                            return;
+                        }
+                        row.split_at_caret(word).map(|v| (1, v))
+                    }
                     4 => row.split(word).map(|v| (1, v)),
                     5 => self
                         .rows
@@ -711,7 +847,7 @@ impl TranscriptPane {
                 if studio.apply(command).is_some() {
                     self.match_script = true;
                     self.lay(studio);
-                    if matches!(action, 1 | 10)
+                    if matches!(action, 1 | 5 | 10 | 23)
                         && let Some(row) = self.rows.get(line)
                     {
                         self.show_caption(studio, row, row.at);
@@ -926,6 +1062,101 @@ mod tests {
         assert_eq!(rows, prior);
         assert!(review.undo(&mut rows));
         assert_eq!(rows, super::super::tests::rows());
+    }
+
+    #[test]
+    fn caret_uses_utf8_and_keeps_word_times_and_highlights() {
+        let mut row = super::super::tests::rows()[1].clone();
+        let Piece::Said(first) = &mut row.pieces[0] else {
+            panic!()
+        };
+        first.text = "字幕".into();
+        let Piece::Said(last) = &mut row.pieces[1] else {
+            panic!()
+        };
+        last.text = "测试".into();
+        row.marks = BTreeSet::from([0, 2]);
+        for byte in [0, 1, 12, 15] {
+            assert!(row.split_at_caret(byte).is_none());
+        }
+        let split = row.split_at_caret(6).unwrap();
+        assert_eq!(split[1].at, row.pieces[1].from());
+        let split = row.split_at_caret(3).unwrap();
+        assert_eq!(split[1].text(), "幕测试");
+        assert_eq!(split[1].marks, BTreeSet::from([1]));
+        assert_eq!(split[1].at, doc_view::tick(1.2));
+        assert_eq!(split[0].join(&split[1]), Some(row));
+    }
+
+    #[test]
+    fn split_word_survives_native_save_and_only_selected_half_is_cut() {
+        let project = br#"{"concat-project":1,"mint":{"0":10},
+          "view":{"showing":"tl1","tabs":["tl1"]},
+          "media":{"m8":{"path":"source.mp4","name":"source.mp4","length":46530086400,
+          "rate":{"num":30,"den":1},"size":{"width":1080,"height":1920},"has_sound":true}},
+          "sequences":{"tl1":{"name":"test","frame":{"width":1080,"height":1920,"rate":{"num":30,"den":1}}}},
+          "lanes":{"t2":{"sequence":"tl1","order":"i"}},
+          "items":{"c9":{"lane":"t2","start":0,"len":46530086400,"content":{"media":{"media":"m8"}},"name":"source.mp4"}}}"#;
+        let opened = concat_doc::file::read(project).unwrap();
+        let doc = opened.document.tables();
+        let seq = doc_view::showing(doc).unwrap();
+        let mut row = super::super::tests::rows()[1].clone();
+        for (part, token) in row.pieces.iter_mut().zip(["字幕", "测试"]) {
+            let Piece::Said(w) = part else { panic!() };
+            w.spot.clip = transcript::clips(doc, seq)[0].0;
+            w.text = token.into();
+        }
+        row.marks.insert(2);
+        let split = row.split_at_caret(3).unwrap();
+        let command = manuscript::publish(doc, seq, &split).unwrap();
+        let (updated, _) = made(&opened.document, &command).unwrap();
+        let saved = concat_doc::file::write(&updated);
+        let reopened = concat_doc::file::read(saved.as_bytes()).unwrap();
+        let active = reopened.document.tables();
+        let mut rows = vec![row];
+        manuscript::restore(active, seq, &mut rows);
+        assert_eq!(rows, split);
+        let pane = TranscriptPane {
+            rows,
+            checked: BTreeSet::from([0]),
+            ..Default::default()
+        };
+        let plan = pane.strike(active);
+        assert_eq!(plan.spans, [(split[0].at, split[1].at)]);
+        let (cut, _) = made(&reopened.document, &plan.command().unwrap()).unwrap();
+        assert_eq!(
+            doc_view::duration(active) - doc_view::duration(cut.tables()),
+            split[1].at - split[0].at
+        );
+    }
+
+    #[test]
+    fn undoing_a_split_preserves_only_previously_checked_unchanged_pauses() {
+        let original = super::super::tests::rows();
+        let mut split = original.clone();
+        split.splice(1..2, original[1].split(1).unwrap());
+        let pane = TranscriptPane {
+            rows: split,
+            checked: BTreeSet::from([3]),
+            ..Default::default()
+        };
+        assert_eq!(pane.retained_suggestions(&original), BTreeSet::from([2]));
+        assert!(pane.retained_suggestions(&original[..2]).is_empty());
+    }
+
+    #[test]
+    fn deleted_pauses_follow_the_closed_timeline() {
+        let pane = TranscriptPane {
+            rows: super::super::tests::rows(),
+            checked: BTreeSet::from([0, 2]),
+            ..Default::default()
+        };
+        let t = |s| Tick::from_display_seconds(s).unwrap();
+        let cut = pane
+            .capture_cut(&[(t(0.), t(0.9)), (t(2.), t(4.9))])
+            .unwrap();
+        assert_eq!(cut.removed[0].0, t(0.));
+        assert_eq!(cut.removed[1].0, t(1.1));
     }
 
     #[test]

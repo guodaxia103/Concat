@@ -6,7 +6,7 @@ import { Glyph, Icon } from "../icons.slint";
 import { Focus } from "../util.slint";
 import { FocusRing } from "focus-ring.slint";
 import { Tip } from "tooltip.slint";
-import { ThinScrollbar } from "scrollbar.slint";
+import { PanelFlickable, ThinScrollbar } from "scrollbar.slint";
 import { Avatar, AvatarData } from "avatar.slint";
 
 // Custom listbox dropdown rather than a native combo box, so options can carry
@@ -372,7 +372,8 @@ export component Select inherits Rectangle {
             // wheel and each row took the press as a tap. The rows are only
             // ever tapped, never dragged, so nothing loses a gesture to it:
             // a tap reaches the row, a drag past the threshold scrolls.
-            flick := Flickable {
+            flick := PanelFlickable {
+                notch(delta) => { return panel-bar.discrete(delta); }
                 content-y <=> root.content-y;
                 content-width: self.width;
                 content-height: root.content-h;
@@ -465,7 +466,8 @@ export component Select inherits Rectangle {
                 }
             }
 
-            ThinScrollbar {
+            panel-bar := ThinScrollbar {
+                wheel-step: 60px;
                 x: parent.width - self.width;
                 y: 1px;
                 height: parent.height - 2px;

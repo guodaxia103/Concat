@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
 
+import { PanelFlickable } from "../primitives/scrollbar.slint";
 import { I18n } from "../i18n.slint";
 import { KpSource, KpShelf, KpStar, TemplateActions, TemplateSearch } from "kaipai.slint";
 import { Theme, Fmt, Glyph, Icon, Payload, Tip, ThinScrollbar } from "../primitives/primitives.slint";
@@ -1883,7 +1884,8 @@ export component MediaPane inherits Rectangle {
         background: Theme.panel;
         clip: true;
 
-        rail := Flickable {
+        rail := PanelFlickable {
+            notch(delta) => { return panel-bar.discrete(delta); }
             content-width: self.width;
             content-height: Math.max(self.height, tasks.preferred-height);
             interactive: tasks.preferred-height > self.height;
@@ -1926,7 +1928,8 @@ export component MediaPane inherits Rectangle {
             height: parent.height;
             background: Theme.page;
         }
-        ThinScrollbar {
+        panel-bar := ThinScrollbar {
+            wheel-step: 60px;
             x: parent.width - self.width;
             y: 0;
             height: parent.height;
@@ -2138,6 +2141,7 @@ export component MediaPane inherits Rectangle {
             // shelves than a short pane is tall, and a clipped column hid
             // Audio Effects below the fold with no way down to it.
             PaneScroll {
+                page: root.tab;
                 visible: root.has-shelves && (!root.folded || root.browse);
                 // Pinned: an element with an explicit width but no x is
                 // CENTRED in its parent by Slint's default geometry, and this
@@ -2500,6 +2504,7 @@ export component MediaPane inherits Rectangle {
             }
 
             pages := PaneScroll {
+                page: root.tab;
                 visible: root.tab != 10 && !root.browse;
                 x: root.sidebar > 0px ? root.sidebar + 1px : 0px;
                 width: Math.max(0px, parent.width - self.x + root.page-scroll-bleed);

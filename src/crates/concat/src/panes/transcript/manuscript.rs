@@ -51,6 +51,15 @@ pub(super) fn restore(doc: &Model, seq: SequenceId, rows: &mut Vec<Row>) {
     if titles.is_empty() {
         return;
     }
+    // Manually splitting one ASR token creates a cue inside its time
+    // interval. Reconstruct the partial spots on reopen and on undo/redo.
+    let mut interior: BTreeSet<_> = titles.keys().copied().collect();
+    for row in rows.iter() {
+        interior.remove(&row.at);
+        for part in &row.pieces {
+            interior.remove(&part.from());
+        }
+    }
     let mut rebuilt: Vec<Row> = Vec::new();
     for row in rows.iter() {
         if row.text().is_empty() {
@@ -72,7 +81,42 @@ pub(super) fn restore(doc: &Model, seq: SequenceId, rows: &mut Vec<Row>) {
             if matches!(last.pieces.first(), Some(Piece::Pause(_))) {
                 return;
             }
-            last.pieces.push(part.clone());
+            let mut remainder = part.clone();
+            if !interior.is_empty() && part.to() > start.max(part.from()) {
+                use std::ops::Bound::Excluded;
+                for &edge in interior.range((Excluded(start.max(part.from())), Excluded(part.to())))
+                {
+                    let Piece::Said(word) = &mut remainder else {
+                        return;
+                    };
+                    let mut prefix = word.clone();
+                    prefix.to = edge;
+                    let Some(previous) = rebuilt.last_mut() else {
+                        return;
+                    };
+                    // Use the saved prefix rather than rounding times back to
+                    // characters. Preserve timings of the following words.
+                    if let Some(tail) = titles
+                        .get(&previous.at)
+                        .and_then(|title| title.content.strip_prefix(&previous.text()))
+                        .map(str::trim)
+                        .filter(|tail| !tail.is_empty())
+                        && let Some(rest) = word.text.trim().strip_prefix(tail)
+                        && !rest.trim().is_empty()
+                    {
+                        prefix.text = tail.into();
+                        word.text = rest.trim_start().into();
+                    }
+                    previous.pieces.push(Piece::Said(prefix));
+                    word.from = edge;
+                    rebuilt.push(Row {
+                        at: edge,
+                        pieces: Vec::new(),
+                        marks: Default::default(),
+                    });
+                }
+            }
+            rebuilt.last_mut().unwrap().pieces.push(remainder);
         }
     }
     for row in &mut rebuilt {

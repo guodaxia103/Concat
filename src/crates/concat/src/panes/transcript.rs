@@ -294,7 +294,7 @@ pub struct TranscriptPane {
     aligned: Facts,
     review: review::Review,
     // Only reinstate suggested checks on a return to the exact uncut rows.
-    before_cut: Option<(Vec<Row>, BTreeSet<usize>)>,
+    before_cut: Option<review::CutReview>,
     hints: Vec<sentences::Hint>,
     pub match_script: bool,
     /// The file each fact is of: a clip linked to another file is looked
@@ -1218,25 +1218,32 @@ impl TranscriptPane {
                     && rows
                         .iter()
                         .any(|r| matches!(r.pieces.first(), Some(Piece::Said(_))));
+            // Undoing a caption edit can renumber every following row.
+            // Carry only identical checked suggestions in this timeline.
+            self.checked = if switched {
+                BTreeSet::new()
+            } else {
+                self.retained_suggestions(&rows)
+            };
             self.rows = rows;
             self.laid += 1;
-            // The places moved under the selection.
             self.selected = None;
-            self.checked.clear();
-            self.saving = 0.0;
             if self
                 .before_cut
                 .as_ref()
-                .is_some_and(|(before, _)| *before == self.rows)
+                .is_some_and(|cut| cut.original == self.rows)
             {
-                if let Some((_, checked)) = self.before_cut.take() {
-                    self.checked = checked;
-                    self.saving = seconds(self.strike(doc).saved());
+                if let Some(cut) = self.before_cut.take() {
+                    self.checked = cut.checked;
                 }
             } else if first_text {
                 self.checked = self.invalid_indices();
-                self.saving = seconds(self.strike(doc).saved());
             }
+            self.saving = if self.checked.is_empty() {
+                0.0
+            } else {
+                seconds(self.strike(doc).saved())
+            };
             self.finds = self.matches();
             self.find = self.find.min(self.finds.len().saturating_sub(1));
         }
@@ -1250,19 +1257,15 @@ impl TranscriptPane {
             studio.notify(&t("transcript.nothingToCut"), true);
             return false;
         };
-        if let Command::CutOut { spans, .. } = &command {
+        self.before_cut = if let Command::CutOut { spans, .. } = &command {
             log::info!(
                 "transcript: {} stretches cut, {saved:.2} s in all",
                 spans.len()
             );
-        }
-        self.before_cut = (self.selected.is_none()
-            && !self.checked.is_empty()
-            && self
-                .checked
-                .iter()
-                .all(|&i| self.rows.get(i).is_some_and(Row::invalid)))
-        .then(|| (self.rows.clone(), self.checked.clone()));
+            self.capture_cut(spans)
+        } else {
+            None
+        };
         self.selected = None;
         self.checked.clear();
         let _told = crate::studio::Asked::told();
@@ -1280,8 +1283,25 @@ impl TranscriptPane {
     fn strike(&self, doc: &Model) -> Plan {
         let mut words = Vec::new();
         let mut quiet = Vec::new();
+        // Two adjacent captions can share an ASR word after a caret split.
+        // Sending that spot to strike would delete the unselected half too.
+        let divided: BTreeSet<_> = self
+            .rows
+            .windows(2)
+            .filter_map(
+                |pair| match (pair[0].pieces.last()?, pair[1].pieces.first()?) {
+                    (Piece::Said(a), Piece::Said(b)) if a.spot == b.spot && a.to == b.from => {
+                        Some(a.spot)
+                    }
+                    _ => None,
+                },
+            )
+            .collect();
         for piece in self.selection() {
             match piece {
+                Piece::Said(word) if divided.contains(&word.spot) => {
+                    quiet.push((word.from, word.to))
+                }
                 Piece::Said(word) => words.push(word.spot),
                 Piece::Pause(span) => quiet.push(*span),
             }

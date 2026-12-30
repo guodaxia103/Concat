@@ -13,9 +13,22 @@ global ScrollSkin {
     out property <brush> active: Theme.dark ? #404347 : Theme.fg-dim;
 }
 
+// Behind normal content so buttons and editors keep their pointer events.
+// Unhandled precision gestures still reach the native Flickable.
+export component PanelFlickable inherits Flickable {
+    callback notch(length) -> EventResult;
+    TouchArea {
+        x: 0; y: 0; width: root.width; height: root.content-height;
+        scroll-event(e) => { return root.notch(e.delta-y); }
+    }
+    @children
+}
+
 export component ThinScrollbar inherits Rectangle {
-    // A ListView directly behind the gutter can handle wheel momentum itself.
-    in property <bool> wheel-through;
+    // Only vertical panels opt in. Timeline, zoom and numeric controls keep
+    // their native units. The body and gutter share the same destination.
+    in property <length> wheel-step;
+    callback wheeled();
     out property <bool> dragging: grab.pressed;
     /// visible extent of the thing being scrolled
     in property <length> viewport;
@@ -36,6 +49,58 @@ export component ThinScrollbar inherits Rectangle {
     callback scrolled(offset: length);
 
     property <length> overflow: Math.max(0px, root.content - root.viewport);
+    property <length> start;
+    property <length> target;
+    property <length> last;
+    property <duration> since;
+
+    // Winit maps a discrete wheel notch to 60 logical pixels in Slint 1.19.
+    // Never round precision scrolling to a notch or add a second inertia tail.
+    public function wheel(delta: length) -> EventResult {
+        if (delta == 0px || root.overflow <= 0px || grab.pressed) { return reject; }
+        root.wheeled();
+        if (root.wheel-step <= 0px || Math.abs(delta / 60px) != Math.round(Math.abs(delta / 60px))) {
+            motion.running = false;
+            root.scrolled(Math.clamp(root.offset - delta, 0px, root.overflow));
+            return accept;
+        }
+        // Accumulate rapid notches. Reversing starts at the visible position.
+        let base = motion.running && (root.target - root.offset) * (delta / 1px) < 0px
+            ? root.target : root.offset;
+        root.start = root.offset;
+        root.last = root.offset;
+        root.target = Math.clamp(base - (delta / 60px) * root.wheel-step, 0px, root.overflow);
+        root.since = animation-tick();
+        motion.running = root.start != root.target;
+        return accept;
+    }
+
+    // Let a native Flickable handle fractional wheel and touchpad gestures.
+    public function discrete(delta: length) -> EventResult {
+        if (Math.abs(delta / 60px) != Math.round(Math.abs(delta / 60px))) {
+            motion.running = false;
+            return reject;
+        }
+        return root.wheel(delta);
+    }
+
+    public function stop() { motion.running = false; }
+    motion := Timer {
+        running: false;
+        interval: 16ms;
+        triggered => {
+            // A seek, filter change or resize can move the viewport mid-flight.
+            if (Math.abs(root.offset - root.last) > 1px || root.overflow <= 0px) {
+                self.running = false;
+                return;
+            }
+            let t = Math.clamp((animation-tick() - root.since) / 120ms, 0, 1);
+            root.last = Math.clamp(root.target + (root.start - root.target)
+                * (1 - t) * (1 - t) * (1 - t), 0px, root.overflow);
+            root.scrolled(root.last);
+            if (t >= 1) { self.running = false; }
+        }
+    }
     property <length> thumb-h: Math.max(Math.min(root.min-thumb,root.viewport),
         Math.min(root.viewport * root.max-thumb,
             root.viewport * root.viewport / Math.max(root.content, 1px)));
@@ -73,13 +138,12 @@ export component ThinScrollbar inherits Rectangle {
         mouse-cursor: default;
 
         scroll-event(event) => {
-            if (root.wheel-through || root.overflow <= 0px || event.delta-y == 0px) { return reject; }
-            root.scrolled(Math.clamp(root.offset - event.delta-y, 0px, root.overflow));
-            return accept;
+            return root.wheel(event.delta-y);
         }
 
         pointer-event(event) => {
             if (event.kind == PointerEventKind.down) {
+                root.stop();
                 self.origin = self.absolute-position.y + self.mouse-y;
                 // Pressing the track jumps the thumb to the pointer and then
                 // keeps dragging from there, so one gesture does both.
@@ -108,6 +172,7 @@ export component ThinScrollbar inherits Rectangle {
 // Flickable and ListView use a negative scroll position. Keep their own
 // viewport and hit testing, and bind only the offset to this overlay.
 export component FlickScrollbar inherits ThinScrollbar {
+    wheel-step: 60px;
     in-out property <length> content-y;
     viewport: self.height;
     offset: -self.content-y;

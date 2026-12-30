@@ -286,6 +286,7 @@ component StyleGrid inherits Rectangle {
     property <length> overflow: Math.max(0px, root.content - root.height);
     property <length> offset;
     property <length> at: Math.min(root.overflow, Math.max(0px, root.offset));
+    changed overflow => { root.offset = root.at; }
 
     height: Math.min(Math.max(root.card-h, root.content), root.line * 3.5);
     clip: true;
@@ -294,11 +295,7 @@ component StyleGrid inherits Rectangle {
 
     TouchArea {
         scroll-event(event) => {
-            if (root.overflow <= 0px) {
-                return EventResult.reject;
-            }
-            root.offset = Math.min(root.overflow, Math.max(0px, root.at - event.delta-y));
-            return EventResult.accept;
+            return bar.wheel(event.delta-y);
         }
 
         for card[index] in Look.cards: Rectangle {
@@ -324,7 +321,8 @@ component StyleGrid inherits Rectangle {
         vertical-alignment: center;
     }
 
-    ThinScrollbar {
+    bar := ThinScrollbar {
+        wheel-step: 60px;
         x: parent.width - self.width;
         y: 0;
         height: root.height;

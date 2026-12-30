@@ -124,6 +124,8 @@ impl Studio {
                 let glyphs: Vec<SharedString> =
                     chunks.into_iter().map(|(_, token)| token.into()).collect();
                 TranscriptLineData {
+                    removed: false,
+                    source_index: 0,
                     suggestion: match row.suggestion() {
                         Some(concat_footage::fillers::Kind::Repeat) => {
                             crate::i18n::t("transcript.repeats").into()
@@ -158,8 +160,41 @@ impl Studio {
             while lines.row_count() > pane.rows.len() {
                 lines.remove(lines.row_count() - 1);
             }
+            // Filtering here keeps the virtual split list free of zero-height rows
+            // without changing the source indices used by seek, split and join.
+            let spoken: Vec<_> = lines
+                .iter()
+                .enumerate()
+                .filter_map(|(i, row)| (!row.text.is_empty()).then_some(i as i32))
+                .collect();
+            page.set_spoken_rows(ModelRc::from(Rc::new(VecModel::from(spoken))));
             page.set_manuscript(pane.manuscript_text().into());
-            page.set_last_cut(pane.last_cut_text().into());
+            // A separate projection keeps deleted words out of search,
+            // captions, word counts, and every editable transcript model.
+            let removed = pane.removed_rows();
+            let mut review = Vec::new();
+            if !removed.is_empty() {
+                let mut cuts = removed.iter().enumerate().peekable();
+                let deleted =
+                    |(j, (at, label)): (usize, &(concat_doc::Tick, String))| TranscriptLineData {
+                        removed: true,
+                        source_index: j as i32,
+                        time: clock(*at),
+                        text: label.as_str().into(),
+                        ..Default::default()
+                    };
+                for (i, row) in pane.rows.iter().enumerate() {
+                    while let Some(cut) = cuts.next_if(|(_, (at, _))| *at <= row.at) {
+                        review.push(deleted(cut));
+                    }
+                    if let Some(mut live) = lines.row_data(i) {
+                        live.source_index = i as i32;
+                        review.push(live);
+                    }
+                }
+                review.extend(cuts.map(deleted));
+            }
+            page.set_review_rows(ModelRc::from(Rc::new(VecModel::from(review))));
             page.set_suggestions(ModelRc::from(pane.suggestions_by_kind()));
             page.set_mark_count(pane.rows.iter().map(|r| r.marks.len() as i32).sum());
             let joins: Vec<_> = pane

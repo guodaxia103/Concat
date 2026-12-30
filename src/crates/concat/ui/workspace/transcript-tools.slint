@@ -2,9 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
 
 import { ListView } from "std-widgets.slint";
-import { Transcript, TranscriptKind, ReviewOption, ReviewAction } from "transcript-page.slint";
+import { Transcript, TranscriptLineData, TranscriptKind, ReviewOption, ReviewAction } from "transcript-page.slint";
 import { I18n } from "../i18n.slint";
-import { FlickScrollbar } from "../primitives/scrollbar.slint";
+import { PanelFlickable, FlickScrollbar } from "../primitives/scrollbar.slint";
 import { Rail } from "../inspector/controls.slint";
 
 component Entry inherits Rectangle {
@@ -191,7 +191,8 @@ export component TranscriptTools inherits FocusScope {
                 text: I18n.t("transcript.pasteScript");
                 font-size: 14px; color: #8f949f; wrap: word-wrap;
             }
-            scroll := Flickable {
+            scroll := PanelFlickable {
+                notch(delta) => { return script-bar.discrete(delta); }
                 y: 12px; height: parent.height - 116px;
                 x: 16px; width: parent.width - 32px;
                 content-width: self.width;
@@ -214,7 +215,7 @@ export component TranscriptTools inherits FocusScope {
                     }
                 }
             }
-            FlickScrollbar {
+            script-bar := FlickScrollbar {
                 height: scroll.height; y: scroll.y; x: parent.width - self.width;
                 content: scroll.content-height; content-y <=> scroll.content-y;
             }
@@ -321,15 +322,15 @@ export component TranscriptTools inherits FocusScope {
         if root.split: Rectangle {
             y: 44px; height: parent.height - 44px;
             rows := ListView {
-                y: 0; width: parent.width; height: Math.max(40px, parent.height - footer.height);
+                y: 0; width: parent.width; height: Math.max(40px, parent.height - footer.height - 6px);
                 vertical-scrollbar-policy: always-off;
                 horizontal-scrollbar-policy: always-off;
-                for line[i] in Transcript.lines: Rectangle {
+                for i in Transcript.spoken-rows: Rectangle {
+                    property <TranscriptLineData> line: Transcript.lines[i];
                     width: rows.visible-width;
-                    // Keep the measured root for recycling, clip empty rows at zero height.
                     clip: true;
                     property <int> columns: Math.max(1,Math.floor((self.width - 70px)/36px));
-                    height: line.text == "" ? 0px : Math.max(50px, body.preferred-height + 12px)
+                    height: Math.max(50px, body.preferred-height + 12px)
                         + (root.line == i && line.words.length > 1 && line.words[1].kind != TranscriptKind.sound ? Math.ceil(line.words.length / self.columns)*30px : 0px);
                     background: root.line == i ? #263251 : pick.has-hover ? #34383e : transparent;
                     property <length> head: Math.max(50px,body.preferred-height + 12px);
@@ -339,6 +340,7 @@ export component TranscriptTools inherits FocusScope {
                         text: line.text; font-size: 14px; color: white; wrap: word-wrap; vertical-alignment: center;
                     }
                     pick := TouchArea {
+                        scroll-event(e) => { return split-bar.discrete(e.delta-y); }
                         mouse-cursor: pointer;
                         clicked => { root.line = i; root.boundary = 1; Transcript.seek-row(i); }
                     }
@@ -359,9 +361,9 @@ export component TranscriptTools inherits FocusScope {
                     }
                 }
             }
-            FlickScrollbar {
+            split-bar := FlickScrollbar {
+                wheel-step: 50px;
                 x: parent.width - self.width; height: rows.height; y: 0;
-                wheel-through: true;
                 content: rows.content-height; content-y <=> rows.content-y;
             }
             footer := VerticalLayout {

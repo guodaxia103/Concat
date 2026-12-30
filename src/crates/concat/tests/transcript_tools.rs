@@ -72,7 +72,18 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
     page.set_playing_line(0);
     let actions = Rc::new(RefCell::new(Vec::new()));
     let log = actions.clone();
-    page.on_toolbar_action(move |action, _, _, _| log.borrow_mut().push(action));
+    let caret = Rc::new(Cell::new(0));
+    let position = caret.clone();
+    page.on_toolbar_action(move |action, line, offset, text| {
+        if action == 23 {
+            assert_eq!(text, "字幕测试");
+            position.set(offset);
+        }
+        if action == 5 {
+            assert_eq!(line, 0);
+        }
+        log.borrow_mut().push(action);
+    });
     let searches = Rc::new(RefCell::new(Vec::new()));
     let queries = searches.clone();
     page.on_find_edited(move |q| queries.borrow_mut().push(q.to_string()));
@@ -114,9 +125,38 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
     page.set_lines(slint::ModelRc::new(slint::VecModel::from(vec![line; 46])));
     page.set_invalid_count(9);
     draw();
+    page.set_joinable(slint::ModelRc::new(slint::VecModel::from(vec![
+        true, false,
+    ])));
+    draw();
+    click(112., 125.);
+    press(slint::platform::Key::Return.into());
+    assert!(matches!(caret.get(), 3 | 6 | 9), "caret {}", caret.get());
+    let hover = |y| {
+        ui.window().dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(162., y),
+        });
+        let pixels = draw();
+        pixels
+            .chunks_exact(1024)
+            .skip(y as usize - 8)
+            .take(16)
+            .flat_map(|row| &row[..320])
+            .filter(|p| p.g > 195 && p.b > 195 && p.r < 135)
+            .count()
+    };
+    assert!(
+        hover(151.) > 100,
+        "show merge line between adjacent captions"
+    );
+    assert_eq!(hover(201.), 0, "no merge across a pause");
+    hover(151.);
+    click(162., 161.);
+    assert_eq!(actions.borrow().as_slice(), &[23, 5]);
+    actions.borrow_mut().clear();
     let thumb = || {
         let pixels = draw();
-        (105..727)
+        (85..727)
             .find(|y| {
                 let p = pixels[1024 * y + 329];
                 // The thumb gets brighter while the pointer is over the gutter.
@@ -132,23 +172,44 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
                 delta_x: 0.,
                 delta_y,
             });
-        thumb()
+    };
+    let advance = |ms| {
+        clock.set(clock.get() + ms);
+        thumb() as i32
     };
     let top: i32 = thumb() as i32;
-    assert!((1..=2).contains(&(wheel(155., -5.) as i32 - top)));
+    // One notch travels one 50px row. Check the intermediate position as
+    // well as the destination, then reverse before a second notch finishes.
+    wheel(155., -60.);
+    let halfway = advance(32);
+    let end = advance(120);
+    assert!(top < halfway && halfway < end);
+    wheel(155., -60.);
+    let interrupted = advance(32);
+    wheel(155., 60.);
+    let reversed = advance(150);
+    assert!((12..=15).contains(&(interrupted - reversed)));
+    wheel(155., 120.);
+    assert_eq!(advance(150), top);
     for step in 1..=12 {
-        let actual = wheel(155., -60.) as i32 - top;
+        wheel(155., -60.);
+        let actual = advance(150) - top;
         assert!(
-            (actual - (1 + 16 * step)).abs() <= 3,
+            (actual - (13.7 * step as f32).round() as i32).abs() <= 2,
             "step {step}: {actual}"
         );
     }
     for _ in 0..12 {
         wheel(155., 60.);
     }
-    assert_eq!(wheel(155., 5.) as i32, top);
-    let parked = wheel(330., -60.) as i32;
-    assert!((14..=17).contains(&(parked - top)));
+    assert_eq!(advance(150), top);
+    wheel(155., -5.);
+    assert!((1..=2).contains(&(advance(16) - top)));
+    wheel(155., 5.);
+    assert_eq!(advance(16), top);
+    wheel(330., -60.);
+    let parked = advance(150);
+    assert!((12..=15).contains(&(parked - top)));
     page.set_playing_line(40);
     draw();
     clock.set(clock.get() + 400);
@@ -228,21 +289,61 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
     assert_eq!(page.get_popup(), 0);
     click(730., 116.);
     assert_eq!(page.get_popup(), -1);
-    for (x, mode) in [(104., 1), (228., 3)] {
+    for (x, mode) in [(104., 1), (284., 3)] {
         click(x, 74.);
         assert_eq!(page.get_popup(), mode);
         click(640., 39.);
         assert_eq!(page.get_popup(), -1);
     }
-    click(228., 74.);
+    click(284., 74.);
     press("字".into());
     press(slint::platform::Key::Return.into());
     assert!(searches.borrow().iter().any(|s| s == "字"));
     press(slint::platform::Key::Escape.into());
     assert_eq!(page.get_popup(), -1);
     assert!(searches.borrow().last().unwrap().is_empty());
-    click(295., 74.);
-    assert_eq!(page.get_popup(), 4);
+    // The split editor omits pauses, but seeking must still use the
+    // original row numbers. The first visible sentence follows a gap.
+    let original = page.get_lines();
+    let sample = slint::Model::row_data(&original, 0).unwrap();
+    let rows: Vec<_> = (0..40)
+        .map(|i| {
+            if i % 2 == 0 {
+                TranscriptLineData::default()
+            } else {
+                sample.clone()
+            }
+        })
+        .collect();
+    page.set_lines(slint::ModelRc::new(slint::VecModel::from(rows)));
+    let spoken: Vec<i32> = (1..40).step_by(2).collect();
+    page.set_spoken_rows(slint::ModelRc::new(slint::VecModel::from(spoken)));
+    let sought = Rc::new(Cell::new(-1));
+    let last = sought.clone();
+    page.on_seek_row(move |i| last.set(i));
+    draw();
+    click(248., 28.);
+    // The former batch split button must not open a second segmentation
+    // step after transcription. Check the real Smart Trim action as well.
+    click(78., 21.);
+    assert_eq!(page.get_popup(), -1);
+    assert!(actions.borrow().is_empty());
+    click(286., 21.);
+    assert_eq!(page.get_popup(), 7);
+    press(slint::platform::Key::Escape.into());
+    assert_eq!(page.get_popup(), -1);
+
+    // Exercise the underlying batch preview separately from the toolbar.
+    page.invoke_toolbar_action(15, 0, 0, Default::default());
+    page.set_popup(4);
+    draw();
+    click(430., 71.);
+    assert_eq!(sought.get(), 1);
+    wheel(430., -60.);
+    clock.set(clock.get() + 150);
+    draw();
+    click(430., 71.);
+    assert_eq!(sought.get(), 3);
     click(595., 498.);
     page.set_split_pending(true);
     draw();
@@ -250,8 +351,10 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
     click(637., 31.);
     assert_eq!(page.get_popup(), -1);
     assert_eq!(actions.borrow().as_slice(), &[15, 14, 16, 17]);
+    click(22., 22.);
+    page.set_lines(original);
     // The two primary actions and sensitive word check use the left pane.
-    for (x, y) in [(85., 28.), (248., 28.), (166., 74.)] {
+    for (x, y) in [(85., 28.), (248., 28.), (208., 74.)] {
         click(x, y);
         assert_eq!(page.get_popup(), -1);
         click(22., 22.);
@@ -298,12 +401,19 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
     click(209., 28.);
     // Compare rendered centers. A 16px checkbox placed at the top of a
     // 28px limit control row still accepts clicks, but is visibly off by 6px.
+    let limit = Rc::new(Cell::new(0));
+    let observed = limit.clone();
+    page.on_over_limit(move |_, n| {
+        observed.set(n);
+        0
+    });
     click(48., 63.);
+    assert_eq!(limit.get(), 8);
     for width in [240, 276, 297, 332, 408] {
         ui.set_pane_width(width as f32);
         let pixels = draw();
         let center = |x: usize, color: [u8; 3]| {
-            let mut ys = (44..80).filter(|y| {
+            let mut ys = (46..80).filter(|y| {
                 let p = pixels[y * 1024 + x];
                 [p.r, p.g, p.b] == color
             });
@@ -311,9 +421,60 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
             top + ys.next_back().expect("clipped control")
         };
         let check = center(18, [0x25, 0x49, 0xf6]);
-        let action = center(width - 14, [0x25, 0x29, 0x2f]);
+        let action = center(92, [0x28, 0x2b, 0x30]);
         assert!(check.abs_diff(action) <= 2, "misaligned at width {width}");
     }
+    ui.set_pane_width(276.);
+    draw();
+    click(104., 63.);
+    press("1".into());
+    press("2".into());
+    press(slint::platform::Key::Return.into());
+    assert_eq!(limit.get(), 12);
+    click(104., 63.);
+    press("5".into());
+    press(slint::platform::Key::Escape.into());
+    assert_eq!(limit.get(), 12);
+    // A cut is interleaved with live sentences. Clicking on deleted
+    // material seeks to its cut edge and never opens a text editor.
+    let live = slint::Model::row_data(&page.get_lines(), 0).unwrap();
+    let removed = |source_index, text: &str| TranscriptLineData {
+        text: text.into(),
+        time: "00:00".into(),
+        removed: true,
+        source_index,
+        ..Default::default()
+    };
+    let review = vec![removed(0, "无声 0.8s"), live, removed(1, "今天嗯")];
+    page.set_review_rows(slint::ModelRc::new(slint::VecModel::from(review)));
+    for (width, top) in [(200., 120), (276., 90), (332., 90)] {
+        ui.set_pane_width(width);
+        draw();
+        click(18., 63.);
+        let pixels = draw();
+        let red = |start: usize| {
+            (start..start + 30)
+                .map(|y| {
+                    (56..150)
+                        .filter(|x| {
+                            let p = pixels[1024 * y + x];
+                            p.r > 195 && p.g < 155 && p.b < 160
+                        })
+                        .count()
+                })
+                .max()
+                .unwrap()
+        };
+        assert!(
+            red(top) > 20 && red(top + 80) > 20,
+            "missing strike at {width}"
+        );
+        assert_eq!(red(top + 40), 0);
+        click(110., (top + 15) as f32);
+        assert!(edits.borrow().is_empty());
+        click(18., 63.);
+    }
+    page.set_review_rows(Default::default());
     ui.set_pane_width(276.);
     draw();
     click(18., 63.);

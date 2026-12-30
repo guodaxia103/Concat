@@ -136,6 +136,7 @@ export component FontPicker inherits Rectangle {
                             }
 
                             row := TouchArea {
+                                scroll-event(e) => { return families-bar.discrete(e.delta-y); }
                                 mouse-cursor: pointer;
                                 clicked => {
                                     root.picked(name);
@@ -144,7 +145,7 @@ export component FontPicker inherits Rectangle {
                             }
                         }
                     }
-                    FlickScrollbar {
+                    families-bar := FlickScrollbar {
                         x: parent.width - self.width;
                         y: 0;
                         height: parent.height;

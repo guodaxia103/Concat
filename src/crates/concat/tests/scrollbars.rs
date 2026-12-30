@@ -5,17 +5,28 @@
 use slint::platform::software_renderer::MinimalSoftwareWindow;
 use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, PhysicalSize, Rgb8Pixel};
+use std::cell::Cell;
 use std::rc::Rc;
 
 slint::slint! {
     #[edition = "1.19"]
-    import { FlickScrollbar, ThinHScrollbar } from "../ui/primitives/scrollbar.slint";
+    import { PanelFlickable, FlickScrollbar, ThinHScrollbar } from "../ui/primitives/scrollbar.slint";
     export component ScrollFixture inherits Window {
         background: #15171a;
         in-out property <length> scroll-y;
         in-out property <length> scroll-x;
         in property <length> extent: 400px;
-        FlickScrollbar {
+        PanelFlickable {
+            x: 0; y: 0;
+            width: 110px; height: 100px;
+            content-height: root.extent;
+            content-width: self.width;
+            content-y <=> root.scroll-y;
+            notch(delta) => { return bar.discrete(delta); }
+            // A card should still allow the wheel to reach the scroller.
+            TouchArea { clicked => {} }
+        }
+        bar := FlickScrollbar {
             x: parent.width - self.width;
             y: 0;
             height: 100px;
@@ -34,9 +45,13 @@ slint::slint! {
     }
 }
 
-struct Headless(Rc<MinimalSoftwareWindow>);
+struct Headless(Rc<MinimalSoftwareWindow>, Rc<Cell<u64>>);
 
 impl Platform for Headless {
+    fn duration_since_start(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.1.get())
+    }
+
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
         Ok(self.0.clone())
     }
@@ -45,7 +60,8 @@ impl Platform for Headless {
 #[test]
 fn shared_scrollbars_expand_to_the_edge_drag_and_hide_when_content_fits() {
     let window = MinimalSoftwareWindow::new(Default::default());
-    slint::platform::set_platform(Box::new(Headless(window.clone()))).unwrap();
+    let clock = Rc::new(Cell::new(1000));
+    slint::platform::set_platform(Box::new(Headless(window.clone(), clock.clone()))).unwrap();
     let fixture = ScrollFixture::new().unwrap();
     fixture.show().unwrap();
     let dispatch = |event| fixture.window().dispatch_event(event);
@@ -113,6 +129,31 @@ fn shared_scrollbars_expand_to_the_edge_drag_and_hide_when_content_fits() {
         assert_eq!(offset(), 300.);
         dispatch(WindowEvent::PointerExited);
     }
+    fixture.set_scroll_y(0.);
+    draw();
+    let wheel = |x, delta_y| {
+        dispatch(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(x, 50.),
+            delta_x: 0.,
+            delta_y,
+        });
+    };
+    let advance = |ms| {
+        clock.set(clock.get() + ms);
+        draw();
+        -fixture.get_scroll_y()
+    };
+    wheel(50., -60.);
+    let first = advance(32);
+    assert!(first > 0. && first < 60., "body jumped to {first}");
+    wheel(118., -60.);
+    assert_eq!(advance(150), 120.);
+    wheel(50., -60.);
+    advance(32);
+    fixture.set_scroll_y(-12.);
+    assert_eq!(advance(150), 12., "wheel overrode an explicit seek");
+    wheel(50., -600.);
+    assert_eq!(advance(150), 300.);
     fixture.set_extent(100.);
     assert!(mark(false).is_empty());
     assert!(mark(true).is_empty());

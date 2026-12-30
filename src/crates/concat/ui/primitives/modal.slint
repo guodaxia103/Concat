@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Jareer Abdullah
 
-import { FlickScrollbar } from "scrollbar.slint";
+import { PanelFlickable, FlickScrollbar } from "scrollbar.slint";
 import { I18n } from "../i18n.slint";
 import { Theme } from "../theme/theme.slint";
 import { Glyph, Icon } from "../icons.slint";
@@ -244,7 +244,8 @@ export component Modal inherits Rectangle {
             // it: the Welcome window at its smallest cut the New Project
             // sheet off at Background with no way down to Create (#689).
             // Where it fits, it fills the surface and does not move.
-            scroller := Flickable {
+            scroller := PanelFlickable {
+                notch(delta) => { return panel-bar.discrete(delta); }
                 preferred-height: content.preferred-height;
                 min-height: 0px;
                 vertical-stretch: 1;
@@ -259,7 +260,7 @@ export component Modal inherits Rectangle {
                 }
             }
         }
-        FlickScrollbar {
+        panel-bar := FlickScrollbar {
             x: parent.width - self.width;
             y: body.y + scroller.y;
             height: scroller.height;

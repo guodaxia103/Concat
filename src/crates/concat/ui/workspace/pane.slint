@@ -94,12 +94,16 @@ export component PaneBody inherits VerticalLayout {
 // the scroller is worse than losing kinetic scrolling, and a wheel is what a
 // desktop editor is driven with anyway.
 export component PaneScroll inherits Rectangle {
+    // Where the library reuses a viewport, a new page starts at its own top.
+    in property <int> page;
+    changed page => { bar.stop(); root.offset = 0px; }
     // The offset is clamped on read rather than only on write, so a pane that
     // shrinks under the content — or content that gets shorter — cannot leave
     // the viewport parked past the end.
     property <length> overflow: Math.max(0px, content.preferred-height - root.height);
     property <length> offset;
     property <length> at: Math.max(-root.overflow, Math.min(0px, root.offset));
+    changed overflow => { root.offset = root.at; }
 
     clip: true;
 
@@ -108,8 +112,7 @@ export component PaneScroll inherits Rectangle {
         // is an ancestor of the content, not a sibling, which is what makes
         // that work.
         scroll-event(event) => {
-            root.offset = root.at + event.delta-y;
-            return EventResult.accept;
+            return bar.wheel(event.delta-y);
         }
 
         content := VerticalLayout {
@@ -134,7 +137,8 @@ export component PaneScroll inherits Rectangle {
         background: Theme.page;
     }
 
-    ThinScrollbar {
+    bar := ThinScrollbar {
+        wheel-step: 60px;
         // Keep the gutter flush with the pane's right edge.  The category
         // column has its own divider, so the previous one-pixel inset made
         // the thumb read as if it belonged to the content beside the pane.

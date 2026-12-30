@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
 
-import { FlickScrollbar } from "../primitives/scrollbar.slint";
+import { PanelFlickable, FlickScrollbar } from "../primitives/scrollbar.slint";
 import { ResizeBox } from "../primitives/resize-box.slint";
 import { I18n } from "../i18n.slint";
 import { Theme } from "../theme/theme.slint";
@@ -390,7 +390,8 @@ export component CaptionListSection inherits DialogSection {
         clip: true;
         height: Math.min(list.preferred-height + 8px, 320px);
 
-        flick := Flickable {
+        flick := PanelFlickable {
+            notch(delta) => { return panel-bar.discrete(delta); }
             x: 4px;
             y: 4px;
             width: parent.width - 8px;
@@ -406,7 +407,7 @@ export component CaptionListSection inherits DialogSection {
                 }
             }
         }
-        FlickScrollbar {
+        panel-bar := FlickScrollbar {
             x: parent.width - self.width;
             y: flick.y;
             height: flick.height;

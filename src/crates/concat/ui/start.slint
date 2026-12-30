@@ -6,7 +6,7 @@ import { Theme } from "theme/theme.slint";
 import { CopyChip, Modal } from "primitives/modal.slint";
 import { FocusRing } from "primitives/focus-ring.slint";
 import { Glyph, Icon } from "icons.slint";
-import { ThinScrollbar, FlickScrollbar } from "primitives/scrollbar.slint";
+import { PanelFlickable, ThinScrollbar, FlickScrollbar } from "primitives/scrollbar.slint";
 import { Tip } from "primitives/tooltip.slint";
 import { Focus } from "util.slint";
 import { NumberField } from "primitives/number-field.slint";
@@ -1835,7 +1835,8 @@ component WideHome inherits Rectangle {
         background: Theme.launch-panel;
         clip: true;
 
-        flick := Flickable {
+        flick := PanelFlickable {
+            notch(delta) => { return panel-bar.discrete(delta); }
             content-width: self.width;
             content-height: Math.max(self.height, body.preferred-height);
             interactive: body.preferred-height > self.height;
@@ -1957,7 +1958,8 @@ component WideHome inherits Rectangle {
             }
         }
 
-        if flick.interactive: ThinScrollbar {
+        panel-bar := ThinScrollbar {
+            wheel-step: 60px;
             x: parent.width - self.width;
             y: 0;
             height: parent.height;
@@ -1992,7 +1994,8 @@ component NarrowHome inherits Rectangle {
     property <length> pad: 16px;
     property <bool> searchable: root.recents-total > 8;
 
-    flick := Flickable {
+    flick := PanelFlickable {
+        notch(delta) => { return panel-bar.discrete(delta); }
         content-width: self.width;
         content-height: Math.max(self.height, stack.preferred-height);
         interactive: stack.preferred-height > self.height;
@@ -2146,7 +2149,7 @@ component NarrowHome inherits Rectangle {
             }
         }
     }
-    FlickScrollbar {
+    panel-bar := FlickScrollbar {
         x: parent.width - self.width;
         y: flick.y;
         height: flick.height;
