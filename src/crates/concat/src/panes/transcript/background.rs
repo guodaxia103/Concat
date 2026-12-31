@@ -33,12 +33,9 @@ fn sentence_end(left: &Word) -> bool {
 // detected speech between the two protected word boundaries.
 fn masked_window(sound: &Sound, said: &Said, left: &Word, right: &Word) -> Option<(f64, f64)> {
     let (a, b) = (left.end, right.start);
-    if !(0.85..=1.8).contains(&(b - a))
-        || !(left.confidence >= 0.95 && right.confidence >= 0.95)
-        || !sentence_end(left)
-        || a < 0.45
-        || b + 0.45 > sound.seconds
-    {
+    let bounded = (0.85..=1.8).contains(&(b - a)) && a >= 0.45 && b + 0.45 <= sound.seconds;
+    let confident = left.confidence >= 0.95 && right.confidence >= 0.95;
+    if !bounded || !confident || !sentence_end(left) {
         return None;
     }
     if !said
@@ -202,7 +199,7 @@ pub(super) fn retry_empty(
         return;
     };
     if !(-32..=-20).contains(&floor)
-        || !level(sound, 0., sound.seconds, 95).is_some_and(|v| v >= floor + 5)
+        || level(sound, 0., sound.seconds, 95).is_none_or(|v| v < floor + 5)
     {
         return;
     }
@@ -472,8 +469,10 @@ mod tests {
             speech: vec![],
         };
         let (left, right) = (word(0.8, 1.), word(2., 2.2));
-        let mut said = Said::default();
-        said.heard = vec![(0., 1.1), (1.9, 3.)];
+        let mut said = Said {
+            heard: vec![(0., 1.1), (1.9, 3.)],
+            ..Default::default()
+        };
         assert_eq!(masked_window(&sound, &said, &left, &right), None);
         said.heard = vec![(0., 3.)];
         assert_eq!(

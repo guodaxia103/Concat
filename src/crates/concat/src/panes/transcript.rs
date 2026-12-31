@@ -2467,17 +2467,75 @@ mod tests {
         assert_eq!(lines[0].words[2].text, "輯");
     }
 
+    #[derive(serde::Deserialize)]
+    struct Annotation {
+        // Half-open intervals in timeline seconds, independent of source speed.
+        protected: Vec<(f64, f64)>,
+    }
+
+    impl Annotation {
+        fn overlaps(&self, plan: &Plan, duration: Tick) -> usize {
+            let protected: Vec<_> = self
+                .protected
+                .iter()
+                .map(|&(x, y)| {
+                    let x = Tick::from_display_seconds(x).unwrap();
+                    let y = Tick::from_display_seconds(y).unwrap();
+                    assert!(Tick::ZERO <= x && x < y && y <= duration);
+                    (x, y)
+                })
+                .collect();
+            plan.spans
+                .iter()
+                .filter(|&&(a, b)| {
+                    assert!(Tick::ZERO <= a && a < b && b <= duration);
+                    protected.iter().any(|&(x, y)| a < y && b > x)
+                })
+                .count()
+        }
+    }
+
+    fn batch_plan(pane: &mut TranscriptPane, doc: &Model) -> Plan {
+        pane.checked = pane.invalid_indices();
+        let main = pane.strike(doc);
+        pane.checked.clear();
+        pane.select_suggestions(7); // Review action 20, all categories enabled.
+        assert_eq!(pane.strike(doc), main);
+        main
+    }
+
     #[test]
-    #[ignore = "requires a local project and its cached transcript"]
-    fn preview_cached_transcript() {
-        let path = std::env::var("CONCAT_TEST_PROJECT").unwrap();
-        let data = std::env::var("CONCAT_TEST_CACHE").unwrap();
-        let model = std::env::var("CONCAT_TEST_MODEL").unwrap_or_else(|_| "small".into());
-        let language = std::env::var("CONCAT_TEST_LANGUAGE").unwrap_or_else(|_| "zh".into());
-        let language = (language != "auto").then_some(language.as_str());
-        let dirs = concat_host::dirs::AppDirs::under(Path::new(&data));
-        let opened = concat_doc::file::read(&std::fs::read(path).unwrap()).unwrap();
+    fn both_batch_plans_respect_annotations_down_to_one_frame() {
+        let opened = manuscript::tests::source_project();
         let doc = opened.document.tables();
+        let seq = doc_view::showing(doc).unwrap();
+        let clip = transcript::clips(doc, seq)[0].0;
+        let rows = rows();
+        let pause = |i: usize| {
+            Some(Plan {
+                clips: vec![clip],
+                spans: vec![(rows[i].pieces[0].from(), rows[i].pieces[0].to())],
+            })
+        };
+        let mut pane = TranscriptPane {
+            pauses: pause(0),
+            review_pauses: pause(2),
+            rows,
+            ..Default::default()
+        };
+        let labels: Annotation =
+            serde_json::from_str(r#"{"protected":[[0.9,1.9],[2.0,4.9]]}"#).unwrap();
+        let mut plan = batch_plan(&mut pane, doc);
+        assert_eq!(plan.spans, [(Tick::ZERO, doc_view::tick(0.9))]);
+        let duration = doc_view::duration(doc);
+        assert_eq!(labels.overlaps(&plan, duration), 0);
+        plan.spans[0].1 += doc.sequences.get(seq).unwrap().frame.rate.span(1).unwrap();
+        assert_eq!(labels.overlaps(&plan, duration), 1);
+    }
+
+    fn cached_facts(doc: &Model, model: &str, language: Option<&str>) -> Facts {
+        let data = std::env::var("CONCAT_TEST_CACHE").unwrap();
+        let dirs = concat_host::dirs::AppDirs::under(Path::new(&data));
         let sequence = doc_view::showing(doc).unwrap();
         let mut facts = Facts::new();
         for (_, source) in transcript::clips(doc, sequence) {
@@ -2485,7 +2543,7 @@ mod tests {
             let Some(sound) = Sound::known(&dirs, file, source.1) else {
                 continue;
             };
-            let said = Said::known(&dirs, file, source.1, &model, language);
+            let said = Said::known(&dirs, file, source.1, model, language);
             facts.insert(
                 source,
                 known(
@@ -2494,11 +2552,70 @@ mod tests {
                     language,
                     &dirs,
                     (file, source.1),
-                    &model,
+                    model,
                     &AtomicBool::new(false),
                 ),
             );
         }
+        facts
+    }
+
+    // CONCAT_TEST_CASES points to a JSON map of case keys to annotations.
+    // Each key names a sibling <key>.concat project in this cache group.
+    #[test]
+    #[ignore = "requires locally annotated projects and their cached transcripts"]
+    fn check_cached_batch_annotations() {
+        let path = std::path::PathBuf::from(std::env::var_os("CONCAT_TEST_CASES").unwrap());
+        let cases: BTreeMap<String, Annotation> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let model = std::env::var("CONCAT_TEST_MODEL").unwrap();
+        let language = std::env::var("CONCAT_TEST_LANGUAGE").unwrap_or_else(|_| "zh".into());
+        let language = (language != "auto").then_some(language.as_str());
+        let (mut labelled, mut cuts, mut overlaps) = (0, 0, 0);
+        for (key, labels) in &cases {
+            assert!(!key.is_empty() && !key.contains(['/', '\\', ':']));
+            let data = std::fs::read(path.with_file_name(format!("{key}.concat"))).unwrap();
+            let opened = concat_doc::file::read(&data).unwrap();
+            let doc = opened.document.tables();
+            let facts = cached_facts(doc, &model, language);
+            assert!(!facts.is_empty());
+            for (source, windows) in files(doc) {
+                assert!(
+                    left(&facts[&source], &windows, &model) <= 0.0,
+                    "incomplete cache"
+                );
+            }
+            let mut pane = TranscriptPane {
+                recognition: Some((model.clone(), language.map(str::to_owned))),
+                facts,
+                ..Default::default()
+            };
+            pane.lay_document(doc, language, None);
+            let plan = batch_plan(&mut pane, doc);
+            labelled += usize::from(!labels.protected.is_empty());
+            cuts += plan.spans.len();
+            overlaps += labels.overlaps(&plan, doc_view::duration(doc));
+        }
+        println!(
+            "concat={} model={model} samples={} labelled={labelled} cuts={cuts} overlaps={overlaps}",
+            env!("CARGO_PKG_VERSION"),
+            cases.len()
+        );
+        assert!(labelled > 0, "no protected intervals in group");
+        assert_eq!(overlaps, 0);
+    }
+
+    #[test]
+    #[ignore = "requires a local project and its cached transcript"]
+    fn preview_cached_transcript() {
+        let path = std::env::var("CONCAT_TEST_PROJECT").unwrap();
+        let model = std::env::var("CONCAT_TEST_MODEL").unwrap_or_else(|_| "small".into());
+        let language = std::env::var("CONCAT_TEST_LANGUAGE").unwrap_or_else(|_| "zh".into());
+        let language = (language != "auto").then_some(language.as_str());
+        let opened = concat_doc::file::read(&std::fs::read(path).unwrap()).unwrap();
+        let doc = opened.document.tables();
+        let sequence = doc_view::showing(doc).unwrap();
+        let facts = cached_facts(doc, &model, language);
         let hints = sentences::hints(doc, sequence);
         let sv = model == concat_speech::sensevoice::ID;
         let aligned = alignment::aligned(doc, sequence, &facts, &hints, language, sv);
@@ -2530,8 +2647,7 @@ mod tests {
         );
         let actual: Vec<_> = pane.said().map(|(_, w)| w.spot).collect();
         assert_eq!(actual, expected);
-        pane.checked = pane.invalid_indices();
-        let cut = pane.strike(doc);
+        let cut = batch_plan(&mut pane, doc);
         assert!(
             pauses
                 .spans
@@ -2604,7 +2720,7 @@ mod tests {
             };
             let (trimmed, _) = made(&synced, &command).expect("trim with captions");
             let doc = trimmed.tables();
-            // Optional listening fixture for the single-video reference project.
+            // Optional listening fixture including independent audio tracks.
             // The native WAV mixer follows actual rippled clip offsets, rather
             // than stitching the label intervals together outside the editor.
             if sv && let Some(dir) = std::env::var_os("CONCAT_TEST_MIX_DIR") {
@@ -2614,7 +2730,10 @@ mod tests {
                     let clips = concat_export::flatten::clips_of(model, sequence, None, None);
                     let audio: Vec<_> = clips
                         .iter()
-                        .filter(|c| !c.muted && c.kind == concat_export::ClipKind::Video)
+                        .filter(|c| {
+                            use concat_export::ClipKind;
+                            !c.muted && matches!(c.kind, ClipKind::Video | ClipKind::Audio)
+                        })
                         .flat_map(concat_export::audio_pieces)
                         .collect();
                     assert!(!audio.is_empty());

@@ -204,7 +204,7 @@ fn boundaries(words: &[Placed], hints: &[Hint]) -> BTreeMap<usize, Tick> {
 
 // SenseVoice often emits a single Han character per token. Score the same
 // phrase on either side of a cut regardless of the recognizer's token size.
-pub(super) fn phrase_cost(before: &str, after: &str) -> f64 {
+fn phrase_cost(before: &str, after: &str) -> i32 {
     if before.ends_with([
         '的', '与', '和', '在', '把', '被', '为', '从', '让', '给', '将', '又', '或', '第', '这',
         '那',
@@ -214,34 +214,65 @@ pub(super) fn phrase_cost(before: &str, after: &str) -> f64 {
             '？',
         ])
     {
-        return 6.0;
+        return 6;
     }
     if before.ends_with([',', '，', '：', '、', ':']) {
-        return -3.0;
+        return -3;
     }
-    0.0
+    0
+}
+
+pub(super) struct BreakScore {
+    pub(super) protected: bool,
+    pub(super) penalty: i32,
+}
+
+// Both layout and shortening use the same normalized boundaries. Each
+// caller still chooses its own trade-off between width and reading time.
+pub(super) fn break_scores<'a>(
+    tokens: impl Iterator<Item = &'a str>,
+    chinese: bool,
+) -> Vec<BreakScore> {
+    use std::borrow::Cow;
+    let tokens: Vec<_> = tokens
+        .map(|token| {
+            if chinese {
+                Cow::Owned(simplify_chinese(token.trim()))
+            } else {
+                Cow::Borrowed(token.trim())
+            }
+        })
+        .collect();
+    let protected = concat_speech::words::chinese::word_boundaries(
+        tokens.iter().map(|token| token.as_ref()),
+        chinese,
+    );
+    tokens
+        .windows(2)
+        .zip(protected)
+        .map(|(pair, protected)| BreakScore {
+            protected,
+            penalty: if chinese {
+                phrase_cost(&pair[0], &pair[1])
+            } else {
+                0
+            },
+        })
+        .collect()
 }
 
 /// Score complete runs, not just the next space. Whisper often places a short
 /// pause inside a compound or just before a sentence-final particle. A bounded
 /// lookahead keeps a good last line instead of orphaning a word.
 fn chinese_breaks(words: &[Placed], pauses: &[(Tick, Tick)]) -> BTreeSet<usize> {
-    let tokens: Vec<_> = words
-        .iter()
-        .map(|w| simplify_chinese(w.text.trim()))
-        .collect();
-    let protected = concat_speech::words::chinese::protected(tokens.iter().map(String::as_str));
-    let phrases: Vec<_> = tokens
-        .windows(2)
-        .map(|t| phrase_cost(&t[0], &t[1]))
-        .collect();
+    let scores = break_scores(words.iter().map(|word| word.text.as_str()), true);
     let mut cost = vec![0.0; words.len() + 1];
     let mut end = vec![0; words.len()];
     for start in (0..words.len()).rev() {
         cost[start] = f64::INFINITY;
         let mut chars = 0;
         for i in start..words.len().min(start + 18) {
-            let token = &tokens[i];
+            let token = words[i].text.trim();
             chars += token.chars().count();
             let duration = doc_view::secs(words[i].to) - doc_view::secs(words[start].from);
             if i > start && (chars > 16 || duration > 3.6) {
@@ -257,15 +288,15 @@ fn chinese_breaks(words: &[Placed], pauses: &[(Tick, Tick)]) -> BTreeSet<usize> 
             }
             let mut mandatory = false;
             if let Some(next) = words.get(i + 1) {
-                let right = &tokens[i + 1];
+                let right = next.text.trim();
                 let gap = doc_view::secs(next.from) - doc_view::secs(words[i].to);
                 let pos = pauses.partition_point(|&(a, _)| a < words[i].from);
                 mandatory = gap >= 0.4
                     || token.ends_with(['。', '！', '？', '!', '?', '.', '；', ';'])
                     || pauses.get(pos).is_some_and(|&(_, b)| b <= next.from);
                 if !mandatory {
-                    score += phrases[i];
-                    if protected[i] {
+                    score += f64::from(scores[i].penalty);
+                    if scores[i].protected {
                         score += 24.0;
                     }
                     score -= gap.clamp(0.0, 0.25) * 12.0;

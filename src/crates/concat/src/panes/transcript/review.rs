@@ -110,7 +110,7 @@ pub(super) struct Review {
     // One snapshot before the first edit. Discard if the source rows change.
     original: Option<Vec<Row>>,
     undo: Vec<(usize, usize, Vec<Row>)>,
-    pub(super) checking: bool,
+    checks: Option<CheckTerms>,
     segmentation: Option<usize>,
 }
 
@@ -455,24 +455,38 @@ impl Row {
     }
 }
 
-pub(super) fn terms(rows: &[Row], query: &str) -> Vec<(Place, Place)> {
-    let mut hits = Vec::new();
-    let list: Vec<_> = query
-        .split([',', '，', '、', ';', '；'])
-        .map(search_key)
-        .filter(|s| !s.is_empty())
-        .take(100)
-        .collect();
-    if list.is_empty() {
-        return hits;
-    }
-    for (i, row) in rows.iter().enumerate() {
-        let text = search_key(&row.text());
-        if list.iter().any(|term| text.contains(term)) {
-            hits.push(((i, 0), (i, row.pieces.len() - 1)));
+// Keep the first spelling of each normalized key for the hit label.
+// Built-in and custom terms share the same list, with no positional cutoff.
+struct CheckTerms(BTreeMap<String, String>);
+
+impl CheckTerms {
+    fn parse(query: &str) -> Self {
+        let mut terms = BTreeMap::new();
+        for term in query.split([',', '，', '、', ';', '；']).map(str::trim) {
+            let key = search_key(term);
+            if !key.is_empty() {
+                terms.entry(key).or_insert_with(|| term.to_owned());
+            }
         }
+        Self(terms)
     }
-    hits
+
+    fn matching(&self, row: &Row) -> impl Iterator<Item = &str> {
+        let text = search_key(&row.text());
+        self.0
+            .iter()
+            .filter_map(move |(key, label)| text.contains(key).then_some(label.as_str()))
+    }
+
+    fn hits(&self, rows: &[Row]) -> Vec<(Place, Place)> {
+        let mut hits = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            if self.matching(row).next().is_some() {
+                hits.push(((i, 0), (i, row.pieces.len() - 1)));
+            }
+        }
+        hits
+    }
 }
 
 const LOCAL_TERMS: &str = "国家级,最高级,世界第一,全网第一,全网最低,百分百有效,包治百病,永久治愈,保证收益,稳赚不赔,零风险,绝对安全,史上最强,第一品牌,独家秘方";
@@ -494,9 +508,9 @@ fn shorten(rows: &[Row], target: usize, language: Option<&str>) -> Option<Vec<Ro
             }
             let ideal = n.div_ceil(n.div_ceil(target));
             let chinese = concat_speech::words::chinese::applies(language, rest.text().chars());
-            let protected = concat_speech::words::chinese::word_boundaries(
+            let scores = sentences::break_scores(
                 rest.pieces.iter().map(|p| match p {
-                    Piece::Said(w) => w.text.trim(),
+                    Piece::Said(w) => w.text.as_str(),
                     Piece::Pause(_) => "",
                 }),
                 chinese,
@@ -508,17 +522,12 @@ fn shorten(rows: &[Row], target: usize, language: Option<&str>) -> Option<Vec<Ro
                     let left = pair[0].text();
                     let len = left.chars().count();
                     let orphan = len.min(n.saturating_sub(len)) < 2;
-                    let right = pair[1].text();
-                    let penalty = if chinese {
-                        sentences::phrase_cost(&left, &right).round() as i32
-                    } else {
-                        0
-                    };
+                    let score = &scores[*i - 1];
                     (
                         len > target,
-                        protected[*i - 1],
+                        score.protected,
                         orphan,
-                        len.abs_diff(ideal) as i32 * 2 + penalty,
+                        len.abs_diff(ideal) as i32 * 2 + score.penalty,
                     )
                 })
                 .map(|(_, pair)| pair);
@@ -635,8 +644,19 @@ impl TranscriptPane {
 
     // Search the manuscript in reading order, independent of seeking and previous matches.
     pub(super) fn start_search(&mut self, query: String) {
-        self.review.checking = false;
+        self.review.checks = None;
         self.query = query;
+        self.finds = self.matches();
+        self.find = 0;
+    }
+
+    fn start_checks(&mut self, input: &str) {
+        self.query = if input.trim().is_empty() {
+            LOCAL_TERMS.to_owned()
+        } else {
+            format!("{LOCAL_TERMS},{input}")
+        };
+        self.review.checks = Some(CheckTerms::parse(&self.query));
         self.finds = self.matches();
         self.find = 0;
     }
@@ -655,7 +675,7 @@ impl TranscriptPane {
         counts
     }
 
-    fn select_suggestions(&mut self, mask: usize) {
+    pub(super) fn select_suggestions(&mut self, mask: usize) {
         self.selected = None;
         self.checked = self
             .rows
@@ -684,24 +704,14 @@ impl TranscriptPane {
     }
 
     pub(crate) fn current_terms(&self) -> String {
-        if !self.review.checking {
+        let Some(checks) = &self.review.checks else {
             return String::new();
-        }
+        };
         let Some(((i, _), _)) = self.finds.get(self.find) else {
             return String::new();
         };
-        let line = search_key(&self.rows[*i].text());
-        self.query
-            .split([',', '，', '、', ';', '；'])
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .take(100)
-            .filter(|s| {
-                let pattern = search_key(s);
-                !pattern.is_empty() && line.contains(&pattern)
-            })
-            .collect::<BTreeSet<_>>()
-            .into_iter()
+        checks
+            .matching(&self.rows[*i])
             .collect::<Vec<_>>()
             .join("、")
     }
@@ -786,7 +796,7 @@ impl TranscriptPane {
     /// occurrence on its line and the first occurrence on each other line.
     /// Fuzzy or cross-line hits may seek but must never enable replacement.
     pub(crate) fn search_spans(&self) -> (Vec<i32>, usize, i32, usize) {
-        if self.query.trim().is_empty() || self.review.checking {
+        if self.query.trim().is_empty() || self.review.checks.is_some() {
             return (Vec::new(), 0, -1, 0);
         }
         let mut active = -1;
@@ -819,8 +829,8 @@ impl TranscriptPane {
         self.finds.iter().map(|(p, _)| p.0)
     }
     pub(super) fn matches(&self) -> Vec<(Place, Place)> {
-        if self.review.checking {
-            terms(&self.rows, &self.query)
+        if let Some(checks) = &self.review.checks {
+            checks.hits(&self.rows)
         } else {
             if !self.query.trim().is_empty() {
                 let mut hits = Vec::new();
@@ -856,7 +866,7 @@ impl TranscriptPane {
     // remembers the checkboxes that were visible before pressing the button.
     fn cut_row(&mut self, line: usize, input: &str, studio: &mut Studio) {
         if self.review.segmentation.is_some()
-            || !self.rows.get(line).is_some_and(|row| row.text() == input)
+            || self.rows.get(line).is_none_or(|row| row.text() != input)
         {
             return;
         }
@@ -916,10 +926,7 @@ impl TranscriptPane {
         let Some(item) = doc.items.get(id) else {
             return command;
         };
-        if !item
-            .heard
-            .is_some_and(|heard| heard.clip == first.spot.clip)
-            || item.offset != Tick::ZERO
+        if item.heard.is_none_or(|heard| heard.clip != first.spot.clip) || item.offset != Tick::ZERO
         {
             return command;
         }
@@ -1032,14 +1039,7 @@ impl TranscriptPane {
                 return;
             }
             2 => {
-                self.review.checking = true;
-                self.query = if input.trim().is_empty() {
-                    LOCAL_TERMS.to_owned()
-                } else {
-                    format!("{LOCAL_TERMS},{input}")
-                };
-                self.finds = self.matches();
-                self.find = 0;
+                self.start_checks(&input);
                 self.go_to_find(studio);
                 return;
             }
@@ -1285,8 +1285,33 @@ mod tests {
         pane.finds = pane.matches();
         assert_eq!(pane.find_of(), Some((1, 1)));
         assert_eq!(pane.search_spans().0[1], 6);
-        pane.review.checking = true;
+        pane.start_checks("");
         assert!(pane.search_spans().0.is_empty());
+    }
+
+    #[test]
+    fn checks_find_and_label_late_unique_terms_without_counting_punctuation() {
+        let mut pane = TranscriptPane {
+            rows: super::super::tests::rows(),
+            ..Default::default()
+        };
+        pane.rows[1] = pane.rows[1].corrected("學習筆記").unwrap();
+        for count in [85, 86] {
+            let mut input = (1..count)
+                .map(|i| format!("词{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            input.push_str("，学习");
+            pane.start_checks(&input);
+            assert_eq!(pane.find_of(), Some((1, 1)));
+            assert_eq!(pane.current_terms(), "学习");
+
+            pane.start_checks(&format!("！！、。；{input},學習;学-习"));
+            assert_eq!(pane.find_of(), Some((1, 1)));
+            assert_eq!(pane.current_terms(), "学习");
+        }
+        pane.start_search("學習".into());
+        assert!(pane.current_terms().is_empty());
     }
 
     #[test]
@@ -1380,7 +1405,9 @@ mod tests {
         assert_eq!(halves[1].marks, BTreeSet::from([0]));
         assert_eq!(halves[0].join(&halves[1]), Some(rows[1].clone()));
         assert_eq!(
-            terms(&[rows[1].corrected("稳赚不赔").unwrap()], LOCAL_TERMS).len(),
+            CheckTerms::parse(LOCAL_TERMS)
+                .hits(&[rows[1].corrected("稳赚不赔").unwrap()])
+                .len(),
             1
         );
         assert_eq!(
@@ -1401,13 +1428,16 @@ mod tests {
         assert!(new.split(1).is_none());
         edits.change(&mut rows, 1, 1, vec![new]);
         let traditional = [rows[1].corrected("全網第一").unwrap()];
-        assert_eq!(terms(&traditional, LOCAL_TERMS).len(), 1);
+        assert_eq!(CheckTerms::parse(LOCAL_TERMS).hits(&traditional).len(), 1);
         assert_eq!(
             manuscript::align(&traditional, "全网第一！").unwrap()[0].text(),
             "全网第一！"
         );
         assert_eq!(traditional[0].text(), "全網第一");
-        assert_eq!(terms(&rows, "其他，文稿,文稿"), vec![((1, 0), (1, 1))]);
+        assert_eq!(
+            CheckTerms::parse("其他，文稿,文稿").hits(&rows),
+            vec![((1, 0), (1, 1))]
+        );
         assert!(edits.keep(&original));
         assert!(edits.undo(&mut rows));
         assert_eq!(rows, original);
@@ -1860,11 +1890,11 @@ mod tests {
         let mut remaining = original.clone();
         remaining.remove(2);
         let shift = doc_view::tick(4.9) - doc_view::tick(2.0);
-        remaining[2].at = remaining[2].at - shift;
+        remaining[2].at -= shift;
         for part in &mut remaining[2].pieces {
             let Piece::Said(word) = part else { panic!() };
-            word.from = word.from - shift;
-            word.to = word.to - shift;
+            word.from -= shift;
+            word.to -= shift;
         }
         let cut = CutReview {
             original,
@@ -1961,6 +1991,30 @@ mod tests {
             .unwrap();
         assert_eq!(cut.removed[0].0, t(0.));
         assert_eq!(cut.removed[1].0, t(1.1));
+    }
+
+    #[test]
+    fn layout_and_shortening_keep_the_same_traditional_quantity_intact() {
+        let source = "今天收到兩條新的消息";
+        let line = Line {
+            words: source
+                .chars()
+                .enumerate()
+                .map(|(i, ch)| super::super::tests::word(i, 1.0 + i as f64 * 0.4, &ch.to_string()))
+                .collect(),
+        };
+        let laid = sentences::lay(std::slice::from_ref(&line), &[], &[], None);
+        let row = Row {
+            at: line.words[0].from,
+            pieces: line.words.into_iter().map(Piece::Said).collect(),
+            marks: BTreeSet::new(),
+        };
+        let shortened = shorten(&[row], 8, None).unwrap();
+        for rows in [laid, shortened] {
+            assert!(rows.len() > 1);
+            assert_eq!(rows.iter().map(Row::text).collect::<String>(), source);
+            assert!(rows.iter().any(|row| row.text().contains("兩條")));
+        }
     }
 
     #[test]

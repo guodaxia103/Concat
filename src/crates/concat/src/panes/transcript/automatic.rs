@@ -447,14 +447,16 @@ mod tests {
         let sequence = doc_view::showing(b.doc()).unwrap();
         let clips = transcript::clips(b.doc(), sequence);
         let id = clips[0].0.to_string();
-        let mut pane = TranscriptPane::default();
-        pane.automatic = Some(Placement {
-            sequence,
-            clips,
-            state: PlacementState::Recognizing,
-            script: None,
-        });
-        pane.work = Work::Recalling;
+        let mut pane = TranscriptPane {
+            automatic: Some(Placement {
+                sequence,
+                clips,
+                state: PlacementState::Recognizing,
+                script: None,
+            }),
+            work: Work::Recalling,
+            ..Default::default()
+        };
         assert!(!pane.recognizing_drop());
         assert!(pane.reviewing_clip(&id));
         assert!(!pane.reviewing_clip("other"));

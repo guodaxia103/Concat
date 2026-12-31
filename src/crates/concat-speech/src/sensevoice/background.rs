@@ -256,6 +256,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_localized_syllable_above_a_flat_bed_vetoes_review() {
+        let mut frames = [[1.; 56]; 30];
+        assert!(!stable_bands(&frames[..13]));
+        assert!(stable_bands(&frames));
+        for frame in &mut frames[12..17] {
+            frame[9] = 9.;
+        }
+        assert!(!stable_bands(&frames));
+        assert!(!masked_pause_for_review(&[0.; 16000]));
+    }
+
+    #[test]
     fn a_gust_can_only_prompt_review_and_a_midband_voice_vetoes_it() {
         // Two low-pass stages with a changing gain to simulate wind.
         let (mut seed, mut lp, mut slow) = (734u32, 0., 0.);

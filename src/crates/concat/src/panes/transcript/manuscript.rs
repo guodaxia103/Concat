@@ -679,7 +679,7 @@ pub(super) mod tests {
             word.text = token.into();
         }
         let mut split = source.split(1).unwrap();
-        split[1].at = split[1].at + TickDur::from_millis(100).unwrap();
+        split[1].at += TickDur::from_millis(100).unwrap();
         split[1] = split[1].corrected("学").unwrap();
         let command = publish(&doc, seq, &split, &BTreeMap::new()).unwrap();
         let saved = reopen(&made(&doc, &command).unwrap().0);

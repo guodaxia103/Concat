@@ -58,7 +58,7 @@ pub(super) fn restart(
     if a[0] + len - 1 != last
         || b[0] + len - 1 != b[len - 1]
         || gap > 2.4
-        || (!hesitated && (gap > 0.85 || gap < 0.0))
+        || (!hesitated && !(0.0..=0.85).contains(&gap))
         || words[last]
             .text
             .ends_with(['。', '！', '？', '；', '!', '?', '.'])
