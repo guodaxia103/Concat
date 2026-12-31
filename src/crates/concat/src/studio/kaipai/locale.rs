@@ -100,3 +100,17 @@ pub(super) fn translate<'a>(lang: &str, key: &'a str) -> &'a str {
     };
     if lang.starts_with("zh") { zh } else { en }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::translate;
+
+    #[test]
+    fn shelf_labels_follow_the_window_language() {
+        for code in ["zh-Hans", "zh-CN", "zh-TW"] {
+            assert_eq!(translate(code, "kaipai.source"), "开拍");
+        }
+        assert_eq!(translate("de", "kaipai.source"), "KaiPai");
+        assert_eq!(translate("zh", "unknown"), "unknown");
+    }
+}

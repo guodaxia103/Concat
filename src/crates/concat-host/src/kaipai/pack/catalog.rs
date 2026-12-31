@@ -12,6 +12,10 @@ pub struct Profile {
     pub code: String,
     /// Display name.
     pub name: String,
+    /// Optional reference SEC from STYLES for an inferred composition.
+    pub reference_style: Option<String>,
+    /// Optional explicit RGB accent for an inferred composition.
+    pub accent_rgb: Option<[u8; 3]>,
     /// Observed STM anchors.
     pub roles: Vec<Role>,
     /// Text package ids by frequency.
@@ -155,12 +159,13 @@ impl Profile {
             })
     }
     pub(super) fn layout(&self) -> usize {
+        if let Some(reference) = self.reference_style.as_deref()
+            && let Some(index) = STYLES.iter().position(|style| style.0 == reference)
+        {
+            return index;
+        }
         if self.scenes == Some(0) {
             return 4;
-        }
-        let use_name = self.roles.is_empty() && self.effects.is_empty() && self.scenes.is_none();
-        if use_name && self.name.contains("双语") {
-            return 5;
         }
         if self.behind > 0 {
             return if self.behind <= 2 { 1 } else { 0 };
@@ -170,9 +175,7 @@ impl Profile {
         {
             return 3;
         }
-        if (use_name && self.name.contains("画中画"))
-            || self.effects.iter().any(|s| s == "613063572")
-        {
+        if self.effects.iter().any(|s| s == "613063572") {
             return 2;
         }
         if self.scenes.is_some() && self.behind == 0 {
@@ -184,11 +187,7 @@ impl Profile {
             };
         }
         if self.beats.len() >= 6 {
-            return if self.roles.len() > 1 || (use_name && self.name.contains("综艺")) {
-                1
-            } else {
-                0
-            };
+            return usize::from(self.roles.len() > 1);
         }
         if !self.effects.is_empty() || self.roles.iter().any(|r| r.count > 40) {
             return 0;
@@ -196,24 +195,8 @@ impl Profile {
         4
     }
     pub(super) fn accent(&self, palette: &Palette) -> Color {
-        for (keyword, rgb) in [
-            ("粉", 0xff99ce),
-            ("紫", 0xd5adff),
-            ("橙", 0xffad42),
-            ("红", 0xff535b),
-            ("绿", 0x68ef9c),
-            ("蓝", 0x6fcaff),
-            ("金", 0xffda80),
-            ("黄", 0xffed58),
-            ("棕", 0xf3b98c),
-            ("元气卡通", 0xffca36),
-            ("多色", 0xff85a6),
-            ("城市", 0xff7739),
-            ("简约ins", 0xf6ecd9),
-        ] {
-            if self.roles.is_empty() && self.name.contains(keyword) {
-                return Color::rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
-            }
+        if let Some([r, g, b]) = self.accent_rgb {
+            return Color::rgb(r, g, b);
         }
         self.presets(palette)
             .into_iter()

@@ -24,6 +24,8 @@ fn test_asset(group: &'static str, parts: Vec<Part>) -> Asset {
         package_id: None,
         group,
         name: String::new(),
+        name_key: "",
+        detail_key: "",
         detail: String::new(),
         action: Action::Layers(parts),
     }
@@ -75,7 +77,7 @@ fn installed_assets_round_trip() {
                 a.group == "dress" && (a.name == row.name || a.detail.ends_with(&row.code))
             }) {
                 available += 1;
-                inferred += usize::from(asset.detail.starts_with(&asset_text("kaipai.inferred")));
+                inferred += usize::from(asset.detail_key == "kaipai.inferred");
             } else {
                 println!("preview only: {}", row.code);
             }
@@ -267,13 +269,21 @@ fn every_local_poster_builds_a_reusable_editable_version() {
 #[test]
 fn poster_categories_prefer_catalogue_data_and_keep_favorites_separate() {
     let row: gallery::Row = serde_json::from_str(
-        r#"{"code":"SEC0002","name":"极简绿","categories":["收藏","视频日记","全部"]}"#,
+        r#"{"code":"SEC0002","name":"极简绿","categories":["收藏","视频日记","全部"," 视频日记 "],"category_ranks":{"旧标签":0}}"#,
     )
     .unwrap();
     assert_eq!(gallery::categories(&row), ["视频日记"]);
-    let row: gallery::Row =
-        serde_json::from_str(r#"{"code":"SEC0005","name":"可换色·双语"}"#).unwrap();
-    assert_eq!(gallery::categories(&row).len(), 2);
+    let row: gallery::Row = serde_json::from_str(
+        r#"{"code":"SEC0005","hot_rank":1,"category_ranks":{"Vlog":2,"收藏":1,"错误":-1}}"#,
+    )
+    .unwrap();
+    assert_eq!(gallery::categories(&row), ["热门", "Vlog"]);
+    let mut row: gallery::Row =
+        serde_json::from_str(r#"{"code":"SEC0006","name":"马年·可换色·双语·蓝金"}"#).unwrap();
+    let tags = gallery::categories(&row);
+    assert_eq!(tags, ["kaipai.inferred"]);
+    row.profile.name = "Translated".into();
+    assert_eq!(gallery::categories(&row), tags);
 }
 
 #[test]
@@ -402,6 +412,8 @@ fn preview_cache_shares_source_pixels_and_evicts_old_cards() {
             package_id: None,
             group: "cut",
             name: String::new(),
+            name_key: "",
+            detail_key: "",
             detail: String::new(),
             action: Action::Push,
         })

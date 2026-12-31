@@ -32,7 +32,10 @@ enum Action {
 struct Asset {
     package_id: Option<String>,
     group: &'static str,
+    // Translate only UI labels. File names and user-authored text stay literal.
+    name_key: &'static str,
     name: String,
+    detail_key: &'static str,
     detail: String,
     action: Action,
 }
@@ -94,6 +97,8 @@ fn pages(assets: &[Asset]) -> ModelRc<KpPage> {
                 cards.push(KpCard {
                     frames: poses(asset),
                     key: key as i32,
+                    name_key: asset.name_key.into(),
+                    detail_key: asset.detail_key.into(),
                     name: asset.name.as_str().into(),
                     detail: asset.detail.as_str().into(),
                     enabled: !matches!(asset.action, Action::Cover),
@@ -104,7 +109,7 @@ fn pages(assets: &[Asset]) -> ModelRc<KpPage> {
             if !cards.is_empty() {
                 sections.push(KpSection {
                     kind: group.into(),
-                    label: asset_text(&format!("kaipai.{group}")).into(),
+                    label_key: format!("kaipai.{group}").into(),
                     cards: ModelRc::new(VecModel::from(cards)),
                 });
             }

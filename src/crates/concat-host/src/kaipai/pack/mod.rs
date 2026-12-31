@@ -264,8 +264,16 @@ impl Recipe {
             }
             next = end;
         }
-        next == Tick::ZERO + clip.len.dur()
+        covers_take(next, clip.len)
     }
+}
+
+// Imported timeline endpoints have millisecond resolution, while the probed
+// file can end between milliseconds. Only the last endpoint can be truncated.
+fn covers_take(end: Tick, length: concat_doc::TickLen) -> bool {
+    let ticks = length.get();
+    let per_ms = concat_doc::TICKS_PER_SECOND / 1000;
+    end.get() == ticks || (end > Tick::ZERO && end.get() == ticks - ticks % per_ms)
 }
 
 fn readable(path: &Path) -> bool {
@@ -440,7 +448,7 @@ fn copy_layers(
     let limits = template.map(audio_limits).unwrap_or_default();
     let mut ids = BTreeMap::new();
     for (id, item) in rows(doc, from) {
-        if !limits.get(&id).is_some_and(|&end| item.start >= end) {
+        if limits.get(&id).is_none_or(|&end| item.start < end) {
             ids.insert(id, draft.mint()?);
         }
     }

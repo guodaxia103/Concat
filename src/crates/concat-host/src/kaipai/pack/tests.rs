@@ -209,9 +209,29 @@ fn a_busy_template_is_not_implicitly_bilingual() {
         beats: vec![[100, 500]; 8],
         ..Default::default()
     };
-    assert_ne!(p.layout(), 5);
-    p.name = "高级红·双语".into();
+    let layout = p.layout();
+    let palette = Palette::default();
+    let accent = p.accent(&palette);
+    assert_ne!(layout, 5);
+    p.name = "高级红·双语·画中画·综艺".into();
+    assert_eq!(p.layout(), layout);
+    assert_eq!(p.accent(&palette), accent);
+    p.reference_style = Some("../SEC0054".into());
+    assert_eq!(p.layout(), layout);
+}
+
+#[test]
+fn inventory_can_override_inferred_layout_and_colour_independently_of_names() {
+    let mut p: Profile = serde_json::from_str(
+        r#"{"name":"高级红·双语","reference_style":"SEC0054","accent_rgb":[10,120,30]}"#,
+    )
+    .unwrap();
+    let palette = Palette::default();
     assert_eq!(p.layout(), 5);
+    assert_eq!(p.accent(&palette), Color::rgb(10, 120, 30));
+    p.name = "Translated".into();
+    assert_eq!(p.layout(), 5);
+    assert_eq!(p.accent(&palette), Color::rgb(10, 120, 30));
 }
 #[test]
 fn invalid_codes_are_not_paths() {
@@ -382,6 +402,17 @@ fn publish(data: &Value, dir: &Path, style: usize) -> Document<Model> {
 
 fn prepare(doc: &Document<Model>, root: &Path, style: usize) -> Plan {
     plan(doc, root, Some(style), &HashSet::new()).unwrap()
+}
+
+#[test]
+fn only_the_last_fractional_millisecond_can_be_absent() {
+    let ms = concat_doc::TICKS_PER_SECOND / 1000;
+    let len = concat_doc::TickLen::new(3 * ms + ms / 2).unwrap();
+    assert!(covers_take(Tick::new(len.get()), len));
+    assert!(covers_take(Tick::new(3 * ms), len));
+    for t in [2 * ms, 3 * ms - 1, 3 * ms + 1, len.get() + 1] {
+        assert!(!covers_take(Tick::new(t), len));
+    }
 }
 
 #[test]
@@ -807,7 +838,10 @@ fn trim_pack_extend_and_reopen_restores_hidden_words_on_new_lanes() {
         (lane, hidden.start, hidden.len)
     );
     assert_eq!(restored.heard.unwrap().clip, copied);
-    assert_eq!(reopened.items.get(clip).unwrap().unheard, [hidden.clone()]);
+    assert_eq!(
+        reopened.items.get(clip).unwrap().unheard,
+        std::slice::from_ref(hidden)
+    );
 }
 
 #[test]

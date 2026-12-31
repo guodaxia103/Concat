@@ -98,25 +98,25 @@ impl Index {
         if kind == "motion" && !animated {
             return;
         }
-        let detail = if animated || kind == "sticker" {
-            asset_text("kaipai.motion")
+        let detail_key = if kind == "effect" {
+            "kaipai.approx"
+        } else if animated || kind == "sticker" {
+            "kaipai.motion"
         } else {
-            asset_text("kaipai.static")
+            "kaipai.static"
         };
         let title = doc_view::title(&first.item);
-        let name = match kind {
-            "font" => title.map(|v| v.font_family.clone()).unwrap_or_default(),
-            "sticker" => asset_text("kaipai.rays"),
-            "effect" => first.item.name.clone(),
-            "motion" => asset_text("kaipai.motion"),
-            _ => title
-                .map(|v| v.content.replace('\n', " "))
-                .unwrap_or_default(),
-        };
-        let detail = if kind == "effect" {
-            asset_text("kaipai.approx")
-        } else {
-            detail
+        let (name_key, name) = match kind {
+            "font" => ("", title.map(|v| v.font_family.clone()).unwrap_or_default()),
+            "sticker" => ("kaipai.rays", String::new()),
+            "effect" => ("", first.item.name.clone()),
+            "motion" => ("kaipai.motion", String::new()),
+            _ => (
+                "",
+                title
+                    .map(|v| v.content.replace('\n', " "))
+                    .unwrap_or_default(),
+            ),
         };
         let action = Action::Layers(items);
         let key = if kind == "caption" { "text" } else { kind };
@@ -126,7 +126,9 @@ impl Index {
                 package_id: Some(id.into()),
                 group: kind,
                 name,
-                detail: format!("{detail} · {id}"),
+                name_key,
+                detail_key,
+                detail: id.into(),
                 action,
             },
         );
@@ -237,6 +239,8 @@ impl Index {
                     package_id: None,
                     group: "dress",
                     name: name.clone(),
+                    name_key: "",
+                    detail_key: "",
                     detail: format!("{layout} · {variant}"),
                     action: Action::Layers(caption.clone()),
                 },
@@ -249,6 +253,8 @@ impl Index {
                 package_id: None,
                 group: "template",
                 name,
+                name_key: "",
+                detail_key: "",
                 detail: format!("{layout} · {variant}"),
                 action: Action::Layers(heading),
             },
@@ -286,6 +292,8 @@ impl Index {
                 package_id: None,
                 group: "dress",
                 name,
+                name_key: "",
+                detail_key: "",
                 detail: format!("{} · {}", s.layout, s.variant),
                 action: Action::Layers(sample),
             });
@@ -317,7 +325,9 @@ impl Index {
                         package_id: Some(source),
                         group: "dress",
                         name: row.name.clone(),
-                        detail: format!("{} · {code}", asset_text("kaipai.inferred")),
+                        name_key: "",
+                        detail_key: "kaipai.inferred",
+                        detail: code.clone(),
                         action: Action::Layers(parts),
                     },
                 );
@@ -341,7 +351,9 @@ impl Index {
                         package_id: None,
                         group: "cover",
                         name: name.clone(),
-                        detail: format!("{} · {id}", asset_text("kaipai.only")),
+                        name_key: "",
+                        detail_key: "kaipai.only",
+                        detail: id.clone(),
                         action: Action::Cover,
                     },
                 );
@@ -418,12 +430,36 @@ impl Painter {
                 return Some(pixels(image));
             }
         }
-        matches!(asset.group, "cut" | "effect").then(|| pixels(diagram(&asset.action)))
+        Diagram::for_asset(asset).map(|kind| pixels(diagram(kind)))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Diagram {
+    Push,
+    ZoomOut,
+    Inset,
+    BottomShade,
+    Focus,
+}
+
+impl Diagram {
+    fn for_asset(asset: &Asset) -> Option<Self> {
+        // The host sampler emits these scene IDs in kpfTimelineDraft v2
+        // (timeline v3). Layer labels are editable and may be translated.
+        match (&asset.action, asset.group, asset.package_id.as_deref()) {
+            (Action::Push, "cut", _) => Some(Self::Push),
+            (Action::Camera(false), "effect", _) => Some(Self::ZoomOut),
+            (Action::Camera(true), "effect", _) => Some(Self::Inset),
+            (Action::Layers(_), "effect", Some("604049527")) => Some(Self::BottomShade),
+            (Action::Layers(_), "effect", Some("604000528" | "604000627")) => Some(Self::Focus),
+            _ => None,
+        }
     }
 }
 
 // Compact diagrams of the mapped motion or matte. These are not vendor covers.
-fn diagram(action: &Action) -> image::RgbaImage {
+fn diagram(kind: Diagram) -> image::RgbaImage {
     let mut pixels = image::RgbaImage::new(240, 136);
     for (x, y, px) in pixels.enumerate_pixels_mut() {
         let (x, y) = (x as f32 / 240., y as f32 / 136.);
@@ -434,8 +470,8 @@ fn diagram(action: &Action) -> image::RgbaImage {
         } else {
             sky
         };
-        let gain = match action {
-            Action::Push => {
+        let gain = match kind {
+            Diagram::Push => {
                 if x > 0.53 {
                     rgb = [217., 160., 111.]
                 }
@@ -444,16 +480,20 @@ fn diagram(action: &Action) -> image::RgbaImage {
                 }
                 1.
             }
-            Action::Camera(small) => {
-                let (c, r) = if *small { (0.75, 0.14) } else { (0.5, 0.40) };
+            Diagram::ZoomOut | Diagram::Inset => {
+                let (c, r) = if kind == Diagram::Inset {
+                    (0.75, 0.14)
+                } else {
+                    (0.5, 0.40)
+                };
                 if (x - 0.5).abs() > r || (y - c).abs() > r {
                     0.22
                 } else {
                     1.
                 }
             }
-            Action::Layers(parts) if parts[0].item.name.contains("压暗") => 1. - 0.9 * y.powi(3),
-            _ => {
+            Diagram::BottomShade => 1. - 0.9 * y.powi(3),
+            Diagram::Focus => {
                 if (x - 0.5).powi(2) * 3. + (y - 0.48).powi(2) > 0.12 {
                     0.28
                 } else {
@@ -470,6 +510,20 @@ fn diagram(action: &Action) -> image::RgbaImage {
     }
     pixels
 }
+
+// Local package shelf mappings as of 703d5a46. These are user-invoked
+// approximations, independent of draft import (603000300 imports as a hard cut).
+// The camera presets edit the selected clip's transform, not the canvas.
+const SHELF_ACTIONS: [(&str, &str, &str, Action); 3] = [
+    ("603000300", "kaipai.push", "cut", Action::Push),
+    (
+        "604000600",
+        "kaipai.shrink",
+        "effect",
+        Action::Camera(false),
+    ),
+    ("604083079", "kaipai.window", "effect", Action::Camera(true)),
+];
 
 pub(super) fn scan(rows: &[Arc<gallery::Row>]) -> Result<Vec<Asset>, String> {
     let data = library::scan()?;
@@ -509,24 +563,24 @@ pub(super) fn scan(rows: &[Arc<gallery::Row>]) -> Result<Vec<Asset>, String> {
                 package_id: None,
                 group: "audio",
                 name,
-                detail: format!("{} · {id}", asset_text("kaipai.play")),
+                name_key: "",
+                detail_key: "kaipai.play",
+                detail: id,
                 action: Action::Audio(path),
             },
         );
     }
-    for (id, key, group, action) in [
-        ("603000300", "push", "cut", Action::Push),
-        ("604000600", "shrink", "effect", Action::Camera(false)),
-        ("604083079", "window", "effect", Action::Camera(true)),
-    ] {
+    for (id, key, group, action) in SHELF_ACTIONS {
         if data.packages.iter().any(|p| p == id) {
             index.assets.insert(
                 format!("{group}:{id}"),
                 Asset {
-                    package_id: None,
+                    package_id: Some(id.into()),
                     group,
-                    name: asset_text(&format!("kaipai.{key}")),
-                    detail: format!("{} · {id}", asset_text("kaipai.approx")),
+                    name: String::new(),
+                    name_key: key,
+                    detail_key: "kaipai.approx",
+                    detail: id.to_string(),
                     action,
                 },
             );
@@ -536,4 +590,49 @@ pub(super) fn scan(rows: &[Arc<gallery::Row>]) -> Result<Vec<Asset>, String> {
         index.projects(&path.join("Concat"), rows);
     }
     Ok(index.assets.into_values().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagrams_follow_shelf_actions_and_sample_ids_not_labels() {
+        for (id, _, group, action) in SHELF_ACTIONS {
+            let expected = match id {
+                "603000300" => Diagram::Push,
+                "604000600" => Diagram::ZoomOut,
+                "604083079" => Diagram::Inset,
+                _ => panic!("unverified shelf action {id}"),
+            };
+            let asset = Asset {
+                package_id: Some(id.into()),
+                name: "Translated".into(),
+                name_key: "",
+                detail_key: "",
+                detail: String::new(),
+                group,
+                action,
+            };
+            assert_eq!(Diagram::for_asset(&asset), Some(expected));
+        }
+        let mut asset = Asset {
+            package_id: None,
+            name: "压暗".into(),
+            name_key: "",
+            detail_key: "",
+            detail: String::new(),
+            group: "effect",
+            action: Action::Layers(Vec::new()),
+        };
+        for (id, expected) in [
+            ("604049527", Some(Diagram::BottomShade)),
+            ("604000528", Some(Diagram::Focus)),
+            ("604000627", Some(Diagram::Focus)),
+            ("unknown", None),
+        ] {
+            asset.package_id = Some(id.into());
+            assert_eq!(Diagram::for_asset(&asset), expected);
+        }
+    }
 }

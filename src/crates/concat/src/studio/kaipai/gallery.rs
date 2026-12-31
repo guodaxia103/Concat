@@ -26,6 +26,23 @@ impl std::ops::Deref for Row {
         &self.profile
     }
 }
+
+impl Row {
+    fn rank(&self, tag: &str) -> i32 {
+        if let Some(&rank) = self.category_ranks.get(tag)
+            && rank >= 0
+        {
+            return rank;
+        }
+        if tag == "热门"
+            && let Some(rank) = self.hot_rank.and_then(|i| i32::try_from(i).ok())
+        {
+            return rank;
+        }
+        i32::MAX
+    }
+}
+
 // The desktop template strip, excluding the cross-library Favorites shelf.
 const ORDER: [&str; 18] = [
     "热门",
@@ -49,41 +66,37 @@ const ORDER: [&str; 18] = [
 ];
 
 pub(super) fn categories(row: &Row) -> Vec<String> {
-    let mut tags: Vec<String> = row
-        .categories
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| {
-            !s.is_empty()
-                && s.chars().count() <= 24
-                && !matches!(*s, "全部" | "收藏" | "我的" | "更多" | "网感模板")
-        })
-        .take(24)
-        .map(str::to_owned)
-        .collect();
-    if !tags.is_empty() {
-        return tags;
+    fn valid(s: &str) -> bool {
+        !s.is_empty()
+            && s.chars().count() <= 24
+            && !matches!(s, "全部" | "收藏" | "我的" | "更多" | "网感模板")
     }
-    // A name can indicate a colour or format, never membership or recency.
-    for (key, terms) in [
-        ("双语", &["双语"][..]),
-        ("随心换色", &["可换色"][..]),
-        ("AI画中画", &["画中画"][..]),
-        ("Vlog", &["Vlog", "vlog"][..]),
-        ("节日", &["新年", "马年", "祝福"][..]),
-        ("亮黄", &["黄"][..]),
-        ("蓝色", &["蓝"][..]),
-        ("暖橙", &["橙"][..]),
-        ("赤红", &["红"][..]),
-        ("森绿", &["绿"][..]),
-        ("粉紫", &["粉", "紫"][..]),
-        ("金棕", &["金", "棕"][..]),
-        ("黑白", &["黑", "白"][..]),
-        ("彩色", &["彩", "多色", "撞色"][..]),
-    ] {
-        if terms.iter().any(|part| row.name.contains(part)) {
-            tags.push(key.to_owned());
+    let mut tags: Vec<String> = Vec::new();
+    for tag in row.categories.iter().map(|s| s.trim()).filter(|s| valid(s)) {
+        if !tags.iter().any(|t| t == tag) {
+            tags.push(tag.to_owned());
+            if tags.len() == 24 {
+                break;
+            }
         }
+    }
+    // Explicit inventory categories also let the user correct old estimates.
+    // Older inventories may have section ranks without the category list.
+    if tags.is_empty() {
+        for (tag, rank) in &row.category_ranks {
+            if *rank >= 0 && valid(tag) && tag.trim() == tag {
+                tags.push(tag.clone());
+            }
+        }
+        tags.sort();
+        if row.hot_rank.is_some() {
+            tags.retain(|tag| tag != "热门");
+            tags.insert(0, "热门".into());
+        }
+        tags.truncate(24);
+    }
+    if tags.is_empty() {
+        tags.push("kaipai.inferred".to_owned());
     }
     tags
 }
@@ -292,9 +305,7 @@ pub(super) fn load(weak: slint::Weak<App>, profiles: Profiles, mut rows: Vec<Arc
                 catalog.push(r.clone());
                 KpPoster {
                     ranks: ModelRc::new(VecModel::from(
-                        tags.iter()
-                            .map(|tag| r.category_ranks.get(tag).copied().unwrap_or(i32::MAX))
-                            .collect::<Vec<_>>(),
+                        tags.iter().map(|tag| r.rank(tag)).collect::<Vec<_>>(),
                     )),
                     categories: strings(tags),
                     native: Default::default(),
