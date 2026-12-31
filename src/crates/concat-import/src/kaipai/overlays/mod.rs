@@ -23,18 +23,40 @@ pub(super) fn read(
     canvas::read(frame, doc, entries, audit, asset)?;
     foreground(doc, entries, audit)?;
     canvas::motion(t, entries, audit)?;
-    shake::apply(entries, audit)?;
     scenes::read(t, frame, doc, entries, audit, asset, local)?;
     stickers(t, frame, doc, entries, audit, asset)?;
-    text_accents(t, frame, doc, entries, audit, asset)
+    text_accents(frame, doc, entries, audit, asset)
 }
 
 fn transitions(entries: &mut [Placement], audit: &mut Audit) -> Result<(), String> {
-    let mut previous: Option<(usize, i64, i64)> = None;
-    for p in entries.iter_mut().filter(|p| p.group == Group::Video) {
-        if let Some((index, start, end)) = previous {
-            let rec = &mut audit.records[index];
-            if rec["transitionRef"] == "603000300" && end == p.start {
+    // media::read emits the clips in time order. Do not guess a lane if
+    // either shot participates in an overlap.
+    let mut videos: Vec<_> = entries
+        .iter_mut()
+        .filter(|p| p.group == Group::Video)
+        .collect();
+    let mut furthest = 0;
+    let mut ambiguous = BTreeSet::new();
+    for (i, p) in videos.iter().enumerate() {
+        if p.start < furthest || videos.get(i + 1).is_some_and(|next| next.start < p.end) {
+            ambiguous.insert(p.record);
+        }
+        furthest = furthest.max(p.end);
+    }
+    for i in 0..videos.len() {
+        let (before, after) = videos.split_at_mut(i + 1);
+        let a = &mut *before[i];
+        let rec = &mut audit.records[a.record];
+        if rec["transitionRef"].is_null() {
+            continue;
+        }
+        let end = a.end;
+        let fallback = match after.first_mut() {
+            _ if ambiguous.contains(&a.record) => "overlapping-shots",
+            None => "no-next-shot",
+            Some(p) if ambiguous.contains(&p.record) => "overlapping-shots",
+            Some(p) if end != p.start => "gap",
+            Some(_) if rec["transitionCapability"]["handler"] == "concat.transition.hard-cut" => {
                 // KaiPai's 603000300 package is a FilterMix shader transition
                 // ("左右切换"), not the same operation as Concat's native push.
                 // Mapping it to push produced a one-second pre-cut blur/slide
@@ -49,27 +71,44 @@ fn transitions(entries: &mut [Placement], audit: &mut Audit) -> Result<(), Strin
                     "reason":"KaiPai FilterMix transition has no equivalent native push semantics"
                 });
                 audit.warn("603000300 FilterMix transition kept as an editable hard cut");
-            } else if rec["transitionRef"] == "603000001"
-                && end == p.start
-                && let Some(ms_in) = int(&rec["transitionDurationMs"]).filter(|d| *d > 0)
+                continue;
+            }
+            Some(p)
+                if rec["transitionCapability"]["handler"] == "concat.transition.push"
+                    && int(&rec["transitionDurationMs"]).is_some_and(|d| d > 0) =>
             {
-                let duration = ms_in.min(end - start).min(p.end - p.start);
+                let duration = int(&rec["transitionDurationMs"])
+                    .unwrap_or_default()
+                    .min(end - a.start)
+                    .min(p.end - p.start);
                 p.look.cut_in = TickLen::new(ms(duration)?);
                 let inferred = rec["transitionInferred"] == true;
                 rec["transition"] = json!({
                     "package":"concat.push",
                     "durationMs":duration,
                     "atMs":end,
-                    "direction": if rec["transitionRef"] == "603000001" { "left" } else { "default" },
+                    "direction": "left",
                     "inferred":inferred,
                     "approximate":true
                 });
                 if inferred {
                     audit.warn("Left/right transition inferred from reference and duration; using native push");
                 }
+                continue;
             }
-        }
-        previous = Some((p.record, p.start, p.end));
+            Some(p) if rec["transitionCapability"]["handler"] == "concat.transition.blur-shake" => {
+                if shake::apply(a, p, rec) {
+                    continue;
+                }
+                "short-shot"
+            }
+            _ if rec["transitionCapability"]["handler"] == "concat.transition.push" => {
+                "invalid-duration"
+            }
+            _ => "unsupported-transition",
+        };
+        rec["transition"] = json!({"package":"concat.hard-cut","atMs":end,"durationMs":0,"fallback":"hard-cut","reason":fallback});
+        audit.warn("Unmatched transition reference kept as a hard cut");
     }
     Ok(())
 }
@@ -172,12 +211,6 @@ fn foreground(
     Ok(())
 }
 
-fn still(doc: &mut Document<Model>, media: Media) -> Result<MediaId, String> {
-    command(doc, Command::AddMedia { media })?
-        .and_then(|id| id.typed())
-        .ok_or("No overlay media ID".into())
-}
-
 // The installed 160 package has 24 frames at 24 fps. Each pose is held
 // for six frames and the second half repeats the first.
 fn stickers(
@@ -201,8 +234,8 @@ fn stickers(
             continue;
         }
         let rec = audit.record(b, "sticker", "not-rendered")?;
-        audit.records[rec]["material"] = b["materialID"].clone();
-        if int(&b["materialID"]) != Some(RAYS as i64) {
+        audit.records[rec]["material"] = material(b).clone();
+        if int(material(b)) != Some(RAYS as i64) {
             audit.warn("Unsupported sticker");
             continue;
         }
@@ -212,12 +245,13 @@ fn stickers(
             let b = asset(RAYS, "ar/res/arp/160/160_00006.png")?;
             frames = Some(match (a, b) {
                 (Some(a), Some(b)) if a.kind == MediaKind::Image && b.kind == MediaKind::Image => {
-                    Some([still(doc, a)?, still(doc, b)?])
+                    Some([audit.register_media(doc, a)?, audit.register_media(doc, b)?])
                 }
                 _ => None,
             });
         }
         let Some(Some(ids)) = frames else {
+            audit.records[rec]["reason"] = json!("missing-local-frames");
             audit.warn("Missing local sticker frames");
             continue;
         };
@@ -256,7 +290,6 @@ fn stickers(
 // a separate local PNG sequence. Keep the underline as an ordinary image item
 // so it survives project edits and stays below the title and captions.
 fn text_accents(
-    t: &Value,
     frame: &Frame,
     doc: &mut Document<Model>,
     entries: &mut Vec<Placement>,
@@ -265,57 +298,84 @@ fn text_accents(
 ) -> Result<(), String> {
     const PACKAGE: u64 = 605126314;
     const UNDERLINE: &str = "ar/res/arp/mcpResource-22/seqFrame_00023.png";
-    let Some(media) = asset(PACKAGE, UNDERLINE)? else {
-        return Ok(());
-    };
-    if media.kind != MediaKind::Image || media.size.is_none() {
-        audit.warn("KaiPai label underline is not a usable local image");
-        return Ok(());
-    }
-    let image = still(doc, media)?;
-    let aspect = frame.width.get() as f64 / frame.height.get() as f64;
-    let fitted_width = (frame.width.get() as f64)
-        .min(frame.height.get() as f64 * 500. / 204.)
-        .max(1.);
-    let scale = (frame.width.get() as f64 * 0.30 / fitted_width).clamp(0.08, 0.8);
-    for b in list(t, "bubbles")? {
-        if b["clipEnabled"] == false
-            || b["isBubbleShow"] == false
-            || int(&b["type"]) != Some(5)
-            || int(&b["materialID"]) != Some(PACKAGE as i64)
+    let mut fetched = None;
+    let mut accents = Vec::new();
+    let mut previous = None;
+    for p in entries.iter() {
+        let Content::Title(title) = &p.content else {
+            continue;
+        };
+        let r = &audit.records[p.record];
+        if previous == Some(p.record)
+            || r["kind"] != "label"
+            || int(&r["material"]) != Some(PACKAGE as i64)
         {
             continue;
         }
-        let text = list(&b["bubbleFormula"], "textPieceFormulas")?
-            .iter()
-            .filter_map(|p| p["text"].as_str())
-            .collect::<String>();
-        if text != "文字快剪" {
-            continue;
-        }
-        let (start, end) = span(b)?;
-        let z = &b["bubbleFormula"];
-        audit.budget.item()?;
-        let rec = audit.record(b, "text-accent", "editable-image")?;
+        // This package has one decoration, anchored to the first visible line.
+        previous = Some(p.record);
+        let rec = audit.derived(p.record, p.start, p.end, "text-accent", "not-rendered")?;
         audit.records[rec]["material"] = json!(PACKAGE);
         audit.records[rec]["asset"] = json!(UNDERLINE);
+        audit.records[rec]["capability"] = audit.capability(PACKAGE);
+        if fetched.is_none() {
+            fetched = Some(match asset(PACKAGE, UNDERLINE)? {
+                Some(media) if media.kind == MediaKind::Image && media.size.is_some() => {
+                    Some(audit.register_media(doc, media)?)
+                }
+                _ => None,
+            });
+        }
+        let Some(Some(image)) = fetched else {
+            audit.records[rec]["reason"] = json!("missing-or-invalid-underline");
+            audit.warn("Missing or invalid local label underline");
+            continue;
+        };
+        let size = doc
+            .media
+            .get(image)
+            .and_then(|m| m.size)
+            .ok_or("Missing underline dimensions")?;
+        let aspect = frame.width.get() as f64 / frame.height.get() as f64;
+        let ratio = size.width.get() as f64 / size.height.get() as f64;
+        let units = text::width_units(&title.content, title.tracking / title.font_size);
+        let scale = (units * title.font_size / ratio.min(aspect)).clamp(0.001, 10.);
+        let source = &p.look.picture;
+        audit.budget.item()?;
+        audit.budget.keys(
+            source.offset_x.keys.len()
+                + source.offset_y.keys.len()
+                + source.scale.keys.len()
+                + source.opacity.keys.len(),
+        )?;
         let mut look = Look {
             label: Some("开拍下划线".into()),
+            picture: source.clone(),
             ..Default::default()
         };
-        look.picture.offset_x.value = num(&z["relativeCenterX"], 0.5) - 0.5 + 0.06 * aspect.min(1.);
-        look.picture.offset_y.value = num(&z["relativeCenterY"], 0.5) - 0.5 + 0.005;
-        look.picture.scale.value = scale;
-        look.picture.opacity.value = num(&z["alpha"], 1.).clamp(0., 1.);
-        entries.push(Placement {
+        let pic = &mut look.picture;
+        let dy = title.font_size * 0.5;
+        pic.offset_y.value += dy;
+        for key in &mut pic.offset_y.keys {
+            key.value += dy;
+        }
+        pic.scale.value *= scale;
+        for key in &mut pic.scale.keys {
+            key.value *= scale;
+        }
+        audit.records[rec]["status"] = json!("editable-image");
+        audit.records[rec]["fallback"] = json!("representative-frame");
+        audit.warn("Label underline uses a representative frame and estimated text width");
+        accents.push(Placement {
             record: rec,
             group: Group::Sticker,
-            layer: int(&b["layerIndex"]).unwrap_or(0),
-            start,
-            end,
+            layer: p.layer,
+            start: p.start,
+            end: p.end,
             content: Content::Media(MediaCut::whole(image)),
             look,
         });
     }
+    entries.extend(accents);
     Ok(())
 }

@@ -364,6 +364,10 @@ fn canvas_chooses_orientation_and_camera_motion_crosses_the_cut() {
     )
     .unwrap();
     assert_eq!(probes, 1);
+    let canvas = &result.report["objects"][2];
+    assert_eq!(canvas["capability"]["known"], false);
+    assert_eq!(canvas["capability"]["packageId"], 613123456);
+    assert_eq!(canvas["texture"], "local-first-frame");
     assert_eq!(result.document.media.len(), 2);
     let mut boundary = vec![];
     for (_, i) in result.document.items.iter() {
@@ -663,4 +667,251 @@ fn consecutive_shakes_keep_adjacent_pushes_sound_and_one_caption() {
     }
     pushes.sort_unstable();
     assert_eq!(pushes, [1000, 4000]);
+}
+
+fn local_media(path: &str) -> Option<Media> {
+    Some(Media {
+        path: path.into(),
+        name: path.into(),
+        kind: if path.ends_with(".png") {
+            MediaKind::Image
+        } else {
+            MediaKind::Video
+        },
+        size: concat_doc::model::Size::new(1920, 1080),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn accents_follow_visible_label_layout_and_load_one_frame_on_demand() {
+    let mut v = fixture();
+    let label = json!({"type":5,"materialID":605126314,"startTime":0,"endTime":1000,
+        "needAutoAjustPosition":true,"animation":{"openingAnimation":{"materialId":610045832,"duration":200}},
+        "bubbleFormula":{"textPieceFormulas":[{"text":"不显示","isVisible":false},{"text":"自定义标题"}]}});
+    let mut hidden = label.clone();
+    hidden["bubbleFormula"]["textPieceFormulas"][1]["isVisible"] = json!(false);
+    v["timeline"]["bubbles"] = json!([hidden]);
+    let absent = plan_with_assets(
+        &v,
+        local_media,
+        |_| None,
+        |_, _| panic!("unexpected asset query"),
+    )
+    .unwrap();
+    assert_eq!(absent.report["mediaCount"], 1);
+    let mut another = label.clone();
+    another["materialID"] = json!(0);
+    another["materialId"] = json!("605126314");
+    another["bubbleFormula"]["textPieceFormulas"][1]["text"] = json!("不同文案");
+    v["timeline"]["bubbles"] = json!([label, another]);
+    let missing = plan(&v, |_| None).unwrap();
+    assert_eq!(
+        missing.report["objects"][4]["reason"],
+        "missing-or-invalid-underline"
+    );
+    let mut calls = 0;
+    let p = plan_with_assets(
+        &v,
+        local_media,
+        |_| None,
+        |id, path| {
+            assert_eq!(id, 605126314);
+            calls += 1;
+            Some(path.into())
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 1);
+    assert_eq!(p.report["mediaCount"], 2);
+    assert_eq!(p.report["objects"][2]["capability"]["known"], true);
+    assert_eq!(p.report["objects"][4]["fallback"], "representative-frame");
+    let accents: Vec<_> = p
+        .document
+        .items
+        .iter()
+        .filter(|(_, i)| i.name == "开拍下划线")
+        .collect();
+    assert_eq!(accents.len(), 2);
+    assert_ne!(
+        accents[0].1.picture.offset_y.value,
+        accents[1].1.picture.offset_y.value
+    );
+    for (_, i) in accents {
+        assert_eq!(i.picture.opacity.keys.len(), 2);
+        assert_eq!(i.picture.scale.keys.len(), 2);
+        assert_eq!(i.picture.offset_y.keys[1].value, i.picture.offset_y.value);
+    }
+}
+
+#[test]
+fn shared_media_limit_counts_only_new_resolved_paths() {
+    let mut v = fixture();
+    v["timeline"]["medias"][0]["edit"] =
+        json!({"canvasItem":{"canvasType":4,"material":{"materialID":613123456}}});
+    let run = |v: &Value, media, shared: bool| {
+        plan_with_budget(
+            v,
+            |path| Ok(local_media(path)),
+            |_| None,
+            |id, path| {
+                (id == 606010088160).then(|| {
+                    if shared {
+                        "same.png".into()
+                    } else {
+                        path.into()
+                    }
+                })
+            },
+            &mut (),
+            Budget {
+                media,
+                ..Default::default()
+            },
+        )
+    };
+    let missing = run(&v, 1, false).unwrap();
+    assert_eq!(missing.report["mediaCount"], 1);
+    assert_eq!(
+        missing.report["objects"][2]["reason"],
+        "missing-local-texture"
+    );
+    v["timeline"]["bubbles"] =
+        json!([{"type":2,"materialID":"606010088160","startTime":0,"endTime":500}]);
+    assert_eq!(run(&v, 2, true).unwrap().report["mediaCount"], 2);
+    assert_eq!(run(&v, 3, false).unwrap().report["mediaCount"], 3);
+    assert!(
+        run(&v, 2, false)
+            .err()
+            .unwrap()
+            .contains("media references")
+    );
+}
+
+#[test]
+fn camera_overlap_is_deterministic_across_order_cuts_and_foreground() {
+    for start in [6873, 7000] {
+        let mut v = fixture();
+        v["timeline"]["bubbles"] = json!([{"type":5,"startTime":6850,"endTime":7900,
+            "isBehindHuman":true,"bubbleFormula":{"textPieceFormulas":[{"text":"甲"}]}}]);
+        v["timeline"]["scenes"] = json!([
+            {"sceneId":604000562,"startTime":6873,"endTime":7873,"layerIndex":5},
+            {"sceneId":604000600,"startTime":start,"endTime":7873,"layerIndex":2}
+        ]);
+        for _ in 0..2 {
+            let p = plan(&v, local_media).unwrap();
+            let skipped = p.report["objects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["status"] == "suppressed-overlap")
+                .unwrap();
+            assert!(skipped["appliedTo"].is_null());
+            assert_eq!(skipped["material"], 604000600);
+            let mut samples = 0;
+            for (_, item) in p.document.items.iter() {
+                for key in &item.picture.scale.keys {
+                    if item.start.get() + key.at.get() == ms(7373).unwrap() {
+                        assert_eq!(key.value, 1.125);
+                        samples += 1;
+                    }
+                }
+            }
+            assert_eq!(samples, 4);
+            v["timeline"]["scenes"].as_array_mut().unwrap().reverse();
+        }
+    }
+}
+
+#[test]
+fn focus_copy_clips_camera_and_shake_keys_and_combines_opacity() {
+    for shake in [false, true] {
+        let mut v = fixture();
+        v["timeline"]["medias"][0]["layerAlpha"] = json!(0.5);
+        v["timeline"]["scenes"] = json!([{"sceneId":604000627,"startTime":7302,"endTime":7373}]);
+        if shake {
+            v["timeline"]["medias"][0]["transition"] = json!({"subCategoryIDString":603093539});
+        } else {
+            v["timeline"]["scenes"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"sceneId":604000562,"startTime":6873,"endTime":7873}));
+        }
+        let p = plan(&v, local_media).unwrap();
+        let copy = p
+            .document
+            .items
+            .iter()
+            .find(|(_, i)| !i.masks.is_empty())
+            .unwrap()
+            .1;
+        assert_source_window(copy, 7302, 7373);
+        assert_eq!(copy.picture.opacity.keys[1].value, 0.425);
+        assert_eq!(copy.picture.scale.keys.first().unwrap().at, Tick::ZERO);
+        assert_eq!(
+            copy.picture.scale.keys.last().unwrap().at.get(),
+            ms(71).unwrap()
+        );
+        if shake {
+            assert_eq!(copy.picture.offset_x.keys.last().unwrap().value, -0.108);
+            assert_eq!(copy.picture.rotation.keys.last().unwrap().value, -8.);
+        } else {
+            assert!(copy.picture.scale.keys[0].value > 1.);
+            assert_eq!(copy.picture.scale.keys.last().unwrap().value, 1.125);
+        }
+    }
+}
+
+#[test]
+fn transition_resolution_uses_time_and_reports_fallback_source() {
+    for (material, expected, inferred) in [
+        (0, "concat.push", true),
+        (603000300, "concat.hard-cut", false),
+        (603093539, "concat.gaussian-blur", false),
+    ] {
+        let mut v = fixture();
+        v["timeline"]["medias"][0]["transition"] = json!({"material":{"materialID":material},
+            "subCategoryIDString":"603000001","eatDuration":100});
+        v["timeline"]["medias"].as_array_mut().unwrap().reverse();
+        let p = plan(&v, |_| None).unwrap();
+        let r = &p.report["objects"][0];
+        assert_eq!(r["transitionInferred"], inferred);
+        assert_eq!(r["transitionCapability"]["known"], true);
+        assert_eq!(r["transition"]["package"], expected);
+        assert_eq!(p.report["objects"][1]["sourceInMs"], 7373);
+        assert_eq!(
+            p.document.items.iter().any(|(_, i)| i.cut_in.is_some()),
+            expected == "concat.push"
+        );
+    }
+    for (start, reason) in [(7000, "overlapping-shots"), (7500, "gap")] {
+        let mut v = fixture();
+        v["timeline"]["medias"][1]["startTime"] = json!(start);
+        v["timeline"]["medias"][0]["transition"] =
+            json!({"subCategoryIDString":603000001,"eatDuration":100});
+        let p = plan(&v, |_| None).unwrap();
+        assert_eq!(p.report["objects"][0]["transition"]["reason"], reason);
+        assert!(p.document.items.iter().all(|(_, i)| i.cut_in.is_none()));
+    }
+}
+
+#[test]
+fn focus_index_preserves_first_covering_shot_and_rejects_gaps() {
+    let mut v = fixture();
+    v["timeline"]["medias"] = json!([
+        {"startTime":0,"endTime":900,"resource":{"assetPath":"first.mp4"},"mediaClipStartTimeMs":100},
+        {"startTime":100,"endTime":500,"resource":{"assetPath":"nested.mp4"}},
+        {"startTime":400,"endTime":1200,"resource":{"assetPath":"long.mp4"},"mediaClipStartTimeMs":2000},
+        {"startTime":2000,"endTime":2300,"resource":{"assetPath":"last.mp4"}}
+    ]);
+    v["timeline"]["scenes"] = json!([
+        {"sceneId":604000627,"startTime":400,"endTime":500},
+        {"sceneId":604000627,"startTime":800,"endTime":1200},
+        {"sceneId":604000627,"startTime":1200,"endTime":1320}
+    ]);
+    let result = plan(&v, local_media).unwrap();
+    let records = &result.report["objects"];
+    assert_eq!(records[4]["sourceInMs"], 500);
+    assert_eq!(records[5]["sourceInMs"], 2400);
+    assert_eq!(records[6]["status"], "native-aperture");
 }

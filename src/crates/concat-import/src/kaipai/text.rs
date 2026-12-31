@@ -7,6 +7,7 @@ use concat_doc::model::{Color, TimedWord, Title};
 mod layout;
 mod motion;
 mod style;
+pub(super) use style::width_units;
 #[cfg(test)]
 mod tests;
 
@@ -106,8 +107,8 @@ pub(super) fn read(
     local: &mut dyn Resources,
 ) -> Result<(), String> {
     let all = list(t, "bubbles")?;
-    let mut children = BTreeSet::new();
-    let mut covered = BTreeSet::new();
+    let mut children = BTreeMap::new();
+    let mut covered = BTreeMap::<&str, Vec<(i64, i64)>>::new();
     for b in all {
         if int(&b["type"]) == Some(9)
             && visible(b)
@@ -115,10 +116,13 @@ pub(super) fn read(
                 p["isVisible"] != false && p["text"].as_str().is_some_and(|s| !s.trim().is_empty())
             })
         {
+            let interval = span(b)?;
             if let Some(id) = b["itemId"].as_str() {
-                children.insert(id);
+                children.insert(id, interval);
             }
-            covered.extend(list(b, "bubbleMapIDs")?.iter().filter_map(Value::as_str));
+            for parent in list(b, "bubbleMapIDs")?.iter().filter_map(Value::as_str) {
+                covered.entry(parent).or_default().push(interval);
+            }
         }
     }
     for b in all {
@@ -137,15 +141,48 @@ pub(super) fn read(
             audit.record(b, role, "disabled")?;
             continue;
         }
-        if kind == 4
-            && (b["itemId"].as_str().is_some_and(|id| covered.contains(id))
-                || list(b, "bubbleMapIDs")?
+        if kind == 4 {
+            let mut intervals = b["itemId"]
+                .as_str()
+                .and_then(|id| covered.get(id))
+                .cloned()
+                .unwrap_or_default();
+            intervals.extend(
+                list(b, "bubbleMapIDs")?
                     .iter()
                     .filter_map(Value::as_str)
-                    .any(|id| children.contains(id)))
-        {
-            audit.record(b, role, "parent-only")?;
-            continue;
+                    .filter_map(|id| children.get(id).copied()),
+            );
+            if !intervals.is_empty() {
+                let rec = audit.record(b, role, "parent-only")?;
+                // Keep the index-only interpretation until verified against a
+                // reference export. Do not fabricate text in possible gaps.
+                let coverage = if let Ok((a, b)) = span(b) {
+                    intervals.sort_unstable();
+                    let mut cursor = a;
+                    let mut overlap = false;
+                    for (start, end) in intervals {
+                        overlap |= end > a && start < b;
+                        if start <= cursor {
+                            cursor = cursor.max(end);
+                        }
+                    }
+                    if cursor >= b {
+                        "full"
+                    } else if overlap {
+                        "partial"
+                    } else {
+                        "disjoint"
+                    }
+                } else {
+                    "unknown"
+                };
+                audit.records[rec]["childCoverage"] = json!(coverage);
+                if coverage != "full" {
+                    audit.warn("Check parent sentence coverage against visible child captions");
+                }
+                continue;
+            }
         }
         let parts: Vec<_> = pieces(b)?
             .iter()
@@ -165,14 +202,14 @@ pub(super) fn read(
         let (start, end) = span(b)?;
         let z = &b["bubbleFormula"];
         let rec = audit.record(b, role, "editable-static")?;
-        audit.records[rec]["material"] = b["materialID"].clone();
+        audit.records[rec]["material"] = material(b).clone();
         audit.records[rec]["formula"] = b["subtitleFormula"]["formulaID"].clone();
         audit.records[rec]["behindHuman"] = json!(b["isBehindHuman"] == true);
         audit.records[rec]["autoPosition"] = json!(b["needAutoAjustPosition"] == true);
         audit.warn("Font metrics, glow and text motion are approximations.");
         audit.records[rec]["center"] = json!([z["relativeCenterX"], z["relativeCenterY"]]);
         audit.records[rec]["pieces"] = json!([]);
-        let lines = int(&b["materialID"])
+        let lines = int(material(b))
             .and_then(|id| u64::try_from(id).ok())
             .map(|id| local.lines(id))
             .unwrap_or_default();
@@ -188,7 +225,9 @@ pub(super) fn read(
                 &sf["subtitleASRs"][*idx]["sentence"]
             };
             let timed = words(sentence, text, start, end);
-            if timed.is_none() && kind == 9 {
+            let missing_timing =
+                timed.is_none() && (kind == 9 || sentence["showWordList"].is_array());
+            if missing_timing {
                 audit.warn("Some words lack matching timing. Kept static text.");
             }
             let mut look = Look::default();
@@ -202,17 +241,30 @@ pub(super) fn read(
                 font_family: family.to_owned(),
                 ..Title::default()
             };
+            style::highlights(p, &mut title, audit)?;
+            if p["isVertical"] == true {
+                style::vertical(&mut title);
+            }
+            let dropped_highlights = list(p, "highlightTexts")?
+                .len()
+                .saturating_sub(title.runs.len());
+            if dropped_highlights > 0 {
+                audit.warn("Unmatched, overlapping or whitespace-only highlight skipped");
+            }
             style::style(b, p, row, parts.len(), frame, &mut title, &mut look);
             style::package(b, p, *idx, frame, &lines, &mut title, &mut look);
             // Keep the measured bilingual baseline in the item geometry, not
             // as a viewport-only nudge.
             style::bilingual_baseline(b, row, parts.len(), &mut look);
-            style::highlights(p, &mut title, audit)?;
             let stages = motion::apply(b, p, &mut title, &mut look.picture, end - start, audit)?;
-            if stages.as_array().is_some_and(|a| !a.is_empty()) {
+            if stages
+                .as_array()
+                .is_some_and(|a| a.iter().any(|s| s["status"] == "applied"))
+            {
                 audit.records[rec]["status"] = json!("editable-animated");
             }
             audit.records[rec]["pieces"].as_array_mut().ok_or("Missing text report")?.push(json!({
+                "timingMismatch":missing_timing,"skippedHighlights":dropped_highlights,
                 "index":idx,"family":family,"size":title.font_size,"words":title.words.len(),"highlights":title.runs.len(),
                 "center":[look.picture.offset_x.value+0.5,look.picture.offset_y.value+0.5],"motion":stages
             }));

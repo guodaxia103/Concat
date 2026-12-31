@@ -8,13 +8,12 @@
 //! the audit trail and resolve to an explicit unsupported result instead of
 //! silently borrowing a different effect.
 
+#[cfg(test)]
 use serde_json::{Value, json};
 
 /// Evidence available for a capability mapping.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Evidence {
-    /// The result was compared against a reference render or package output.
-    Exact,
     /// The package was measured from a local draft or material package.
     Measured,
     /// The mapping is present in an installed material package.
@@ -28,7 +27,6 @@ pub enum Evidence {
 impl Evidence {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Exact => "exact",
             Self::Measured => "measured",
             Self::Package => "package",
             Self::Inferred => "inferred",
@@ -40,8 +38,6 @@ impl Evidence {
 /// Fidelity that a Concat translation can promise for a capability.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Fidelity {
-    /// A native implementation with validated output parity.
-    Exact,
     /// A native Concat effect that preserves the intent, with known visual
     /// differences from the original package.
     NativeApprox,
@@ -54,7 +50,6 @@ pub enum Fidelity {
 impl Fidelity {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Exact => "exact",
             Self::NativeApprox => "native-approx",
             Self::StaticFallback => "static-fallback",
             Self::Unsupported => "unsupported",
@@ -95,6 +90,7 @@ pub enum EffectKind {
     Scene,
     Sticker,
     Motion,
+    Text,
     Canvas,
     Audio,
     Unknown,
@@ -107,6 +103,7 @@ impl EffectKind {
             Self::Scene => "scene",
             Self::Sticker => "sticker",
             Self::Motion => "motion",
+            Self::Text => "text",
             Self::Canvas => "canvas",
             Self::Audio => "audio",
             Self::Unknown => "unknown",
@@ -142,10 +139,6 @@ pub struct Resolution {
 }
 
 impl Resolution {
-    pub const fn is_supported(self) -> bool {
-        !matches!(self.fidelity, Fidelity::Unsupported)
-    }
-
     fn unknown(package_id: u64) -> Self {
         Self {
             package_id,
@@ -159,6 +152,7 @@ impl Resolution {
     }
 }
 
+#[cfg(test)]
 /// A single source occurrence to be included in the audit report.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EffectObservation {
@@ -169,6 +163,7 @@ pub struct EffectObservation {
     pub source: &'static str,
 }
 
+#[cfg(test)]
 impl EffectObservation {
     pub const fn new(
         package_id: u64,
@@ -206,6 +201,7 @@ impl CapabilityRegistry {
         Self::new(BUILTIN_CAPABILITIES)
     }
 
+    #[cfg(test)]
     pub fn entries(self) -> &'static [Capability] {
         self.entries
     }
@@ -237,6 +233,7 @@ impl CapabilityRegistry {
         match prefix.get(..3) {
             Some("603") => EffectKind::Transition,
             Some("604") => EffectKind::Scene,
+            Some("605") => EffectKind::Text,
             Some("606") => EffectKind::Sticker,
             Some("610") => EffectKind::Motion,
             Some("613") => EffectKind::Canvas,
@@ -246,6 +243,7 @@ impl CapabilityRegistry {
         }
     }
 
+    #[cfg(test)]
     /// Build a stable, machine-readable audit entry for one package occurrence.
     /// Unknown packages are explicitly marked unsupported and are never mapped
     /// to a visually unrelated template.
@@ -281,6 +279,7 @@ impl CapabilityRegistry {
         })
     }
 
+    #[cfg(test)]
     /// Convenience audit record for a package that could not be resolved.
     pub fn audit_unknown(self, package_id: u64, start_ms: i64, end_ms: i64, layer: i32) -> Value {
         self.audit(&EffectObservation::new(
@@ -309,10 +308,50 @@ macro_rules! motion_capability {
     };
 }
 
+macro_rules! text_capability {
+    ($id:literal) => {
+        Capability {
+            package_id: $id,
+            kind: EffectKind::Text,
+            evidence: Evidence::Measured,
+            fidelity: Fidelity::NativeApprox,
+            fallback: Fallback::NoEffect,
+            handler: "concat.text.package",
+            note: "Editable text with package-specific typography or position.",
+        }
+    };
+}
+
 // Only mappings observed in the current local draft/package evidence belong in
 // this table.  Prefix classification above is intentionally broader than this
 // exact list and must not be treated as support for an unobserved package.
 pub static BUILTIN_CAPABILITIES: &[Capability] = &[
+    text_capability!(605126314),
+    text_capability!(605149480),
+    text_capability!(605176156),
+    text_capability!(605000997),
+    text_capability!(605000998),
+    text_capability!(605095077),
+    text_capability!(605033451),
+    text_capability!(605103380),
+    text_capability!(605098554),
+    text_capability!(605188926),
+    text_capability!(605064237),
+    text_capability!(605092472),
+    motion_capability!(
+        610059016,
+        "concat.text.motion.particle",
+        "Spoken words or whole-title fade without alignment."
+    ),
+    Capability {
+        package_id: 603000001,
+        kind: EffectKind::Transition,
+        evidence: Evidence::Inferred,
+        fidelity: Fidelity::NativeApprox,
+        fallback: Fallback::HardCut,
+        handler: "concat.transition.push",
+        note: "Native push on adjacent shots with a positive duration.",
+    },
     Capability {
         package_id: 603000300,
         kind: EffectKind::Transition,
@@ -373,8 +412,8 @@ pub static BUILTIN_CAPABILITIES: &[Capability] = &[
         evidence: Evidence::Measured,
         fidelity: Fidelity::NativeApprox,
         fallback: Fallback::NoEffect,
-        handler: "concat.scene.background-window",
-        note: "Background window scene is represented by a fitted canvas layer.",
+        handler: "concat.scene.scale-down",
+        note: "Scale the main picture down. Canvas textures require a separate canvas item.",
     },
     Capability {
         package_id: 604083079,
@@ -400,7 +439,7 @@ pub static BUILTIN_CAPABILITIES: &[Capability] = &[
         evidence: Evidence::Measured,
         fidelity: Fidelity::NativeApprox,
         fallback: Fallback::NoEffect,
-        handler: "concat.text.motion.pop",
+        handler: "concat.text.motion.scale",
         note: "Known subtitle opening motion; timing remains editable.",
     },
     Capability {
@@ -454,7 +493,7 @@ pub static BUILTIN_CAPABILITIES: &[Capability] = &[
         evidence: Evidence::Measured,
         fidelity: Fidelity::NativeApprox,
         fallback: Fallback::NoEffect,
-        handler: "concat.text.motion.rise",
+        handler: "concat.text.motion.spoken-words",
         note: "Known subtitle opening motion.",
     },
     motion_capability!(

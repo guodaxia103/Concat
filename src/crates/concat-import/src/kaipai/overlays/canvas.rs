@@ -17,10 +17,8 @@ pub(super) fn read(
         let Some(id) = p.look.canvas else { continue };
         let rec = audit.derived(p.record, p.start, p.end, "canvas", "not-rendered")?;
         audit.records[rec]["material"] = json!(id);
+        audit.records[rec]["capability"] = audit.capability(id);
         if let std::collections::btree_map::Entry::Vacant(slot) = cache.entry(id) {
-            if doc.media.len() >= 4096 {
-                return Err("Too many media references".into());
-            }
             let mut paths = ["mvar/res/169/169_00000.png", "mvar/res/916/916_00000.png"];
             if aspect < 1. {
                 paths.swap(0, 1);
@@ -32,9 +30,10 @@ pub(super) fn read(
                     break;
                 }
             }
-            slot.insert(media.map(|m| still(doc, m)).transpose()?);
+            slot.insert(media.map(|m| audit.register_media(doc, m)).transpose()?);
         }
         let Some(media) = cache[&id] else {
+            audit.records[rec]["reason"] = json!("missing-local-texture");
             audit.warn("Missing local canvas texture");
             continue;
         };
@@ -51,6 +50,7 @@ pub(super) fn read(
         };
         look.picture.scale.value = (ratio / aspect).max(aspect / ratio).min(10.);
         audit.records[rec]["status"] = json!("local-canvas");
+        audit.records[rec]["texture"] = json!("local-first-frame");
         layers.push(Placement {
             record: rec,
             group: Group::Canvas,
@@ -89,7 +89,33 @@ pub(super) fn motion(
     if moves.is_empty() {
         return Ok(());
     }
-    moves.sort_unstable();
+    // No verified composition rule. Keep a whole scene and explicitly
+    // suppress intersecting scenes. Ties never depend on source array order
+    // when the resulting movement would differ.
+    moves.sort_by_cached_key(|&(a, b, rec, id)| {
+        let r = &audit.records[rec];
+        (
+            a,
+            std::cmp::Reverse(int(&r["sourceLayerIndex"]).unwrap_or(0)),
+            b,
+            id,
+            r["source"].to_string(),
+        )
+    });
+    let mut active: Option<(i64, usize)> = None;
+    moves.retain(|&(a, b, rec, _)| {
+        if let Some((end, winner)) = active
+            && a < end
+        {
+            let r = &mut audit.records[rec];
+            r["status"] = json!("suppressed-overlap");
+            r["overriddenBy"] = json!(winner);
+            audit.warn("Overlapping camera scene skipped; check composition in the source");
+            return false;
+        }
+        active = Some((b, rec));
+        true
+    });
     let mut videos: Vec<_> = entries
         .iter_mut()
         .filter(|p| matches!(p.group, Group::Video | Group::Foreground))

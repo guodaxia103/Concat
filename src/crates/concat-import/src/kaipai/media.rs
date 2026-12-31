@@ -7,7 +7,6 @@ use concat_doc::model::{Background, MediaCut, Size, Speed, TimeMap};
 
 struct Bin<F> {
     probe: F,
-    paths: BTreeMap<String, MediaId>,
     library: BTreeMap<String, MediaId>,
 }
 
@@ -24,11 +23,8 @@ impl<F: FnMut(&str) -> Result<Option<Media>, String>> Bin<F> {
             return Err("Empty local media path".into());
         }
         let key = path.replace('\\', "/");
-        if let Some(id) = self.paths.get(&key) {
+        if let Some(id) = audit.paths.get(&key) {
             return Ok(*id);
-        }
-        if self.paths.len() >= 4096 {
-            return Err("Too many media references".into());
         }
         let name = key.rsplit('/').next().unwrap_or_default().to_string();
         let resolved = (self.probe)(path)?;
@@ -56,13 +52,11 @@ impl<F: FnMut(&str) -> Result<Option<Media>, String>> Bin<F> {
                 ..Media::default()
             }
         };
-        let id = command(doc, Command::AddMedia { media })?
-            .and_then(|id| id.typed())
-            .ok_or("No media ID")?;
+        let id = audit.register_media(doc, media)?;
         if online {
             audit.online.insert(id);
         }
-        self.paths.insert(key, id);
+        audit.paths.insert(key, id);
         Ok(id)
     }
 }
@@ -128,7 +122,7 @@ fn cut(media: MediaId, source: i64, speed: Speed) -> Result<Content, String> {
 
 // Some split-only drafts store the full source window on *every* segment.
 // Infer continuity only for an exact partition of a single, untrimmed origin.
-fn partition(t: &Value, clips: &[Value]) -> Result<bool, String> {
+fn partition(t: &Value, clips: &[&Value]) -> Result<bool, String> {
     let original = list(t, "originalMediaItems")?;
     if clips.len() < 2 || original.len() != 1 {
         return Ok(false);
@@ -173,7 +167,6 @@ pub(super) fn read(
 ) -> Result<(), String> {
     let mut bin = Bin {
         probe,
-        paths: BTreeMap::new(),
         library: BTreeMap::new(),
     };
     for f in materials {
@@ -196,8 +189,9 @@ pub(super) fn read(
             return Err("Duplicate library ID".into());
         }
     }
-    let clips = list(t, "medias")?;
-    let continuous = partition(t, clips)?;
+    let mut clips: Vec<_> = list(t, "medias")?.iter().collect();
+    clips.sort_by_key(|c| int(&c["startTime"]));
+    let continuous = partition(t, &clips)?;
     if continuous {
         audit.warn("Source offsets inferred from a continuous partition. Check the cuts.");
     }
@@ -268,10 +262,7 @@ pub(super) fn read(
             }
             Some(4) => {
                 let material = &edit["canvasItem"]["material"];
-                look.canvas = int(&material["materialID"])
-                    .or_else(|| int(&material["materialId"]))
-                    .and_then(|id| u64::try_from(id).ok())
-                    .filter(|id| *id > 0);
+                look.canvas = material_id(material);
                 if look.canvas.is_none() {
                     audit.warn("Missing canvas material ID");
                 }
@@ -291,20 +282,25 @@ pub(super) fn read(
         audit.records[rec]["sourceInMs"] = json!(source);
         audit.records[rec]["inferred"] = json!(continuous && start > 0);
         let tr = &c["transition"];
-        if tr["clipEnabled"] != false
-            && tr["isEnabled"] != false
-            && let Some(id) = int(&tr["material"]["materialID"])
-                .or_else(|| int(&tr["material"]["materialId"]))
-                .filter(|v| *v > 0)
-                .or_else(|| int(&tr["subCategoryIDString"]))
-                .filter(|v| *v > 0)
-        {
-            audit.records[rec]["transitionRef"] = json!(id.to_string());
-            audit.records[rec]["transitionInferred"] = json!(
-                tr["material"]["materialID"].is_null() && tr["material"]["materialId"].is_null()
-            );
-            audit.records[rec]["transitionDurationMs"] =
-                json!(int(&c["transition"]["eatDuration"]));
+        let selected = material_id(&tr["material"])
+            .map(|id| (id, "material"))
+            .or_else(|| {
+                int(&tr["subCategoryIDString"])
+                    .filter(|id| *id > 0)
+                    .map(|id| (id as u64, "subCategoryIDString"))
+            });
+        if let Some((id, source)) = selected {
+            let capability = audit.capability(id);
+            let r = &mut audit.records[rec];
+            r["transitionCapability"] = capability;
+            r["transitionSource"] = json!(source);
+            if tr["clipEnabled"] == false || tr["isEnabled"] == false {
+                r["transition"] = json!({"status":"disabled"});
+            } else {
+                r["transitionRef"] = json!(id.to_string());
+                r["transitionInferred"] = json!(source != "material");
+                r["transitionDurationMs"] = json!(int(&tr["eatDuration"]));
+            }
         }
         entries.push(Placement {
             record: rec,

@@ -68,19 +68,25 @@ fn span(v: &Value) -> Result<(i64, i64), String> {
 
 // Shared by all input arrays and generated layers, including report children.
 struct Budget {
+    media: usize,
     items: usize,
     reports: usize,
     keys: usize,
     camera_windows: usize,
+    typewriter_glyphs: usize,
+    text_search_bytes: usize,
     copied_id_bytes: usize,
 }
 impl Default for Budget {
     fn default() -> Self {
         Self {
+            media: 4096,
             items: 100_000,
             reports: 400_000,
             keys: 1_000_000,
             camera_windows: 100_000,
+            typewriter_glyphs: 1_000_000,
+            text_search_bytes: MAX_DRAFT_BYTES,
             copied_id_bytes: MAX_DRAFT_BYTES,
         }
     }
@@ -109,9 +115,29 @@ struct Audit {
     warnings: BTreeSet<String>,
     records: Vec<Value>,
     online: BTreeSet<MediaId>,
+    paths: BTreeMap<String, MediaId>,
     budget: Budget,
 }
 impl Audit {
+    fn register_media(
+        &mut self,
+        doc: &mut Document<Model>,
+        media: Media,
+    ) -> Result<MediaId, String> {
+        let key = media.path.replace('\\', "/");
+        if key.is_empty() {
+            return Err("Empty local media path".into());
+        }
+        if let Some(id) = self.paths.get(&key) {
+            return Ok(*id);
+        }
+        Budget::take(&mut self.budget.media, 1, "media references")?;
+        let id = command(doc, Command::AddMedia { media })?
+            .and_then(|id| id.typed())
+            .ok_or("No media ID")?;
+        self.paths.insert(key, id);
+        Ok(id)
+    }
     fn warn(&mut self, message: &str) {
         self.warnings.insert(message.to_owned());
     }
@@ -136,7 +162,7 @@ impl Audit {
         }
         let index = self.records.len();
         self.records.push(json!({
-            "kind":kind, "source":source, "startMs":start, "endMs":end, "status":status, "items":[]
+            "kind":kind, "source":source, "sourceLayerIndex":self.records[parent]["sourceLayerIndex"], "startMs":start, "endMs":end, "status":status, "items":[]
         }));
         Ok(index)
     }
@@ -146,35 +172,63 @@ impl Audit {
         let mut record = json!({
             "kind":kind,
             "source":v["itemId"],
+            "sourceLayerIndex":int(&v["layerIndex"]),
             "startMs":v["startTime"],
             "endMs":v["endTime"],
             "status":action,
             "items":[]
         });
         if let Some(package_id) = package_id(v) {
-            let resolution = capabilities::CapabilityRegistry::default().resolve(package_id);
-            record["capability"] = json!({
-                "packageId": package_id,
-                "kind": resolution.kind.as_str(),
-                "evidence": resolution.evidence.as_str(),
-                "fidelity": resolution.fidelity.as_str(),
-                "fallback": resolution.fallback.as_str(),
-                "handler": resolution.handler,
-                "known": resolution.known,
-            });
-            if !resolution.known {
-                self.warn("Unknown package capability kept unsupported");
-            }
+            record["capability"] = self.capability(package_id);
         }
         self.records.push(record);
         Ok(index)
     }
+
+    fn capability(&mut self, package_id: u64) -> Value {
+        let resolution = capabilities::CapabilityRegistry::default().resolve(package_id);
+        if !resolution.known {
+            self.warn("Unknown package capability kept unsupported");
+        }
+        json!({
+            "packageId": package_id,
+            "kind": resolution.kind.as_str(),
+            "family":capabilities::CapabilityRegistry::classify_prefix(package_id).as_str(),
+            "evidence": resolution.evidence.as_str(),
+            "fidelity": resolution.fidelity.as_str(),
+            "fallback": resolution.fallback.as_str(),
+            "handler": resolution.handler,
+            "known": resolution.known,
+        })
+    }
+}
+
+// Preserve the original scalar (ID strings occur in desktop drafts), while
+// using the first positive material ID for both execution and reporting.
+fn material(v: &Value) -> &Value {
+    if int(&v["materialID"]).is_some_and(|id| id > 0)
+        || int(&v["materialId"]).is_none_or(|id| id <= 0)
+    {
+        &v["materialID"]
+    } else {
+        &v["materialId"]
+    }
+}
+
+fn material_id(v: &Value) -> Option<u64> {
+    int(material(v)).filter(|id| *id > 0).map(|id| id as u64)
 }
 
 fn package_id(v: &Value) -> Option<u64> {
-    ["sceneId", "materialID", "materialId", "subCategoryIDString"]
-        .into_iter()
-        .find_map(|key| int(&v[key]).filter(|id| *id >= 0).map(|id| id as u64))
+    int(&v["sceneId"])
+        .filter(|id| *id > 0)
+        .map(|id| id as u64)
+        .or_else(|| material_id(v))
+        .or_else(|| {
+            int(&v["subCategoryIDString"])
+                .filter(|id| *id > 0)
+                .map(|id| id as u64)
+        })
 }
 
 // Bottom to top. Keep decorative rays below the lettering they accent.
@@ -378,9 +432,6 @@ impl<'a> DraftV2<'a> {
             ..Frame::hd()
         };
         let materials = list(&root["app"], "projectMaterials")?;
-        if materials.len() > 4096 {
-            return Err("Oversized KaiPai media library".into());
-        }
         Ok(Self {
             timeline: t,
             materials,
@@ -533,10 +584,11 @@ fn plan_with_budget(
     }
     let duration = entries.iter().map(|p| p.end).max().unwrap_or_default();
     populate(&mut doc, seq, entries, &mut audit)?;
-    let report = json!({"version":4,"schema":2,"timeline":3,"sourceCanvas":t["size"],"durationMs":duration,"fonts":families,
+    let mut report = json!({"version":4,"schema":2,"timeline":3,"sourceCanvas":t["size"],"durationMs":duration,"fonts":families,
         "frame":{"width":frame.width.get(),"height":frame.height.get(),"rateNum":frame.rate.num(),"rateDen":frame.rate.den()},
         "mediaCount":doc.media.len(),"itemCount":doc.items.len(),"laneCount":doc.lanes.len(),
-        "warnings":audit.warnings,"objects":audit.records});
+        "warnings":audit.warnings});
+    report["objects"] = Value::Array(audit.records);
     Ok(Plan {
         name,
         frame,

@@ -250,3 +250,204 @@ fn text_quick_cut_label_keeps_red_package_style() {
     assert!(title.font_size > 0.1);
     assert!((item.picture.offset_x.value + 0.3).abs() < 1e-6);
 }
+
+#[test]
+fn vertical_ranges_keep_repeated_words_and_non_bmp_glyphs() {
+    let mut v = sample();
+    let b = &mut v["timeline"]["bubbles"][0];
+    b["bubbleFormula"]["textPieceFormulas"] = json!([{"text":"甲乙 甲乙𠮷","isVertical":true,
+        "highlightTexts":[{"start":1,"length":1},{"start":3,"length":3}]}]);
+    b["subtitleFormula"]["splitSentence"]["showWordList"] = json!([
+        {"word":"甲乙","showStartTime":2000,"showEndTime":2400},
+        {"word":" "},{"word":"甲乙𠮷","showStartTime":2400,"showEndTime":2900}
+    ]);
+    for id in [610000022, 610000010] {
+        v["timeline"]["bubbles"][0]["animation"]["openingAnimation"]["materialId"] = json!(id);
+        let result = plan(&v, |_| None).unwrap();
+        let Content::Title(t) = &result.document.items.iter().next().unwrap().1.content else {
+            panic!()
+        };
+        assert_eq!(t.content, "甲\n乙\n甲\n乙\n𠮷");
+        assert_eq!((t.runs[0].start, t.runs[0].end), (2, 3));
+        assert_eq!((t.runs[1].start, t.runs[1].end), (4, 9));
+        if id == 610000022 {
+            assert_eq!(t.words.len(), 2);
+            assert_eq!(
+                (t.words[1].from, t.words[1].to, t.words[1].start),
+                (4, 9, 0.4)
+            );
+        } else {
+            assert_eq!(t.words.len(), 5);
+            assert!(
+                t.words
+                    .iter()
+                    .all(|w| w.from % 2 == 0 && w.to == w.from + 1)
+            );
+        }
+    }
+}
+
+#[test]
+fn edited_label_respects_colour_and_fixed_edge_after_package_zoom() {
+    for (width, height) in [(1920, 1080), (1080, 1920)] {
+        let mut v = sample();
+        v["timeline"]["size"] = json!({"width":width,"height":height});
+        v["timeline"]["bubbles"][0] = json!({"type":5,"materialID":605126314,"startTime":0,"endTime":1000,
+            "fixedPositionType":1,"fixedPosition":0.11,
+            "bubbleFormula":{"relativeCenterX":0.2,"zoomScale":2,
+            "textPieceFormulas":[{"text":"长标题依旧可以自己改色","isTextColorChangedByUser":true,
+            "textColor":"#0000ff","showShadow":true,"showStroke":false}]}});
+        let result = plan(&v, |_| None).unwrap();
+        let item = result.document.items.iter().next().unwrap().1;
+        let Content::Title(t) = &item.content else {
+            panic!()
+        };
+        assert_eq!(
+            (t.color.r, t.color.b, t.stroke_width, t.shadow),
+            (0, 255, 0., true)
+        );
+        let half =
+            t.font_size * t.content.chars().count() as f64 * height as f64 / (2. * width as f64);
+        assert!(item.picture.offset_x.value + 0.5 - half >= 0.11 - 1e-8);
+    }
+}
+
+#[test]
+fn parent_coverage_is_reported_without_duplicating_text() {
+    for (a, b, expected) in [
+        (0, 400, "partial"),
+        (1000, 1400, "disjoint"),
+        (0, 1000, "full"),
+    ] {
+        let mut v = sample();
+        v["timeline"]["bubbles"] = json!([
+            {"itemId":"p","type":4,"startTime":0,"endTime":1000,"bubbleMapIDs":["c"],
+            "bubbleFormula":{"textPieceFormulas":[{"text":"父句"}]}},
+            {"itemId":"c","type":9,"startTime":a,"endTime":b,"bubbleFormula":{"textPieceFormulas":[{"text":"子句"}]}},
+            {"itemId":"h","type":9,"bubbleMapIDs":["p"],"startTime":0,"endTime":1000,"isBubbleShow":false}
+        ]);
+        let result = plan(&v, |_| None).unwrap();
+        assert_eq!(result.report["objects"][0]["childCoverage"], expected);
+        assert_eq!(result.document.items.len(), 1);
+    }
+}
+
+#[test]
+fn motion_reports_known_fade_unknown_and_disabled_stages() {
+    let mut v = sample();
+    let b = &mut v["timeline"]["bubbles"][0];
+    b["subtitleFormula"] = Value::Null;
+    b["animation"] = json!({
+        "openingAnimation":{"materialId":610059016,"duration":200},
+        "endingAnimation":{"materialId":610999999,"duration":100},
+        "loopingAnimation":{"materialId":610000003,"clipEnabled":false}
+    });
+    let result = plan_with_resources(&v, |_| None, |_| None, |_, _| None, &mut ()).unwrap();
+    let motion = &result.report["objects"][0]["pieces"][0]["motion"];
+    assert_eq!(motion[0]["capability"]["known"], true);
+    assert_eq!(motion[0]["effect"], "fade");
+    assert_eq!(motion[0]["reason"], "missing-word-timing");
+    assert_eq!(motion[1]["capability"]["known"], false);
+    assert_eq!(motion[1]["status"], "skipped");
+    assert_eq!(motion[2]["status"], "disabled");
+    assert_eq!(
+        result
+            .document
+            .items
+            .iter()
+            .next()
+            .unwrap()
+            .1
+            .picture
+            .opacity
+            .keys
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn source_layers_remain_distinct_from_overlap_lanes() {
+    let mut v = sample();
+    let mut b = v["timeline"]["bubbles"][0].clone();
+    b["layerIndex"] = json!(14);
+    let mut other = b.clone();
+    other["layerIndex"] = json!(27);
+    v["timeline"]["bubbles"] = json!([b, b, other]);
+    let result = plan(&v, |_| None).unwrap();
+    let records = &result.report["objects"];
+    for (i, layer) in [14, 14, 27].iter().enumerate() {
+        assert_eq!(records[i]["sourceLayerIndex"], *layer);
+        assert_eq!(records[i]["items"][0]["lane"], i);
+    }
+}
+
+#[test]
+fn glyph_limit_keeps_over_budget_words_without_splitting() {
+    let mut v = sample();
+    let b = &mut v["timeline"]["bubbles"][0];
+    b["animation"]["openingAnimation"]["materialId"] = json!(610000010);
+    b["subtitleFormula"]["splitSentence"]["showWordList"] = json!([
+        {"word":"山海","showStartTime":2000,"showEndTime":2900}
+    ]);
+    for (limit, expected) in [(2, 2), (1, 1)] {
+        let result = plan_with_budget(
+            &v,
+            |_| Ok(None),
+            |_| None,
+            |_, _| None,
+            &mut (),
+            Budget {
+                typewriter_glyphs: limit,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let piece = &result.report["objects"][0]["pieces"][0];
+        assert_eq!(piece["words"], expected);
+        let Content::Title(title) = &result.document.items.iter().next().unwrap().1.content else {
+            panic!()
+        };
+        assert_eq!(title.words.len(), expected);
+        if expected == 1 {
+            assert_eq!(piece["motion"][0]["reason"], "glyph-budget");
+            assert_eq!(
+                (title.words[0].from, title.words[0].to, title.words[0].end),
+                (0, 2, 0.9)
+            );
+        }
+    }
+}
+
+#[test]
+fn out_of_order_highlights_keep_first_match_and_indexed_marks_after_search_limit() {
+    let mut v = sample();
+    let p = &mut v["timeline"]["bubbles"][0]["bubbleFormula"]["textPieceFormulas"][0];
+    p["highlightTexts"] = json!([
+        {"start":1,"length":1,"color":"#0000ff"},
+        {"start":0,"length":2},"山",{"start":0,"length":1,"color":"#ff0000"}
+    ]);
+    let result = plan_with_budget(
+        &v,
+        |_| Ok(None),
+        |_| None,
+        |_, _| None,
+        &mut (),
+        Budget {
+            text_search_bytes: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let Content::Title(title) = &result.document.items.iter().next().unwrap().1.content else {
+        panic!()
+    };
+    assert!(title.words.iter().all(|w| w.keyword));
+    assert_eq!(title.runs.len(), 2);
+    assert_eq!(title.runs[0].color.unwrap().r, 255);
+    assert_eq!(title.runs[1].color.unwrap().b, 255);
+    assert_eq!(
+        result.report["objects"][0]["pieces"][0]["skippedHighlights"],
+        2
+    );
+}

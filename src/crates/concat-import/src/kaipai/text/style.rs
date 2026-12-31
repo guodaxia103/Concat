@@ -4,6 +4,51 @@
 use super::*;
 use concat_doc::model::TextRun;
 
+pub(in crate::kaipai) fn width_units(content: &str, tracking: f64) -> f64 {
+    content
+        .lines()
+        .map(|line| {
+            line.chars()
+                .map(|c| if c.is_ascii() { 0.65 } else { 1. })
+                .sum::<f64>()
+                + tracking * line.chars().count().saturating_sub(1) as f64
+        })
+        .fold(1., f64::max)
+}
+
+// Both native ranges use Unicode scalars. A prefix count lets us drop
+// whitespace and insert line breaks without searching for repeated words.
+pub(super) fn vertical(title: &mut Title) {
+    let mut content = String::new();
+    let mut prefix = vec![0u32];
+    let mut count = 0;
+    for c in title.content.chars() {
+        if !c.is_whitespace() {
+            if count > 0 {
+                content.push('\n');
+            }
+            content.push(c);
+            count += 1;
+        }
+        prefix.push(count);
+    }
+    let remap = |a: &mut u32, b: &mut u32| {
+        let (first, last) = (prefix[*a as usize], prefix[*b as usize]);
+        if first >= last {
+            return false;
+        }
+        *a = 2 * first;
+        *b = 2 * last - 1;
+        true
+    };
+    title
+        .runs
+        .retain_mut(|run| remap(&mut run.start, &mut run.end));
+    title.words.retain_mut(|w| remap(&mut w.from, &mut w.to));
+    mark_keywords(title);
+    title.content = content;
+}
+
 pub(super) fn style(
     b: &Value,
     p: &Value,
@@ -18,7 +63,7 @@ pub(super) fn style(
     let zoom = num(&z["zoomScale"], 1.).clamp(0.1, 5.);
     let x = num(&z["relativeCenterX"], 0.5);
     let y = num(&z["relativeCenterY"], 0.5);
-    let mat = int(&b["materialID"]).unwrap_or_default();
+    let mat = int(material(b)).unwrap_or_default();
     let caption = matches!(int(&b["type"]), Some(4 | 9));
     let factor = zoom * aspect.min(1.);
     // Package-specific cap-height estimates, measured at the original
@@ -80,7 +125,7 @@ pub(super) fn style(
     title.stroke_color = color(&p["strokeColor"]).unwrap_or(Color::BLACK);
     title.stroke_width = if p["showStroke"] == true {
         (num(&p["strokeWidth"], 1.) * 0.0025).clamp(0.001, 0.012)
-    } else if title.shadow {
+    } else if title.shadow && p["showStroke"].is_null() {
         0.0025
     } else {
         0.
@@ -106,7 +151,7 @@ pub(super) fn package(
     let z = &b["bubbleFormula"];
     let aspect = frame.width.get() as f64 / frame.height.get() as f64;
     let zoom = num(&z["zoomScale"], 1.).clamp(0.1, 5.) * aspect.min(1.);
-    let id = int(&b["materialID"]).unwrap_or(0);
+    let id = int(material(b)).unwrap_or(0);
     let vertical = p["isVertical"] == true;
     let ratio = if vertical { 0.00091 } else { 0.00081 };
     let mut size = title.font_size;
@@ -129,20 +174,7 @@ pub(super) fn package(
         }
     }
     if vertical {
-        let count = title
-            .content
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .count()
-            .max(1);
-        title.content = title
-            .content
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .map(|c| c.to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-        title.words.clear();
+        let count = title.content.lines().count().max(1);
         size = size.min(0.37 / count as f64);
     }
     if vertical && id == 605103380 {
@@ -212,21 +244,35 @@ pub(super) fn package(
             }
         }
     }
+    if id == 605126314 {
+        // The package supplies these defaults even when saved textColor
+        // contains the pre-shader fill. User overrides take precedence.
+        if p["isTextColorChangedByUser"] != true {
+            title.color = Color {
+                r: 151,
+                g: 48,
+                b: 35,
+                a: 255,
+            };
+        }
+        if p["showStroke"].is_null() {
+            title.stroke_color = Color::WHITE;
+            title.stroke_width = 0.0042;
+        }
+        if p["isBold"].is_null() {
+            title.font_weight = 900.;
+        }
+        if p["showShadow"].is_null() && p["showGlow"].is_null() {
+            title.shadow = false;
+        }
+        size = (size * 1.42).min(0.16);
+    }
     if !matches!(
         id,
         605176156 | 605000997 | 605000998 | 605095077 | 605033451
     ) {
-        let units = title
-            .content
-            .lines()
-            .map(|s| {
-                s.chars()
-                    .map(|c| if c.is_ascii() { 0.65 } else { 1. })
-                    .sum::<f64>()
-            })
-            .fold(1., f64::max);
         let tracking = (num(&p["textWordSpacing"], 0.) / 1000.).clamp(-0.15, 0.3);
-        let units = (units + (units - 1.) * tracking).max(1.);
+        let units = width_units(&title.content, tracking);
         let x = look.picture.offset_x.value;
         let free =
             if int(&b["type"]) == Some(9) && int(&b["fixedPositionType"]).is_some_and(|v| v > 0) {
@@ -235,7 +281,18 @@ pub(super) fn package(
             } else {
                 0.49 - x.abs()
             };
-        title.font_size = size.min((2. * free.max(0.095) * aspect / units).max(0.012));
+        title.font_size = if id == 605126314 {
+            let edge = num(&b["fixedPosition"], -1.) - 0.5;
+            let available = match int(&b["fixedPositionType"]) {
+                Some(1) if edge >= -0.5 && edge < x => free.min(x - edge),
+                Some(2) if edge <= 0.5 && edge > x => free.min(edge - x),
+                _ => free,
+            };
+            let width = (2. * available.max(0.) * aspect - 2. * title.stroke_width).max(0.001);
+            size.min(width / units)
+        } else {
+            size.min((2. * free.max(0.095) * aspect / units).max(0.012))
+        };
         title.tracking = tracking * title.font_size;
         let half = title.font_size * units / (2. * aspect);
         let bound = (0.49 - half).max(0.);
@@ -243,45 +300,36 @@ pub(super) fn package(
             look.picture.offset_x.value = x.clamp(-bound, bound);
         }
     }
-    // STM label package 605126314 is the large red side title used by the
-    // Kaipai "文字快剪" scenes. Its saved piece colors are white because the
-    // package shader supplies the red fill and white outline. Keep that
-    // package identity in the editable title instead of falling back to the
-    // generic white label style. Apply it after the generic fit pass so the
-    // package scale is not immediately overwritten.
-    if id == 605126314 {
-        title.color = Color {
-            r: 151,
-            g: 48,
-            b: 35,
-            a: 255,
-        };
-        title.stroke_color = Color::WHITE;
-        title.stroke_width = 0.0042;
-        title.font_weight = 900.;
-        title.shadow = false;
-        title.font_size = (title.font_size * 1.42).min(0.16);
-        title.tracking =
-            (num(&p["textWordSpacing"], 0.) / 1000.).clamp(-0.15, 0.3) * title.font_size;
-    }
 }
 
 /// Apply the measured STM0213 baseline correction after package line metrics
 /// have been applied. The first Chinese row is high by 0.018 canvas units on
 /// the reference 16:9 composition, while the English row already aligns.
 pub(super) fn bilingual_baseline(b: &Value, row: usize, rows: usize, look: &mut Look) {
-    if int(&b["type"]) == Some(9)
-        && int(&b["materialID"]) == Some(605149480)
-        && rows >= 2
-        && row == 0
-    {
+    if int(&b["type"]) == Some(9) && int(material(b)) == Some(605149480) && rows >= 2 && row == 0 {
         look.picture.offset_y.value += 0.018;
     }
 }
 
+// Word ranges and accepted runs are ordered and non-overlapping.
+fn mark_keywords(title: &mut Title) {
+    let mut runs = title.runs.iter().peekable();
+    for w in &mut title.words {
+        while runs.peek().is_some_and(|r| r.end <= w.from) {
+            runs.next();
+        }
+        w.keyword = runs.peek().is_some_and(|r| r.start < w.to);
+    }
+}
+
 pub(super) fn highlights(p: &Value, title: &mut Title, audit: &mut Audit) -> Result<(), String> {
+    let marks = list(p, "highlightTexts")?;
+    if marks.is_empty() {
+        return Ok(());
+    }
     let chars = title.content.chars().count();
-    for mark in list(p, "highlightTexts")? {
+    let mut occupied = BTreeMap::new();
+    for mark in marks {
         let text = mark
             .as_str()
             .or_else(|| mark["text"].as_str())
@@ -290,6 +338,17 @@ pub(super) fn highlights(p: &Value, title: &mut Title, audit: &mut Audit) -> Res
         {
             start.checked_add(length).map(|end| (start, end))
         } else if !text.is_empty() {
+            // Explicit ranges never need a full-text scan. Bound only the
+            // repeated searches for marks that have no index.
+            let Some(left) = audit
+                .budget
+                .text_search_bytes
+                .checked_sub(title.content.len())
+            else {
+                audit.warn("Keyword text search budget reached; unindexed highlights skipped");
+                continue;
+            };
+            audit.budget.text_search_bytes = left;
             title.content.find(text).map(|i| {
                 let start = title.content[..i].chars().count() as i64;
                 (start, start + text.chars().count() as i64)
@@ -303,10 +362,16 @@ pub(super) fn highlights(p: &Value, title: &mut Title, audit: &mut Audit) -> Res
             continue;
         };
         let (start, end) = (start as u32, end as u32);
-        if title.runs.iter().any(|r| r.start < end && start < r.end) {
+        // Preserve source precedence even when the ranges are out of order.
+        if occupied
+            .range(..end)
+            .next_back()
+            .is_some_and(|(_, &to)| to > start)
+        {
             audit.warn("Overlapping highlight skipped");
             continue;
         }
+        occupied.insert(start, end);
         let fill = color(&mark["textColor"])
             .or_else(|| color(&mark["color"]))
             .unwrap_or(Color {
@@ -322,10 +387,8 @@ pub(super) fn highlights(p: &Value, title: &mut Title, audit: &mut Audit) -> Res
             font_weight: Some(800.),
             ..Default::default()
         });
-        for w in &mut title.words {
-            w.keyword |= start < w.to && w.from < end;
-        }
     }
     title.runs.sort_by_key(|r| r.start);
+    mark_keywords(title);
     Ok(())
 }
