@@ -89,7 +89,7 @@ mod wayland_drop {
     }
 }
 
-use dock::{Dock, SEAT_MIN_GRAB, SEAT_MIN_H, SEAT_MIN_W};
+use dock::{Dock, SEAT_MIN_H, SEAT_MIN_W};
 use host::{Host, Shell};
 use panes::Msg;
 use panes::account::AccountMsg;
@@ -1160,36 +1160,12 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         state.remember_layout_soon();
     }));
     editor.on_divider_pressed(on_dock!(|state, index: i32| {
-        let index = index.max(0) as usize;
-        let layout = state.dock_layout();
-        state.divider_press = match (
-            layout.rendered_ratio(index),
-            layout.extents.get(index).copied(),
-        ) {
-            (Some(ratio), Some(extent)) => Some((index, ratio, extent)),
-            _ => None,
-        };
+        state.divider_press = state.dock_layout().divider_press(index);
     }));
     editor.on_divider_dragged(on_dock!(|state, index: i32, delta: f32| {
-        let Some((held, from, extent)) = state.divider_press else {
-            return;
-        };
-        if held != index.max(0) as usize || extent <= 0.0 {
-            return;
+        if let Some(press) = state.divider_press {
+            press.drag(&mut state.dock, index, delta);
         }
-        let Some(path) = state.dock.split_path(held) else {
-            return;
-        };
-        let Dock::Split { columns, ratio, .. } = state.dock.at_mut(&path) else {
-            return;
-        };
-        let wanted = if *columns { SEAT_MIN_W } else { SEAT_MIN_H };
-        let floor = if wanted * 2.0 <= extent {
-            wanted
-        } else {
-            SEAT_MIN_GRAB.min(extent / 2.0)
-        } / extent;
-        *ratio = (from + delta / extent).clamp(floor, 1.0 - floor);
     }));
 
     // ── the bin ──

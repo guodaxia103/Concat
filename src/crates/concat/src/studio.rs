@@ -1262,7 +1262,7 @@ pub struct Studio {
     /// a dock change can tell the pane taken out from one never put in.
     pub speech_docked: bool,
     pub workspace: (f32, f32),
-    pub divider_press: Option<(usize, f32, f32)>,
+    pub divider_press: Option<crate::dock::DividerPress>,
     pub gesture: Gesture,
     /// The snap lines of a stage move in flight; empty between moves.
     pub stage_guides: Vec<StageGuideData>,

@@ -334,18 +334,45 @@ impl Dock {
 pub struct DockLayout {
     pub seats: Vec<SeatBox>,
     pub dividers: Vec<DockDivider>,
-    /// The usable extent of each split — its box less the gutter — in the same
-    /// order as `dividers`. A divider drag is a delta in pixels and a ratio is
-    /// a fraction, and this is what converts between them.
-    pub extents: Vec<f32>,
-    rendered_ratios: Vec<f32>,
+    presses: Vec<DividerPress>,
 }
 
 impl DockLayout {
-    /// Begin a drag where the divider is drawn, even if the current window
-    /// is too narrow to show the user's preferred split.
-    pub fn rendered_ratio(&self, index: usize) -> Option<f32> {
-        self.rendered_ratios.get(index).copied()
+    /// Snapshot this gutter before the first pointer movement.
+    pub fn divider_press(&self, index: i32) -> Option<DividerPress> {
+        self.presses.get(usize::try_from(index).ok()?).copied()
+    }
+}
+
+/// The preferred split can lie outside the range the window can show.
+/// Keep both positions for the whole gesture, even as the dock is redrawn.
+#[derive(Clone, Copy)]
+pub struct DividerPress {
+    index: usize,
+    preferred: f32,
+    head: f32,
+    usable: f32,
+    lower: f32,
+    upper: f32,
+}
+
+impl DividerPress {
+    /// Slint sends the total displacement since the press in logical pixels.
+    pub fn drag(self, dock: &mut Dock, index: i32, delta: f32) {
+        if index != self.index as i32 || self.usable <= 0.0 || !delta.is_finite() {
+            return;
+        }
+        let Some(path) = dock.split_path(self.index) else {
+            return;
+        };
+        if let Dock::Split { ratio, .. } = dock.at_mut(&path) {
+            let moved = (self.head + delta).clamp(self.lower, self.upper);
+            *ratio = if moved == self.head {
+                self.preferred
+            } else {
+                moved / self.usable
+            };
+        }
     }
 }
 
@@ -402,16 +429,28 @@ fn place(node: &Dock, (x, y, w, h): (f32, f32, f32, f32), out: &mut DockLayout, 
             let along = if *columns { w } else { h };
             let usable = (along - SEAT_GAP).max(0.0);
             let mut head = (usable * ratio).clamp(0.0, usable);
-            if constrain {
-                let lower = first.minimum(*columns);
-                let upper = usable - second.minimum(*columns);
-                if lower <= upper {
-                    head = head.clamp(lower, upper);
-                }
+            let (mut lower, mut upper) = if constrain {
+                (first.minimum(*columns), usable - second.minimum(*columns))
+            } else {
+                let floor = if *columns { SEAT_MIN_W } else { SEAT_MIN_H };
+                (floor, usable - floor)
+            };
+            if lower > upper {
+                lower = SEAT_MIN_GRAB.min(usable / 2.0);
+                upper = usable - lower;
+            } else if constrain {
+                head = head.clamp(lower, upper);
             }
-            out.extents.push(usable);
-            out.rendered_ratios
-                .push(if usable > 0.0 { head / usable } else { *ratio });
+            // A squeezed or compact pane may already be smaller than the
+            // grab limit. Let it grow without jumping on the first move.
+            out.presses.push(DividerPress {
+                index,
+                preferred: *ratio,
+                head,
+                usable,
+                lower: lower.min(head),
+                upper: upper.max(head),
+            });
             out.dividers[index] = if *columns {
                 DockDivider {
                     index: index as i32,
@@ -685,13 +724,82 @@ mod saved_tests {
         let dock = LayoutPreset::Standard.build();
         let mut narrow = DockLayout::default();
         lay_out_constrained(&dock, (0.0, 0.0, 1008.0, 700.0), &mut narrow);
-        assert_eq!(narrow.rendered_ratio(0), Some(0.3));
+        assert_eq!(narrow.seats[0].width, 300.0);
         let mut wide = DockLayout::default();
         lay_out_constrained(&dock, (0.0, 0.0, 2008.0, 700.0), &mut wide);
-        assert_eq!(wide.rendered_ratio(0), Some(0.2));
+        assert_eq!(wide.seats[0].width, 400.0);
         let mut squeezed = DockLayout::default();
         lay_out_constrained(&dock, (0.0, 0.0, 508.0, 200.0), &mut squeezed);
-        assert_eq!(squeezed.rendered_ratio(0), Some(0.2));
+        assert_eq!(squeezed.seats[0].width, 100.0);
+    }
+
+    #[test]
+    fn a_blocked_drag_preserves_the_preferred_width_after_reopening() {
+        let layout = |dock: &Dock, width: f32| {
+            let mut out = DockLayout::default();
+            let inner = width - 2.0 * SEAT_GAP;
+            lay_out_constrained(dock, (SEAT_GAP, SEAT_GAP, inner, 700.0), &mut out);
+            out
+        };
+        let reopen = |dock: &Dock| {
+            let json = serde_json::to_string(&dock.to_saved()).unwrap();
+            Dock::from_saved(&serde_json::from_str(&json).unwrap()).unwrap()
+        };
+        let mut dock = LayoutPreset::Standard.build();
+        let narrow = layout(&dock, 1024.0);
+        assert_eq!(narrow.seats[0].width, 300.0);
+        let press = narrow.divider_press(0).unwrap();
+        press.drag(&mut dock, 0, -20.0);
+        assert_eq!(layout(&reopen(&dock), 2024.0).seats[0].width, 400.0);
+        press.drag(&mut dock, 0, 20.0);
+        assert_eq!(layout(&reopen(&dock), 1024.0).seats[0].width, 320.0);
+        press.drag(&mut dock, 0, 0.0);
+        assert_eq!(layout(&reopen(&dock), 2024.0).seats[0].width, 400.0);
+    }
+
+    #[test]
+    fn a_nested_divider_respects_both_subtrees_and_its_press_index() {
+        let mut dock = LayoutPreset::Timeline.build();
+        let saved = dock.to_saved();
+        let mut out = DockLayout::default();
+        lay_out_constrained(&dock, (0.0, 0.0, 1008.0, 700.0), &mut out);
+        // The second gutter has media + preview on its left, inspector on its right.
+        let press = out.divider_press(1).unwrap();
+        assert_eq!(out.dividers[1].x, 760.0);
+        press.drag(&mut dock, 0, -30.0);
+        press.drag(&mut dock, 1, 20.0);
+        assert_eq!(dock.to_saved(), saved);
+        press.drag(&mut dock, 1, -1000.0);
+        let mut moved = DockLayout::default();
+        lay_out_constrained(&dock, (0.0, 0.0, 1008.0, 700.0), &mut moved);
+        assert_eq!(moved.dividers[1].x, 300.0 + SEAT_GAP + SEAT_MIN_W);
+        // Widening the window exposes a saved ratio hidden by the minimum.
+        let mut wider = DockLayout::default();
+        lay_out_constrained(&dock, (0.0, 0.0, 2008.0, 700.0), &mut wider);
+        assert_eq!(wider.dividers[1].x, 2.0 * moved.dividers[1].x);
+        press.drag(&mut dock, 1, 0.0);
+        assert_eq!(dock.to_saved(), saved);
+    }
+
+    #[test]
+    fn a_compact_row_keeps_its_grab_limit_when_short_of_space() {
+        for (height, floor) in [(600.0, SEAT_MIN_H), (200.0, SEAT_MIN_GRAB), (80.0, 40.0)] {
+            let mut dock = compact_dock();
+            let bounds = (0.0, 0.0, 400.0, height + SEAT_GAP);
+            let mut out = DockLayout::default();
+            lay_out(&dock, bounds, &mut out);
+            let press = out.divider_press(0).unwrap();
+            for (delta, expected) in [
+                (-height, floor),
+                (height, height - floor),
+                (0.0, height / 2.0),
+            ] {
+                press.drag(&mut dock, 0, delta);
+                let mut moved = DockLayout::default();
+                lay_out(&dock, bounds, &mut moved);
+                assert!((moved.seats[0].height - expected).abs() < 0.001);
+            }
+        }
     }
 
     #[test]
@@ -755,7 +863,7 @@ mod saved_tests {
             (seat.index, seat.x, seat.y, seat.width, seat.height),
             (0, 0.0, 0.0, 1920.0, 1080.0)
         );
-        assert!(layout.dividers.is_empty() && layout.extents.is_empty());
+        assert!(layout.dividers.is_empty() && layout.divider_press(0).is_none());
         assert!(alone(PaneKind::Preview, 0.0, 1080.0).seats.is_empty());
     }
 
