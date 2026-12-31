@@ -270,6 +270,8 @@ impl Upscaler {
         let rung = crate::WgpuCompositor::rungs()
             .into_iter()
             .find(|rung| !rung.software)?;
+        #[cfg(windows)]
+        let opening = crate::gpu::device_open_guard();
         let instance = crate::gpu::instance_for(rung);
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -296,6 +298,8 @@ impl Upscaler {
             }),
         )
         .ok()?;
+        #[cfg(windows)]
+        drop(opening);
         Self::on(device, queue, layers, scale, side, half)
     }
 

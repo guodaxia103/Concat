@@ -478,6 +478,15 @@ fn rung_flags(software: bool) -> wgpu::InstanceFlags {
     }
 }
 
+// Concurrent adapter discovery and device creation have crashed the Intel
+// DX12 driver on hybrid Windows machines. Release before building pipelines
+// so drawing and exports on existing devices stay independent.
+#[cfg(windows)]
+pub(crate) fn device_open_guard() -> std::sync::MutexGuard<'static, ()> {
+    static OPEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    OPEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The wgpu instance a device on `rung` is asked of: its APIs, its flags
 /// ([`rung_flags`]), the memory budget, and FXC for DX12's shaders.
 pub(crate) fn instance_for(rung: Rung) -> wgpu::Instance {
@@ -1531,6 +1540,8 @@ impl WgpuCompositor {
     /// opens no device there.
     pub fn on_rung(rung: Rung) -> Option<Self> {
         let Rung { backends, software } = rung;
+        #[cfg(windows)]
+        let opening = device_open_guard();
         let instance = instance_for(rung);
         {
             let adapter =
@@ -1601,6 +1612,8 @@ impl WgpuCompositor {
                         return None;
                     }
                 };
+            #[cfg(windows)]
+            drop(opening);
             // What the card's memory is as the device opens, a line a heap:
             // what a later report of "out of memory" needs to tell a full
             // card from a gate that refused with room to spare (#802).
