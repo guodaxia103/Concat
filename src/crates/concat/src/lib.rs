@@ -53,6 +53,8 @@ pub use start_watch::{window_drew, window_touched};
 mod close_gate_tests;
 mod panes;
 mod prefs;
+#[cfg(test)]
+mod workspace_ui_tests;
 use concat_host::text_presets as presets;
 mod smoke_export;
 mod source;
