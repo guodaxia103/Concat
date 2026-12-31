@@ -431,14 +431,11 @@ impl StartPane {
         if self.busy {
             return;
         }
-        if let Some(folder) = paths
-            .iter()
-            .find(|path| {
-                projects::is_project(path)
-                    || concat_host::capcut::is_draft(path)
-                    || concat_host::kaipai::is_draft(path)
-            })
-        {
+        if let Some(folder) = paths.iter().find(|path| {
+            projects::is_project(path)
+                || concat_host::capcut::is_draft(path)
+                || concat_host::kaipai::is_draft(path)
+        }) {
             self.dropped.clear();
             self.composing = false;
             Self::open_chosen(folder, &self.location, studio);

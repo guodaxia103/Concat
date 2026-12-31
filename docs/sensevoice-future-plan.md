@@ -208,4 +208,3 @@ Concat 适配器负责把该格式转换成现有的 `Word`、`Segment`、`Heard
 - 不把 sherpa-onnx 加入当前桌面包
 - 不改动现有 `Word`、`Segment`、`Cue` 数据结构
 - 不在没有多素材回归前改变默认模型
-
