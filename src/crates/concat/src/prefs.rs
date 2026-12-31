@@ -55,8 +55,8 @@ const RETIRED: [&str; 2] = ["softwareGpu", "drawInSoftware"];
 
 /// The keys whose value is a set of choices made one at a time - the
 /// voiceover panel's, the server's, each rebound shortcut - which a save
-/// merges entry by entry. Every other value goes whole, the layout above
-/// all: half of one window's docks and half of another's is neither.
+/// merges entry by entry. Within a layout the dock trees and active
+/// preset go together, independently of the outer window geometry.
 const BY_ENTRY: [&str; 3] = ["voiceover", "server", "keybinds"];
 
 /// The interface sizes Settings > Appearance offers after System, each a
@@ -1065,7 +1065,7 @@ fn as_map(preferences: &Preferences) -> Option<Map<String, Value>> {
 /// Lays over `file` what changed from `last` to `now`: a key changed is
 /// set, a key gone is removed, and the rest are left as `file` has them.
 /// At the top level the values under [`BY_ENTRY`] are merged an entry at a
-/// time; everything else goes whole.
+/// time. The layout has separate geometry and dock groups.
 fn lay_changes(
     file: &mut Map<String, Value>,
     last: &Map<String, Value>,
@@ -1078,6 +1078,30 @@ fn lay_changes(
         let was = last.get(key);
         let is = now.get(key);
         if was == is {
+            continue;
+        }
+        if top
+            && key == "layout"
+            && let (Some(Value::Object(old)), Some(Value::Object(new))) = (was, is)
+        {
+            // Another window may have reset its layout since this one opened.
+            let Some(Value::Object(disk)) = file.get_mut(key) else {
+                continue;
+            };
+            for group in [
+                &["x", "y", "width", "height", "maximized"][..],
+                &["active", "wide", "variants", "compact"][..],
+            ] {
+                if group.iter().any(|k| old.get(*k) != new.get(*k)) {
+                    for &k in group {
+                        if let Some(value) = new.get(k) {
+                            disk.insert(k.into(), value.clone());
+                        } else {
+                            disk.remove(k);
+                        }
+                    }
+                }
+            }
             continue;
         }
         match is {
@@ -1776,6 +1800,28 @@ mod tests {
         assert_eq!(on_disk(&dirs)["magnetic"], true);
         assert!(Preferences::load(&dirs).magnetic);
         let _ = std::fs::remove_dir_all(dirs.config.parent().expect("a root"));
+    }
+
+    #[test]
+    fn moving_a_second_window_preserves_the_first_windows_docks() {
+        let dirs = scratch("settings-layout");
+        std::fs::write(dirs.config.join(FILE), br#"{"layout":{"x":10,"y":20}}"#).unwrap();
+        let mut a = Preferences::load(&dirs);
+        let mut b = Preferences::load(&dirs);
+        let dock = serde_json::from_str(r#"{"pane":"preview"}"#).unwrap();
+        a.layout.as_mut().unwrap().wide = Some(dock);
+        a.save(&dirs);
+        b.layout.as_mut().unwrap().x = Some(-800);
+        b.save(&dirs);
+        let layout = Preferences::load(&dirs).layout.unwrap();
+        assert_eq!(layout.x, Some(-800));
+        assert_eq!(layout.wide, a.layout.as_ref().unwrap().wide);
+        a.layout = None;
+        a.save(&dirs);
+        b.layout.as_mut().unwrap().y = Some(80);
+        b.save(&dirs);
+        assert!(Preferences::load(&dirs).layout.is_none());
+        std::fs::remove_dir_all(dirs.config.parent().unwrap()).unwrap();
     }
 
     /// Two windows open at once, each changing something else: both

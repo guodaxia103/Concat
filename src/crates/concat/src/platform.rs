@@ -952,6 +952,32 @@ pub fn minimize(window: &slint::Window) {
     });
 }
 
+// Physical coordinates may be negative. A strip of the middle of the
+// title bar must be reachable, not just one corner of the window.
+fn reachable_title(
+    (x, y): (i32, i32),
+    width: u32,
+    (left, top): (i32, i32),
+    (w, h): (u32, u32),
+    scale: f64,
+) -> bool {
+    let dx = f64::from(x) - f64::from(left);
+    let dy = f64::from(y) - f64::from(top);
+    let inset = (f64::from(width) / 4.).min(160. * scale);
+    let span = (dx + f64::from(width) - inset).min(f64::from(w)) - (dx + inset).max(0.);
+    dy >= 0. && dy + 24. * scale <= f64::from(h) && span >= 80. * scale
+}
+
+#[test]
+fn detached_display_does_not_strand_the_title_bar() {
+    let visible = |x, y, left| reachable_title((x, y), 1200, (left, 0), (1920, 1080), 1.5);
+    assert!(visible(-1500, 60, -1920));
+    assert!(visible(-460, 90, 0));
+    assert!(!visible(2100, 80, 0));
+    assert!(!visible(120, -200, 0));
+    assert!(!visible(i32::MIN, 0, 1920));
+}
+
 /// Keeps an oversized undecorated window inside the current display without
 /// changing its maximised state. A clamped ordinary size leaves the title bar
 /// movable and the four resize edges available.
@@ -962,7 +988,10 @@ fn fit_to_screen(window: &WinitWindow) {
     if window.is_maximized() || window.fullscreen().is_some() {
         return;
     }
-    let Some(monitor) = window.current_monitor() else {
+    let Some(monitor) = window
+        .current_monitor()
+        .or_else(|| window.primary_monitor())
+    else {
         return;
     };
     let (screen, size) = (monitor.size(), window.outer_size());
@@ -973,6 +1002,25 @@ fn fit_to_screen(window: &WinitWindow) {
     let max_height = room.saturating_sub(32);
     let width = size.width.min(max_width);
     let height = size.height.min(max_height);
+    if let Ok(pos) = window.outer_position() {
+        let mut displays = window.available_monitors().peekable();
+        if displays.peek().is_some()
+            && !displays.any(|m| {
+                reachable_title(
+                    pos.into(),
+                    width,
+                    m.position().into(),
+                    m.size().into(),
+                    m.scale_factor(),
+                )
+            })
+        {
+            let mut origin = monitor.position();
+            origin.x += (screen.width.saturating_sub(width) / 2) as i32;
+            origin.y += (room.saturating_sub(height) / 2) as i32;
+            window.set_outer_position(origin);
+        }
+    }
     if width < size.width || height < size.height {
         log::info!(
             "display: the window's {}x{} exceeds the screen's {}x{} · clamped to {}x{}",
