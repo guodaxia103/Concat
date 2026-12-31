@@ -1,0 +1,113 @@
+{
+  "schema": "kaipai-manifest-v1",
+  "sourceSignature": "source",
+  "manifestHash": "manifest",
+  "recipeHash": "recipe",
+  "adapterVersion": "1",
+  "template": {
+    "code": "SEC0078",
+    "name": "轻透雅粉",
+    "version": "1"
+  },
+  "evidence": {
+    "level": "package",
+    "source": "draft",
+    "confidence": 0.9,
+    "notes": [
+      "Fixture"
+    ]
+  },
+  "canvas": {
+    "width": 1920,
+    "height": 1080,
+    "coordinateSpace": "top-left-normalized-center",
+    "safeArea": {
+      "left": 0.01,
+      "right": 0.01,
+      "top": 0.02,
+      "bottom": 0.02
+    }
+  },
+  "captionRoles": [
+    {
+      "id": "STM-main",
+      "slotFamily": "STM",
+      "slot": "1",
+      "anchor": {
+        "x": 0.5,
+        "y": 0.78
+      },
+      "scale": 1,
+      "maxLines": 2,
+      "maxWidth": 0.86
+    }
+  ],
+  "animations": [
+    {
+      "kind": "fade",
+      "startMs": 0,
+      "endMs": 150,
+      "keyframes": [
+        {
+          "timeMs": 50,
+          "value": 0.6
+        }
+      ],
+      "fallback": {
+        "mode": "static-fallback",
+        "reason": "missing motion"
+      }
+    }
+  ],
+  "scenes": {
+    "state": "empty",
+    "items": []
+  },
+  "transitions": {
+    "state": "observed",
+    "items": [
+      {
+        "packageId": "603000300",
+        "kind": "push",
+        "startMs": 0,
+        "endMs": 500,
+        "fidelity": "native-approx",
+        "sourceAsset": {
+          "id": "fx",
+          "path": "fx/image.png"
+        },
+        "params": {
+          "amount": 1.0
+        }
+      }
+    ]
+  },
+  "stickers": {
+    "state": "unobserved",
+    "items": []
+  },
+  "audio": [
+    {
+      "kind": "sound",
+      "startMs": 0,
+      "endMs": 150,
+      "sourceAsset": {
+        "id": "sound",
+        "path": "fx/sound.wav"
+      },
+      "fidelity": "exact"
+    }
+  ],
+  "capabilities": {
+    "effects": [
+      "push"
+    ],
+    "subtitles": [
+      "STM"
+    ]
+  },
+  "fallback": {
+    "allowStatic": true,
+    "unknownPolicy": "audit"
+  }
+}

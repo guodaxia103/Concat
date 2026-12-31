@@ -41,7 +41,25 @@
 - 另一条视频或改动过的样片会走字幕适配，优先保留已有文字、时间、锁定轨道、位置和顶部标题，默认居中的字幕才使用新锚点。无字幕时打开宿主转录入口。不会把示例原话和示例人像抠图移到新视频上，也不会凭空翻译。已有标题与样片不同时，看到的结果会与模板封面有差别。
 - 关键词和节奏来自已有词级对齐与本地规则。画幅通过宽高比、横纵偏移和动画关键帧估算可用文字区，多行按间距限高。不能保证所有字体、特殊动效或人工移出画面的字幕完全不碰撞。切换时用源时间线、锁轨状态、模板编号和推断参数复用已有版本，不覆盖手工修改的结果。
 
+### 参考工程和清单
+
+图库只提供候选预设。宿主优先检查独立捕获目录，只有需要推断且声明了文字候选时才要求调色板。捕获目录存在但文件对残缺或不匹配时停止，不静默回退。新导入报告的 `projectSequence`、`projectSha256` 分别绑定原生序列和 `project.concat` 全文件 SHA-256。另存后改过内容或切换标签时，请从原稿重新导出配方。旧报告仅兼容单序列工程。对照报告逐项验证原生片段、字幕角色，以及报告中提供的轨道和起止时刻。缺少工程摘要的旧报告无法区分所有 ID、角色和时刻都相同的替换件。
+
+宿主只根据目标工程判定是否可复制整轨。已导入工程须与目标时间线、轨道、片段和引用媒体一致。未剪单片须与目标画幅、媒体路径、尺寸、帧率和长度一致。主视频区间必须按顺序覆盖全片，来源时间与时间线逐段一致。其他视频层也必须取自同一时刻。锁轨或无法证明一致时，宿主只适配原有可编辑字幕。缺字幕则返回转录入口。字幕换装和包装都用原生 `Model::is_caption` 排除独立标题。
+
+`kaipai-import.json` 与 `project.concat` 仍为必需文件。同目录可放 `kaipai-manifest.json`，协议为 [kaipai-manifest-v1](kaipai-manifest-schema.json)。[最小示例](../src/crates/concat-host/src/kaipai/manifest/minimal.json) 和 [完整示例](../src/crates/concat-host/src/kaipai/manifest/full.json) 共用于 Rust 解析、回读及实际规划。文件缺失时继续使用原生工程和报告。文件存在时，语法、协议、SEC、画布尺寸、可选的 `sourceSequence` 与工程当前序列不符会中止规划。清单不执行脚本，不解析任意外部资源路径。
+
+- 旧清单中的 `scenes`、`transitions`、`stickers` 数组改为带 `state`、`items` 的对象。未观测写 `unobserved`，已确认零项写 `empty`，二者均配空数组。有观测项写 `observed` 并附非空数组。旧空数组缺少观测依据时只能迁为未观测。字幕角色把旧 `stm`、`role` 合成稳定唯一的 `id`，把 `slotId` 迁到 `slot`。补齐非空的 `sourceSignature`、`manifestHash`、`recipeHash`、`adapterVersion`。未知字段和旧形状会被拒绝。区间先后、角色 ID 去重及关键帧越界由 Rust 追加校验。
+- 只有 `exact` 证据、全部效果和音频均声明精确、无未支持能力时才允许继续检查同源复制。清单本身不能授权复制。字幕适配按前两个角色选主锚点和堆叠锚点，只将 `exact` 或 `native-approx` 的 `camera` 项作为运镜次数。未知证据、禁止回退的 `unknownPolicy=reject` 或需要静态回退却未允许时停止适配。其余效果仍依赖原生工程支持，不保证逐项渲染。
+- 复用键 `p9` 汇入原生来源记录、锁轨、实际使用的配方记录、报告角色、清单与版本标识、排版和辅助音效结果。清单声明的签名用于标识版本，不能代替本地来源检查。仅刷新封面、入库状态或未选候选不会重建版本。旧版保留为普通可编辑序列。源媒体、已使用的本地包及字体文件在 512 KiB 以内取内容摘要，大文件取长度、修改时间与头中尾各 16 KiB 采样。相同长度和时间且只改动采样外区域的大文件可能无法区分。
+
 ### 回归检查
+
+无需私有样本可在 `src` 下执行 `cargo test --locked -p concat-host --lib kaipai` 和 `cargo test --locked -p concat --lib studio::kaipai`。覆盖跨样片剪点、文稿、媒体和画幅，清单读写与规划，参考工程等长同时间替换、辅助音效、封面、重开复用，以及独立标题、锁轨与撤销。同步上游时核对 `Model::is_caption`、`TimeMap::source_at` 及原生项目文件中 `sequences`、`lanes`、`items`、`media` 的表名和 ID 编码。校验 Schema 可在仓库根目录、具备 Python `jsonschema` 的环境下执行下列命令。
+
+```sh
+python -c "import json, pathlib, jsonschema; read=lambda p:json.loads(pathlib.Path(p).read_text(encoding='utf8')); v=jsonschema.Draft202012Validator(read('docs/kaipai-manifest-schema.json')); [v.validate(read(p)) for p in pathlib.Path('src/crates/concat-host/src/kaipai/manifest').glob('*.json')]"
+```
 
 在 `src` 下执行 `cargo test --locked -p concat-import --lib kaipai` 和 `cargo test --locked -p concat-host --lib kaipai -- --include-ignored`。有本地样本的机器可用 `cargo test --locked -p concat --lib studio::kaipai -- --include-ignored`。其中单项素材分类测试不需要本地资源，整目录测试需要视频目录下的 P4 和 P7 参考工程。批量验证需要同时检查保存重读和回切是否复用，另做渲染抽帧对照。能建立时间线不等于视觉还原。
 

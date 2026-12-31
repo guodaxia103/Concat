@@ -1,0 +1,35 @@
+{
+  "schema": "kaipai-manifest-v1",
+  "sourceSignature": "source",
+  "manifestHash": "manifest",
+  "recipeHash": "recipe",
+  "adapterVersion": "1",
+  "template": {
+    "code": "SEC0078",
+    "name": "Minimal"
+  },
+  "evidence": {
+    "level": "exact"
+  },
+  "canvas": {
+    "width": 1920,
+    "height": 1080
+  },
+  "captionRoles": [],
+  "animations": [],
+  "scenes": {
+    "state": "empty",
+    "items": []
+  },
+  "transitions": {
+    "state": "unobserved",
+    "items": []
+  },
+  "stickers": {
+    "state": "unobserved",
+    "items": []
+  },
+  "audio": [],
+  "capabilities": {},
+  "fallback": {}
+}

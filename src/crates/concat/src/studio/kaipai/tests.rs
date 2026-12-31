@@ -326,3 +326,55 @@ fn category_grid_preserves_membership_rank_and_incomplete_rows() {
     assert_eq!(flat.len(), 2);
     assert_eq!(flat[1].top, 0.);
 }
+
+#[test]
+fn dress_respects_native_caption_identity_locks_and_undo() {
+    use concat_doc::{Budget, Entry, History, Origin};
+    let bench = Bench::new();
+    let lane = bench.main_lane();
+    let asset = test_asset("dress", vec![sample(&bench)]);
+    let mut draft = bench.document.begin("Captions", Origin(0));
+    let mut own = sample(&bench).item;
+    own.own_title = true;
+    own.picture.offset_x.value = 0.2;
+    let title = doc_view::title_mut(&mut own).unwrap();
+    title.font_family = "Original".into();
+    draft
+        .lanes
+        .update(lane, |l| {
+            l.captions = Some(model::CaptionLook::of(title, 0.2))
+        })
+        .unwrap();
+    let id = draft.mint().unwrap();
+    draft.items.insert(id, own.clone()).unwrap();
+    let only = draft.commit().unwrap().into_document();
+    assert!(matches!(
+        apply::dress(&only, &asset, |_| false),
+        Err("kaipai.needCaptions")
+    ));
+    let mut draft = only.begin("Mixed", Origin(0));
+    let cue = draft.mint().unwrap();
+    let mut caption = own.clone();
+    caption.own_title = false;
+    caption.start = doc_view::tick(4.);
+    draft.items.insert(cue, caption.clone()).unwrap();
+    let mixed = draft.commit().unwrap().into_document();
+    assert!(matches!(
+        apply::dress(&mixed, &asset, |_| true),
+        Err("kaipai.needCaptions")
+    ));
+    let edit = apply::dress(&mixed, &asset, |_| false).unwrap();
+    let mut history = History::<Doc, (), ()>::new(mixed, Budget::default());
+    let commit = concat_doc::commands::run(history.current(), &edit, Origin(0))
+        .unwrap()
+        .commit
+        .unwrap();
+    history
+        .record(commit, Entry::new(vec![()], (), ()))
+        .unwrap();
+    assert_eq!(doc_view::item(history.current(), id), Some(&own));
+    assert_ne!(doc_view::item(history.current(), cue), Some(&caption));
+    let restored = history.undo().unwrap().document;
+    assert_eq!(doc_view::item(&restored, id), Some(&own));
+    assert_eq!(doc_view::item(&restored, cue), Some(&caption));
+}

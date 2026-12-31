@@ -2,20 +2,33 @@
 //! Translate simultaneous lines together, including their entrance keys.
 use super::*;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize)]
 struct Anchor {
     x: f64,
     y: f64,
     zoom: f64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize)]
 pub(super) struct Anchors {
     speech: Anchor,
     stacked: Anchor,
 }
 
 impl Anchors {
+    pub(super) fn manifest(roles: &[super::super::manifest::CaptionRole]) -> Option<Self> {
+        let convert = |role: &super::super::manifest::CaptionRole| Anchor {
+            x: role.anchor.x - 0.5,
+            y: role.anchor.y - 0.5,
+            zoom: role.scale.clamp(0.65, 1.6),
+        };
+        let speech = convert(roles.first()?);
+        Some(Self {
+            speech,
+            stacked: roles.get(1).map_or(speech, convert),
+        })
+    }
+
     pub(super) fn observed(p: &Profile) -> Option<Self> {
         let main = p.primary()?;
         let convert = |r: &catalog::Role| Anchor {

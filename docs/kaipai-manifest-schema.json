@@ -2,6 +2,253 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "kaipai-manifest-v1",
   "type": "object",
+  "properties": {
+    "schema": {
+      "const": "kaipai-manifest-v1"
+    },
+    "adapterVersion": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "sourceSequence": {
+      "type": "string"
+    },
+    "sourceSignature": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "manifestHash": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "recipeHash": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "template": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "pattern": "^SEC[0-9]{4}$"
+        },
+        "name": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "name"
+      ]
+    },
+    "evidence": {
+      "type": "object",
+      "properties": {
+        "level": {
+          "enum": [
+            "exact",
+            "measured",
+            "package",
+            "inferred",
+            "unknown"
+          ]
+        },
+        "source": {
+          "type": "string"
+        },
+        "confidence": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "canvas": {
+      "type": "object",
+      "properties": {
+        "width": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16384
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16384
+        },
+        "coordinateSpace": {
+          "const": "top-left-normalized-center"
+        },
+        "safeArea": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "left": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 0.5
+                },
+                "top": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 0.5
+                },
+                "right": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 0.5
+                },
+                "bottom": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 0.5
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "captionRoles": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/role"
+      }
+    },
+    "animations": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/effect"
+      }
+    },
+    "scenes": {
+      "$ref": "#/$defs/observed"
+    },
+    "transitions": {
+      "$ref": "#/$defs/observed"
+    },
+    "stickers": {
+      "$ref": "#/$defs/observed"
+    },
+    "audio": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "packageId": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "startMs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9223372036854775807
+          },
+          "endMs": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9223372036854775807
+          },
+          "sourceAsset": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/asset"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "evidence": {
+            "enum": [
+              "exact",
+              "measured",
+              "package",
+              "inferred",
+              "unknown"
+            ]
+          },
+          "fidelity": {
+            "enum": [
+              "exact",
+              "native-approx",
+              "static-fallback",
+              "unsupported"
+            ]
+          },
+          "gain": {
+            "type": "number"
+          },
+          "pan": {
+            "type": "number"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "endMs"
+        ]
+      }
+    },
+    "capabilities": {
+      "type": "object",
+      "properties": {
+        "effects": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "subtitles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "unsupported": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "fallback": {
+      "type": "object",
+      "properties": {
+        "allowStatic": {
+          "type": "boolean"
+        },
+        "unknownPolicy": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false,
   "required": [
     "schema",
     "adapterVersion",
@@ -20,39 +267,62 @@
     "capabilities",
     "fallback"
   ],
-  "properties": {
-    "schema": {
-      "const": "kaipai-manifest-v1"
-    },
-    "template": {
+  "$defs": {
+    "asset": {
       "type": "object",
-      "required": [
-        "code",
-        "name"
-      ],
       "properties": {
-        "code": {
+        "id": {
           "type": "string",
-          "pattern": "^SEC[0-9]+$"
+          "pattern": "\\S"
         },
-        "name": {
-          "type": "string"
+        "path": {
+          "type": "string",
+          "pattern": "^(?![/\\\\])(?!.*://)"
         },
-        "category": {
+        "sha256": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-fA-F]{64})?$"
+        },
+        "kind": {
           "type": "string"
         }
       },
-      "additionalProperties": false
-    },
-    "evidence": {
-      "type": "object",
+      "additionalProperties": false,
       "required": [
-        "level",
-        "source",
-        "confidence"
-      ],
+        "id"
+      ]
+    },
+    "effect": {
+      "type": "object",
       "properties": {
-        "level": {
+        "packageId": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "startMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        },
+        "endMs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775807
+        },
+        "sourceAsset": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/asset"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "evidence": {
           "enum": [
             "exact",
             "measured",
@@ -61,143 +331,221 @@
             "unknown"
           ]
         },
-        "source": {
+        "fidelity": {
+          "enum": [
+            "exact",
+            "native-approx",
+            "static-fallback",
+            "unsupported"
+          ]
+        },
+        "layer": {
+          "type": "integer",
+          "minimum": -2147483648,
+          "maximum": 2147483647
+        },
+        "params": {},
+        "keyframes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "timeMs": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9223372036854775807
+              },
+              "value": {},
+              "easing": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "timeMs"
+            ]
+          }
+        },
+        "fallback": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "mode": {
+                  "enum": [
+                    "exact",
+                    "native-approx",
+                    "static-fallback",
+                    "unsupported"
+                  ]
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "sourceAsset": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/asset"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "mode"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "startMs",
+        "endMs"
+      ]
+    },
+    "observed": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "enum": [
+            "observed",
+            "empty",
+            "unobserved"
+          ]
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/effect"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "state",
+        "items"
+      ],
+      "if": {
+        "properties": {
+          "state": {
+            "const": "observed"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "items": {
+            "minItems": 1
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "items": {
+            "maxItems": 0
+          }
+        }
+      }
+    },
+    "role": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "slotFamily": {
           "type": "string"
         },
-        "confidence": {
+        "slot": {
+          "type": "string"
+        },
+        "anchor": {
+          "type": "object",
+          "properties": {
+            "x": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "y": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "x",
+            "y"
+          ]
+        },
+        "scale": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "fixedEdges": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "alignment": {
+          "type": "string"
+        },
+        "maxLines": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "lineSpacing": {
+          "type": "number"
+        },
+        "maxWidth": {
           "type": "number",
           "minimum": 0,
           "maximum": 1
-        }
-      },
-      "additionalProperties": false
-    },
-    "canvas": {
-      "type": "object",
-      "required": [
-        "coordinateSpace",
-        "safeArea"
-      ],
-      "properties": {
-        "coordinateSpace": {
-          "enum": [
-            "top-left-normalized-center"
-          ]
         },
-        "safeArea": {
+        "segmentationStrategy": {
+          "type": "string"
+        },
+        "wordTimingStrategy": {
+          "type": "string"
+        },
+        "highlight": {
           "type": "object",
-          "required": [
-            "left",
-            "right",
-            "top",
-            "bottom"
-          ],
-          "additionalProperties": {
-            "type": "number",
-            "minimum": 0,
-            "maximum": 0.5
-          }
-        }
-      },
-      "additionalProperties": false
-    },
-    "captionRoles": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "required": [
-          "stm",
-          "role",
-          "anchor"
-        ],
-        "properties": {
-          "stm": {
-            "type": "string"
-          },
-          "role": {
-            "type": "string"
-          },
-          "slotFamily": {
-            "type": "string"
-          },
-          "slotId": {
-            "type": "string"
-          },
-          "anchor": {
-            "type": "object",
-            "required": [
-              "x",
-              "y"
-            ],
-            "additionalProperties": {
-              "type": "number"
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "keywordColor": {
+              "type": "string"
+            },
+            "wordMode": {
+              "type": "string"
             }
           },
-          "scale": {
-            "type": "number",
-            "exclusiveMinimum": 0
-          },
-          "fixedEdge": {
-            "enum": [
-              "none",
-              "left",
-              "right"
-            ]
-          },
-          "breakPolicy": {
-            "enum": [
-              "preserve-source",
-              "split-on-overflow",
-              "line-breaks"
-            ]
-          },
-          "wordTimingPolicy": {
-            "enum": [
-              "strict",
-              "fallback-static"
-            ]
-          }
-        },
-        "additionalProperties": true
-      }
-    },
-    "animations": {
-      "type": "array"
-    },
-    "scenes": {
-      "type": "array"
-    },
-    "transitions": {
-      "type": "array"
-    },
-    "stickers": {
-      "type": "array"
-    },
-    "audio": {
-      "type": "array"
-    },
-    "capabilities": {
-      "type": "object"
-    },
-    "fallback": {
-      "type": "object"
-    },
-    "adapterVersion": {
-      "type": "string",
-      "minLength": 1
-    },
-    "sourceSignature": {
-      "type": "string",
-      "minLength": 1
-    },
-    "manifestHash": {
-      "type": "string",
-      "minLength": 1
-    },
-    "recipeHash": {
-      "type": "string",
-      "minLength": 1
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id"
+      ]
     }
-  },
-  "additionalProperties": false
+  }
 }

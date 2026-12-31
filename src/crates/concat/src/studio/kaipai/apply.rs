@@ -242,6 +242,7 @@ pub(super) fn dress(doc: &Doc, asset: &Asset, locked: impl Fn(LaneId) -> bool) -
             path: path.clone(),
         });
     }
+    let fitted = concat_host::kaipai::pack::fitted_captions(doc, title);
     let mut changed = false;
     for lane in doc_view::lanes(doc) {
         if locked(lane) {
@@ -250,7 +251,7 @@ pub(super) fn dress(doc: &Doc, asset: &Asset, locked: impl Fn(LaneId) -> bool) -
         let Some(current) = doc_view::lane(doc, lane).and_then(|l| l.captions.as_ref()) else {
             continue;
         };
-        if !doc_view::on_lane(doc, lane).any(|(_, item)| doc_view::title(item).is_some()) {
+        if !fitted.iter().any(|(_, track, _)| *track == lane) {
             continue;
         }
         commands.push(Command::SetCaptionLook {
@@ -264,7 +265,7 @@ pub(super) fn dress(doc: &Doc, asset: &Asset, locked: impl Fn(LaneId) -> bool) -
     }
     // Keep the lane preset for future captions, then size current items
     // individually. Both changes belong to the same undo step.
-    for (item, lane, title) in concat_host::kaipai::pack::fitted_captions(doc, title) {
+    for (item, lane, title) in fitted {
         if !locked(lane) {
             commands.push(Command::UpdateClip {
                 item,

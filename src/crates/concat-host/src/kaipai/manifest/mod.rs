@@ -63,51 +63,80 @@ fn default_canvas_coordinate_space() -> String {
     "top-left-normalized-center".into()
 }
 
-fn default_observation_state() -> ObservationState {
-    ObservationState::Unobserved
-}
-
 /// A complete, JSON-compatible KaiPai manifest.
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub schema: String,
     /// Stable identity fields are written beside generated sequences so a
     /// second A→B→A switch can reuse the existing result safely.
     #[serde(default, rename = "sourceSequence")]
     pub source_sequence: String,
-    #[serde(default, rename = "sourceSignature")]
+    #[serde(rename = "sourceSignature")]
     pub source_signature: String,
-    #[serde(default, rename = "manifestHash")]
+    #[serde(rename = "manifestHash")]
     pub manifest_hash: String,
-    #[serde(default, rename = "recipeHash")]
+    #[serde(rename = "recipeHash")]
     pub recipe_hash: String,
-    #[serde(default, rename = "adapterVersion")]
+    #[serde(rename = "adapterVersion")]
     pub adapter_version: String,
-    #[serde(default)]
     pub template: TemplateIdentity,
-    #[serde(default)]
     pub evidence: Evidence,
-    #[serde(default)]
     pub canvas: Canvas,
-    #[serde(default, rename = "captionRoles")]
+    #[serde(rename = "captionRoles")]
     pub caption_roles: Vec<CaptionRole>,
-    #[serde(default)]
     pub animations: Vec<EffectSpec>,
-    #[serde(default)]
     pub scenes: ObservedEffects,
-    #[serde(default)]
     pub transitions: ObservedEffects,
-    #[serde(default)]
     pub stickers: ObservedEffects,
-    #[serde(default)]
     pub audio: Vec<AudioSpec>,
-    #[serde(default)]
     pub capabilities: Capabilities,
-    #[serde(default)]
     pub fallback: FallbackPolicy,
 }
 
 impl Manifest {
+    /// An external declaration can narrow, never grant, permission to copy.
+    pub(crate) fn can_copy(&self) -> bool {
+        self.evidence.level == EvidenceLevel::Exact
+            && self.capabilities.unsupported.is_empty()
+            && self
+                .animations
+                .iter()
+                .chain(&self.scenes.items)
+                .chain(&self.stickers.items)
+                .chain(&self.transitions.items)
+                .all(|e| e.fidelity == Fidelity::Exact)
+            && self.audio.iter().all(|e| e.fidelity == Fidelity::Exact)
+    }
+
+    pub(crate) fn can_adapt(&self) -> bool {
+        self.fallback.unknown_policy != "reject"
+            && self.evidence.level != EvidenceLevel::Unknown
+            && self
+                .animations
+                .iter()
+                .chain(&self.scenes.items)
+                .chain(&self.stickers.items)
+                .chain(&self.transitions.items)
+                .all(|e| {
+                    (e.fidelity != Fidelity::StaticFallback
+                        && e.fallback
+                            .as_ref()
+                            .is_none_or(|f| f.mode != Fidelity::StaticFallback))
+                        || self.fallback.allow_static
+                })
+    }
+
+    pub(crate) fn camera_count(&self) -> usize {
+        self.scenes
+            .items
+            .iter()
+            .filter(|e| {
+                e.kind == "camera" && matches!(e.fidelity, Fidelity::Exact | Fidelity::NativeApprox)
+            })
+            .count()
+    }
+
     /// Parse and validate a manifest in one operation.
     pub fn parse(bytes: &[u8]) -> Result<Self, ManifestError> {
         let manifest: Self = serde_json::from_slice(bytes)
@@ -126,6 +155,16 @@ impl Manifest {
         let mut errors = Vec::new();
         if self.schema != SCHEMA {
             errors.push(format!("schema must be {SCHEMA}"));
+        }
+        for (name, value) in [
+            ("sourceSignature", &self.source_signature),
+            ("manifestHash", &self.manifest_hash),
+            ("recipeHash", &self.recipe_hash),
+            ("adapterVersion", &self.adapter_version),
+        ] {
+            if value.trim().is_empty() {
+                errors.push(format!("{name} must not be empty"));
+            }
         }
         if !valid_template_code(&self.template.code) {
             errors.push(format!("invalid template code {:?}", self.template.code));
@@ -213,6 +252,7 @@ impl Manifest {
 
 /// A template's stable identity. `code` is the KaiPai SEC identifier.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct TemplateIdentity {
     pub code: String,
     #[serde(default)]
@@ -222,6 +262,7 @@ pub struct TemplateIdentity {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Evidence {
     #[serde(default = "default_evidence")]
     pub level: EvidenceLevel,
@@ -249,6 +290,7 @@ impl Default for Evidence {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Canvas {
     #[serde(default = "default_canvas_width")]
     pub width: u32,
@@ -283,6 +325,7 @@ impl Default for Canvas {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct SafeArea {
     #[serde(default)]
     pub left: f64,
@@ -295,6 +338,7 @@ pub struct SafeArea {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct CaptionRole {
     pub id: String,
     #[serde(default, rename = "slotFamily")]
@@ -336,12 +380,14 @@ fn default_max_width() -> f64 {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Anchor {
     pub x: f64,
     pub y: f64,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Highlight {
     #[serde(default)]
     pub enabled: bool,
@@ -354,6 +400,7 @@ pub struct Highlight {
 /// A timed visual effect. Unknown parameter objects are retained verbatim for
 /// audit and a future handler, but are never executed by this module.
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct EffectSpec {
     #[serde(default, rename = "packageId")]
     pub package_id: String,
@@ -381,6 +428,7 @@ pub struct EffectSpec {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Keyframe {
     #[serde(rename = "timeMs")]
     pub time_ms: i64,
@@ -391,6 +439,7 @@ pub struct Keyframe {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct AssetRef {
     pub id: String,
     #[serde(default)]
@@ -402,6 +451,7 @@ pub struct AssetRef {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct FallbackSpec {
     pub mode: Fidelity,
     #[serde(default)]
@@ -421,10 +471,9 @@ pub enum ObservationState {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ObservedEffects {
-    #[serde(default = "default_observation_state")]
     pub state: ObservationState,
-    #[serde(default)]
     pub items: Vec<EffectSpec>,
 }
 
@@ -438,6 +487,7 @@ impl Default for ObservedEffects {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct AudioSpec {
     #[serde(default, rename = "packageId")]
     pub package_id: String,
@@ -460,6 +510,7 @@ pub struct AudioSpec {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Capabilities {
     #[serde(default)]
     pub effects: Vec<String>,
@@ -470,6 +521,7 @@ pub struct Capabilities {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct FallbackPolicy {
     #[serde(default, rename = "allowStatic")]
     pub allow_static: bool,
@@ -552,6 +604,9 @@ fn validate_effect(name: &str, effect: &EffectSpec, errors: &mut Vec<String>) {
 }
 
 fn validate_observed(name: &str, effects: &ObservedEffects, errors: &mut Vec<String>) {
+    if effects.state == ObservationState::Observed && effects.items.is_empty() {
+        errors.push(format!("{name} marked observed but contains no items"));
+    }
     if effects.state == ObservationState::Empty && !effects.items.is_empty() {
         errors.push(format!("{name} marked empty but contains items"));
     }
@@ -580,23 +635,41 @@ mod tests {
     use super::*;
 
     fn sample() -> String {
-        r#"
-        {
-          "schema":"kaipai-manifest-v1",
-          "template":{"code":"SEC0078","name":"轻透雅粉","version":"1"},
-          "evidence":{"level":"package","source":"draft","confidence":0.9},
-          "canvas":{"width":1080,"height":1920,"coordinateSpace":"top-left-normalized-center"},
-          "captionRoles":[{"id":"STM-main","slotFamily":"STM","slot":"1","anchor":{"x":0.5,"y":0.78},"scale":1,"maxLines":2,"maxWidth":0.86}],
-          "animations":[],
-          "scenes":{"state":"empty","items":[]},
-          "transitions":{"state":"observed","items":[{"packageId":"603000300","kind":"push","startMs":0,"endMs":500,"fidelity":"native-approx"}]},
-          "stickers":{"state":"unobserved","items":[]},
-          "audio":[],
-          "capabilities":{"effects":["push"],"subtitles":["STM"]},
-          "fallback":{"allowStatic":true,"unknownPolicy":"audit"}
+        include_str!("full.json").into()
+    }
+
+    #[test]
+    fn manifest_fixtures_roundtrip_and_reject_missing_identity_or_legacy_shapes() {
+        for json in [include_str!("minimal.json"), include_str!("full.json")] {
+            let m = Manifest::parse_str(json).unwrap();
+            let saved = serde_json::to_vec(&m).unwrap();
+            let reopened = Manifest::parse(&saved).unwrap();
+            assert_eq!(saved, serde_json::to_vec(&reopened).unwrap());
+            let v: Value = serde_json::from_str(json).unwrap();
+            for key in [
+                "adapterVersion",
+                "sourceSignature",
+                "manifestHash",
+                "recipeHash",
+            ] {
+                let mut bad = v.clone();
+                bad.as_object_mut().unwrap().remove(key);
+                assert!(Manifest::parse_str(&bad.to_string()).is_err());
+                bad[key] = Value::from(" ");
+                assert!(Manifest::parse_str(&bad.to_string()).is_err());
+            }
+            for key in ["scenes", "transitions", "stickers"] {
+                for value in [
+                    serde_json::json!([]),
+                    serde_json::json!({}),
+                    serde_json::json!({"state":"observed","items":[]}),
+                ] {
+                    let mut bad = v.clone();
+                    bad[key] = value;
+                    assert!(Manifest::parse_str(&bad.to_string()).is_err());
+                }
+            }
         }
-        "#
-        .into()
     }
 
     #[test]

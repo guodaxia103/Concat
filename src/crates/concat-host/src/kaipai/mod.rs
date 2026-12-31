@@ -234,6 +234,7 @@ impl Prepared {
             )
             .map_err(|e| e.to_string())?;
             let mut report = self.plan.report.clone();
+            pack::bind_project(&mut report, &self.plan.document)?;
             match visuals::masks(root, &self.plan.document) {
                 Ok(count) => report["portraitMasks"] = json!(count),
                 Err(e) => {

@@ -13,6 +13,10 @@ use std::{
 mod adaptive;
 mod catalog;
 mod placement;
+mod report;
+pub(super) use report::bind_project;
+mod signature;
+use super::manifest::Manifest;
 pub use adaptive::fitted_captions;
 pub use catalog::{Palette, Profile};
 #[cfg(test)]
@@ -55,27 +59,6 @@ fn rows(doc: &Model, seq: SequenceId) -> impl Iterator<Item = (ItemId, &Item)> {
     })
 }
 
-// Limit the signature to the source. Editing a generated version never
-// invalidates another version. Include referenced assets but not bin additions.
-fn signature(doc: &Model, seq: SequenceId, locked: &HashSet<LaneId>) -> String {
-    let mut hash = Sha256::new();
-    hash.update(format!("{:?}", doc.sequences.get(seq)));
-    for (id, _) in doc.lanes.index().of(seq) {
-        hash.update(format!(
-            "{id}:{:?}:{}",
-            doc.lanes.get(id),
-            locked.contains(&id)
-        ));
-    }
-    for (id, item) in rows(doc, seq) {
-        hash.update(format!("{id}:{item:?}"));
-        for m in item.media() {
-            hash.update(format!("{:?}", doc.media.get(m)));
-        }
-    }
-    format!("{:x}", hash.finalize())
-}
-
 /// The application can switch tabs without reading a template from disk.
 pub enum Plan {
     /// An existing version or the original.
@@ -90,6 +73,7 @@ struct Recipe {
     doc: Document<Model>,
     seq: SequenceId,
     roles: BTreeMap<String, String>,
+    manifest: Option<Manifest>,
     accent: Option<Color>,
     anchors: Option<placement::Anchors>,
     scenes: Option<usize>,
@@ -119,23 +103,35 @@ impl Recipe {
         if report["template"] != code {
             return Err("Wrong template".into());
         }
-        let mut roles = BTreeMap::new();
-        for record in report["objects"].as_array().ok_or("Missing mapping")? {
-            let kind = record["kind"].as_str().unwrap_or_default();
-            for row in record["items"].as_array().into_iter().flatten() {
-                if let Some(id) = row["id"].as_str() {
-                    roles.insert(id.into(), kind.to_owned());
-                }
-            }
-        }
-        let doc = concat_doc::file::read(&fs::read(local(&path, "project.concat")?)?)
+        let project = fs::read(local(&path, "project.concat")?)?;
+        let doc = concat_doc::file::read(&project)
             .map_err(|e| e.to_string())?
             .document;
         let seq = doc.view.showing.ok_or("Missing timeline")?;
+        let roles = report::roles(&report, &project, &doc, seq)?;
+        let manifest = match fs::symlink_metadata(path.join("kaipai-manifest.json")) {
+            Ok(_) => Some(Manifest::parse(&fs::read(local(
+                &path,
+                "kaipai-manifest.json",
+            )?)?)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        if let Some(m) = &manifest {
+            let frame = &doc.sequences.get(seq).ok_or("Missing reference")?.frame;
+            if m.template.code != code
+                || (!m.source_sequence.is_empty() && m.source_sequence != seq.to_string())
+                || m.canvas.width != frame.width.get()
+                || m.canvas.height != frame.height.get()
+            {
+                return Err("Manifest does not describe this template".into());
+            }
+        }
         Ok(Self {
             doc,
             seq,
             roles,
+            manifest,
             accent: None,
             anchors: None,
             scenes: report["objects"]
@@ -158,7 +154,16 @@ impl Recipe {
             return false;
         }
         // A pristine imported timeline or a single unmodified full-length source.
-        if rows(doc, seq).eq(rows(&self.doc, self.seq))
+        if self.manifest.as_ref().is_some_and(|m| !m.can_copy()) {
+            return false;
+        }
+        if seq == self.seq
+            && self
+                .doc
+                .sequences
+                .get(self.seq)
+                .is_some_and(|r| r.as_ref() == base.as_ref())
+            && rows(doc, seq).eq(rows(&self.doc, self.seq))
             && doc
                 .lanes
                 .index()
@@ -184,6 +189,8 @@ impl Recipe {
             || clip.picture != Picture::default()
             || clip.sound != Sound::default()
             || !clip.nested_ids().is_empty()
+            || !clip.unheard.is_empty()
+            || clip.link.is_some()
             || doc
                 .lanes
                 .get(clip.lane)
@@ -194,25 +201,72 @@ impl Recipe {
         let Some(m) = doc.media.get(cut.media) else {
             return false;
         };
-        let Some((_, first)) = rows(&self.doc, self.seq).find(|(id, _)| {
-            self.roles
+        if m.kind != MediaKind::Video
+            || m.placeholder
+            || m.path.is_empty()
+            || m.size.is_none()
+            || m.length != Some(clip.len)
+        {
+            return false;
+        }
+        // The target's entire main track must partition this take, in order,
+        // without gaps, repeats, trims or speed changes. Additional video
+        // layers may only sample the same take at the same source time.
+        let mut intervals = Vec::new();
+        for (id, item) in rows(&self.doc, self.seq) {
+            let primary = self
+                .roles
                 .get(&id.to_string())
-                .is_some_and(|s| s == "video")
-        }) else {
-            return false;
-        };
-        let Content::Media(v) = &first.content else {
-            return false;
-        };
-        let Some(src) = self.doc.media.get(v.media) else {
-            return false;
-        };
-        src.path == m.path
-            && src.length == m.length
-            && src.size == m.size
-            && m.length.is_some_and(|len| {
-                (len.dur().display_seconds() - clip.len.dur().display_seconds()).abs() < 0.002
-            })
+                .is_some_and(|r| r == "video");
+            let Content::Media(v) = &item.content else {
+                if primary {
+                    return false;
+                }
+                continue;
+            };
+            let Some(src) = self.doc.media.get(v.media) else {
+                return false;
+            };
+            if !primary && src.kind != MediaKind::Video {
+                continue;
+            }
+            let Some(end) = item.end() else {
+                return false;
+            };
+            if src.kind != MediaKind::Video
+                || src.placeholder
+                || src.path != m.path
+                || src.length != m.length
+                || src.size != m.size
+                || src.rate != m.rate
+                || v.take != Take::Whole
+                || v.stream.is_some()
+                || v.enhanced.is_some()
+                || !matches!(
+                    v.time,
+                    TimeMap::Linear {
+                        speed: Speed::NORMAL,
+                        ..
+                    }
+                )
+                || v.time.source_at(item.offset) != Some(item.start)
+                || end > Tick::ZERO + clip.len.dur()
+            {
+                return false;
+            }
+            if primary {
+                intervals.push((item.start, end));
+            }
+        }
+        intervals.sort_unstable();
+        let mut next = Tick::ZERO;
+        for (begin, end) in intervals {
+            if begin != next {
+                return false;
+            }
+            next = end;
+        }
+        next == Tick::ZERO + clip.len.dur()
     }
 }
 
@@ -331,6 +385,18 @@ pub fn plan(
     build(doc, root, style, None, locked)
 }
 
+/// A profile needs a text sample for inference, but none is installed.
+#[derive(Debug)]
+pub struct MissingPresets;
+
+impl std::fmt::Display for MissingPresets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Missing template presets")
+    }
+}
+
+impl std::error::Error for MissingPresets {}
+
 /// Plan from local switch observations and native material samples.
 /// No user-supplied folder names or paths are resolved from the inventory.
 pub fn plan_profile(
@@ -371,24 +437,48 @@ fn build(
     // Only use explicitly published imports, never arbitrary open projects.
     // A new capture supersedes the old approximation without overwriting edits.
     let captured = root.join("开拍配方").join(code);
-    let mut version = format!("p8:{}", signature(doc, from, locked));
     let has_capture = captured.try_exists()?;
-    if has_capture {
-        if !captured.canonicalize()?.starts_with(root.canonicalize()?) {
-            return Err("Invalid capture directory".into());
+    if !has_capture
+        && custom.is_some_and(|(p, palette)| !p.candidate.is_empty() && palette.looks.is_empty())
+    {
+        return Err(MissingPresets.into());
+    }
+    let mut recipe = if has_capture {
+        Recipe::read(root, &captured, code)?
+    } else {
+        Recipe::load(root, style)?
+    };
+    if !recipe.roles.values().any(|kind| kind == "video")
+        || !recipe.roles.values().any(|kind| kind == "caption")
+    {
+        return Err("Incomplete template roles".into());
+    }
+    let exact = recipe.matches(doc, from)
+        && !doc
+            .lanes
+            .index()
+            .of(from)
+            .any(|(id, _)| locked.contains(&id));
+    if !exact && !rows(doc, from).any(|(_, i)| adaptive::caption(doc, i, locked)) {
+        return Ok(Plan::Captions);
+    }
+    if !has_capture && let Some((p, palette)) = custom {
+        catalog::customize(root, &mut recipe, p, palette)?;
+    }
+    if let Some(m) = &recipe.manifest {
+        if !exact && !m.can_adapt() {
+            return Err("Manifest forbids approximation".into());
         }
-        for file in ["kaipai-import.json", "project.concat"] {
-            let meta = local(&captured, file)?.metadata()?;
-            version.push_str(&format!(":{}:{:?}", meta.len(), meta.modified()?));
+        recipe.scenes = Some(m.camera_count());
+        if !m.caption_roles.is_empty() {
+            recipe.anchors = placement::Anchors::manifest(&m.caption_roles);
         }
     }
-    if let Some(inputs) = custom {
-        version.push_str(&format!(":{:x}", Sha256::digest(format!("{inputs:?}"))));
-    }
+    let family = catalog::family(style);
     let key = Binding {
         source: from.to_string(),
         style: code.into(),
-        version,
+        version: signature::version(doc, from, locked, &recipe, exact, family)?,
     };
     if let Some((id, _)) = doc
         .sequences
@@ -396,31 +486,6 @@ fn build(
         .find(|(_, s)| binding(s).as_ref() == Some(&key))
     {
         return Ok(Plan::Select(id));
-    }
-    let mut recipe = if has_capture {
-        Recipe::read(root, &captured, code)?
-    } else {
-        Recipe::load(root, style)?
-    };
-    let mut exact = recipe.matches(doc, from);
-    if !exact
-        && rows(doc, from).any(|(_, i)| doc.lanes.get(i.lane).is_some_and(|l| l.captions.is_some()))
-    {
-        // Compare only unchanged reference imports. Edited captions must survive.
-        exact = (0..STYLES.len())
-            .filter(|s| *s != style)
-            .any(|s| Recipe::load(root, s).is_ok_and(|r| r.matches(doc, from)));
-    }
-    exact &= !doc
-        .lanes
-        .index()
-        .of(from)
-        .any(|(id, _)| locked.contains(&id));
-    if !exact && !rows(doc, from).any(|(_, i)| adaptive::caption(doc, i, locked)) {
-        return Ok(Plan::Captions);
-    }
-    if !has_capture && let Some((p, palette)) = custom {
-        catalog::customize(root, &mut recipe, p, palette)?;
     }
     let mut draft = doc.begin(format!("一键包装 · {label}"), Origin(0));
     let id = draft.mint()?;
@@ -514,16 +579,7 @@ fn build(
         }
     } else {
         let ids = copy_layers(&mut draft, doc, from, id, false)?;
-        missing += adaptive::arrange(
-            &mut draft,
-            doc,
-            from,
-            id,
-            &recipe,
-            catalog::family(style),
-            &ids,
-            locked,
-        )?;
+        missing += adaptive::arrange(&mut draft, doc, from, id, &recipe, family, &ids, locked)?;
     }
     Ok(Plan::Create(
         Box::new(draft),
@@ -551,10 +607,16 @@ pub fn caption_version(
     {
         return Err("Not a clean source".into());
     }
+    let r = Recipe::load(root, 0)?;
+    if !r.matches(doc, from)
+        || !rows(&r.doc, r.seq).any(|(_, i)| adaptive::caption(&r.doc, i, &HashSet::new()))
+    {
+        return Err("Transcribe this source first".into());
+    }
     let key = Binding {
         source: from.to_string(),
         style: "caption".into(),
-        version: signature(doc, from, locked),
+        version: signature::version(doc, from, locked, &r, true, 0)?,
     };
     let mut d = doc.begin("字幕换装", Origin(0));
     if let Some((id, _)) = doc
@@ -567,10 +629,6 @@ pub fn caption_version(
             &concat_doc::commands::Command::SelectTimeline { sequence: id },
         )?;
         return Ok(d);
-    }
-    let r = Recipe::load(root, 0)?;
-    if !r.matches(doc, from) {
-        return Err("Transcribe this source first".into());
     }
     let seq = d.mint()?;
     let mut version = Sequence::new(
@@ -593,7 +651,7 @@ pub fn caption_version(
         d.lanes.update(lane, |l| l.captions = Some(look))?;
         for (id, _, _) in r.doc.items.index().on_lane(src) {
             let original = r.doc.items.get(id).ok_or("Caption")?;
-            if !matches!(original.content, Content::Title(_)) {
+            if !adaptive::caption(&r.doc, original, &HashSet::new()) {
                 continue;
             }
             let mut item = original.with_new_ids(&mut d)?;

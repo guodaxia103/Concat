@@ -399,10 +399,6 @@ pub(super) fn pack(studio: &mut Studio, key: i32, assets: &Assets) {
             return;
         };
         let presets = palette(&row, &assets.lock().unwrap());
-        if !row.candidate.is_empty() && presets.looks.is_empty() {
-            studio.notify(&asset_text("kaipai.presetsMissing"), true);
-            return;
-        }
         pack::plan_profile(&studio.document, &root, &row, &presets, &locked)
     } else {
         let style = key.checked_neg().and_then(|v| usize::try_from(v - 2).ok());
@@ -444,6 +440,9 @@ pub(super) fn pack(studio: &mut Studio, key: i32, assets: &Assets) {
         Ok(Plan::Captions) => {
             studio.handle(crate::Msg::Captions(crate::CaptionsMsg::Open));
             studio.notify(&asset_text("kaipai.cues"), false);
+        }
+        Err(e) if e.is::<pack::MissingPresets>() => {
+            studio.notify(&asset_text("kaipai.presetsMissing"), true);
         }
         Err(e) => {
             log::warn!("pack unavailable: {e}");

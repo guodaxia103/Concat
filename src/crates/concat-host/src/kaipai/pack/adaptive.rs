@@ -4,11 +4,9 @@
 use super::*;
 
 pub(super) fn caption(doc: &Model, item: &Item, locked: &HashSet<LaneId>) -> bool {
-    !locked.contains(&item.lane)
-        && doc
-            .lanes
-            .get(item.lane)
-            .is_some_and(|l| l.visible && l.captions.is_some())
+    doc.is_caption(item)
+        && !locked.contains(&item.lane)
+        && doc.lanes.get(item.lane).is_some_and(|l| l.visible)
         && matches!(&item.content,Content::Title(t) if !t.content.trim().is_empty())
 }
 pub(super) fn lane(d: &mut Draft<Model>, seq: SequenceId, top: bool) -> Result<LaneId> {

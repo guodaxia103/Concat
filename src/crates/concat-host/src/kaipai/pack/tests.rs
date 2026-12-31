@@ -318,3 +318,363 @@ fn progressive_lines_follow_speech_order_and_keep_the_shared_end() {
         );
     }
 }
+
+// Native documents and reports, no installed KaiPai packages or live projects.
+use serde_json::{Value, json};
+
+fn draft(path: &Path) -> Value {
+    json!({
+        "format":"actionstudio.kpfTimeline","type":"kpfTimelineDraft","schemaVersion":2,
+        "timeline":{
+            "timelineVersion":3, "size":{"width":1920,"height":1080},
+            "medias":[{"startTime":0,"endTime":3000,"resource":{
+                "assetPath":path,"durationMs":3000,"width":1920,"height":1080
+            }}]
+        }
+    })
+}
+
+fn sample(path: &Path, text: &str) -> Value {
+    let mut data = draft(path);
+    data["timeline"]["bubbles"] = json!([{"type":4,"startTime":0,"endTime":1200,
+        "bubbleFormula":{"textPieceFormulas":[{"text":text}]}}]);
+    data
+}
+
+fn import(data: &Value) -> Document<Model> {
+    concat_import::kaipai::plan(data, |_| None)
+        .unwrap()
+        .document
+}
+
+fn edit(doc: &Document<Model>, change: impl FnOnce(&mut Draft<Model>)) -> Document<Model> {
+    let mut d = doc.begin("Edit", Origin(0));
+    change(&mut d);
+    d.commit().unwrap().into_document()
+}
+
+fn shown(doc: &Model) -> impl Iterator<Item = (ItemId, &Item)> {
+    rows(doc, doc.view.showing.unwrap())
+}
+
+fn words(doc: &Model) -> Vec<&str> {
+    shown(doc)
+        .filter_map(|(_, i)| match &i.content {
+            Content::Title(t) => Some(t.content.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn publish(data: &Value, dir: &Path, style: usize) -> Document<Model> {
+    let mut plan = concat_import::kaipai::plan(data, |_| None).unwrap();
+    plan.report["template"] = json!(STYLES[style].0);
+    fs::create_dir_all(dir).unwrap();
+    fs::write(dir.join("kaipai-import.json"), plan.report.to_string()).unwrap();
+    fs::write(
+        dir.join("project.concat"),
+        concat_doc::file::write(&plan.document),
+    )
+    .unwrap();
+    plan.document
+}
+
+fn prepare(doc: &Document<Model>, root: &Path, style: usize) -> Plan {
+    plan(doc, root, Some(style), &HashSet::new()).unwrap()
+}
+
+#[test]
+fn other_pristine_sample_cannot_authorize_cuts_words_media_or_frame() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let path = root.join("movie.mp4");
+    let raw = import(&draft(&path));
+    let a = publish(&sample(&path, "Corrected"), &root.join(STYLES[0].2), 0);
+    let b = sample(&path, "Wrong");
+    let mut trimmed = b.clone();
+    trimmed["timeline"]["medias"][0]["endTime"] = json!(2500);
+    let mut square = b.clone();
+    square["timeline"]["size"]["width"] = json!(1080);
+    let other = sample(&root.join("other.mp4"), "Wrong");
+    let in_bin = edit(&a, |d| {
+        let file = d.mint().unwrap();
+        d.media
+            .insert(file, import(&other).media.iter().next().unwrap().1.clone())
+            .unwrap();
+    });
+    let timing = |doc: &Model| {
+        let (_, i) = shown(doc).next().unwrap();
+        (i.content.clone(), i.start, i.len, i.offset)
+    };
+    for (source, target) in [
+        (&a, &trimmed),
+        (&a, &square),
+        (&a, &other),
+        (&in_bin, &other),
+    ] {
+        publish(target, &root.join(STYLES[1].2), 1);
+        assert!(matches!(prepare(&raw, root, 1), Plan::Captions));
+        let edit = prepare(source, root, 1);
+        assert!(matches!(edit, Plan::Create(_, false, _)));
+        let out = apply(source, edit);
+        assert_eq!(timing(&out), timing(&a));
+        assert_eq!(words(&out), ["Corrected"]);
+    }
+    publish(&b, &root.join(STYLES[1].2), 1);
+    assert_eq!(words(&apply(&a, prepare(&a, root, 1))), ["Corrected"]);
+    let first = apply(&raw, prepare(&raw, root, 0));
+    let second = apply(&first, prepare(&first, root, 1));
+    assert!(matches!(prepare(&second,root,0),Plan::Select(id) if Some(id) == first.view.showing));
+}
+
+#[test]
+fn independent_titles_and_locked_captions_cannot_drive_packaging() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let path = root.join("video.mp4");
+    let base = publish(&sample(&path, "Speech"), &root.join(STYLES[0].2), 0);
+    let cue = shown(&base).find(|(_, i)| base.is_caption(i)).unwrap().0;
+    let title = edit(&base, |d| {
+        d.items.update(cue, |i| i.own_title = true).unwrap()
+    });
+    assert!(matches!(prepare(&title, root, 0), Plan::Captions));
+    let mixed = edit(&title, |d| {
+        let id = d.mint().unwrap();
+        let mut second = base.items.get(cue).unwrap().as_ref().clone();
+        second.start = Tick::ZERO + TickDur::from_millis(1500).unwrap();
+        d.items.insert(id, second).unwrap();
+    });
+    let fitted = fitted_captions(&mixed, &Title::default());
+    assert_eq!(fitted.len(), 1);
+    assert!(matches!(
+        plan(&mixed, root, Some(0), &HashSet::from([fitted[0].1])).unwrap(),
+        Plan::Captions
+    ));
+    let out = apply(&mixed, prepare(&mixed, root, 0));
+    let copy = shown(&out).find(|(_, i)| i.own_title).unwrap().1;
+    let mut unchanged = mixed.items.get(cue).unwrap().as_ref().clone();
+    unchanged.lane = copy.lane;
+    assert_eq!(copy, &unchanged);
+}
+
+#[test]
+fn optional_manifest_roundtrip_constrains_real_plans_before_reuse() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let dir = root.join(STYLES[0].2);
+    let doc = publish(&sample(&root.join("take.mp4"), "Original"), &dir, 0);
+    let path = dir.join("kaipai-manifest.json");
+    for (input, exact) in [
+        (include_str!("../manifest/minimal.json"), true),
+        (include_str!("../manifest/full.json"), false),
+    ] {
+        fs::write(&path, input).unwrap();
+        let edit = prepare(&doc, root, 0);
+        assert!(matches!(edit,Plan::Create(_,flag,_) if flag == exact));
+        let out = apply(&doc, edit);
+        let mut m = Manifest::parse_str(input).unwrap();
+        fs::write(&path, serde_json::to_vec(&m).unwrap()).unwrap();
+        assert!(matches!(prepare(&out, root, 0), Plan::Select(_)));
+        m.recipe_hash.push('2');
+        fs::write(&path, serde_json::to_vec(&m).unwrap()).unwrap();
+        assert!(matches!(prepare(&out, root, 0), Plan::Create(..)));
+        if !exact {
+            m.fallback.allow_static = false;
+            fs::write(&path, serde_json::to_vec(&m).unwrap()).unwrap();
+            assert!(plan(&out, root, Some(0), &HashSet::new()).is_err());
+        }
+    }
+}
+
+#[test]
+fn effective_dependencies_preserve_edits_and_invalidate_same_size_replacements() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let media = root.join("take.mp4");
+    fs::write(&media, b"old").unwrap();
+    let raw = import(&draft(&media));
+    let source = import(&sample(&media, "Speech"));
+    let reference = sample(&media, "Sample");
+    let folder = root.join(STYLES[0].2);
+    publish(&reference, &folder, 0);
+    let captioned = |doc: &Document<Model>| {
+        caption_version(doc, root, &HashSet::new())
+            .unwrap()
+            .commit()
+            .unwrap()
+            .into_document()
+    };
+    let captions = captioned(&raw);
+    let captions = apply(&captions, Plan::Select(raw.view.showing.unwrap()));
+    let original = source.view.showing.unwrap();
+    let lane = rows(&source, original).next().unwrap().1.lane;
+    let packed = apply(&source, prepare(&source, root, 0));
+    let selected = packed.view.showing.unwrap();
+    let item = rows(&packed, selected).next().unwrap().0;
+    let edited = edit(&packed, |d| {
+        d.items
+            .update(item, |i| i.name = "Hand edited".into())
+            .unwrap()
+    });
+    let reopened = concat_doc::file::read(concat_doc::file::write(&edited).as_bytes())
+        .unwrap()
+        .document;
+    assert!(matches!(prepare(&reopened,root,0), Plan::Select(id) if id == selected));
+    assert!(matches!(
+        plan(&reopened, root, Some(0), &HashSet::from([lane])).unwrap(),
+        Plan::Create(..)
+    ));
+    fs::write(&media, b"new").unwrap();
+    assert!(matches!(prepare(&reopened, root, 0), Plan::Create(..)));
+    fs::write(&media, b"old").unwrap();
+    let capture = root.join("开拍配方").join(STYLES[1].0);
+    publish(&reference, &capture, 1);
+    let captured = apply(&reopened, prepare(&reopened, root, 1));
+    for (dir, style) in [(&folder, 0), (&capture, 1)] {
+        let path = dir.join("project.concat");
+        let old = fs::metadata(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, text.replace("Sample", "Change")).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old.modified().unwrap())
+            .unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), old.len());
+        assert!(matches!(prepare(&captured, root, style), Plan::Create(..)));
+    }
+    assert_eq!(words(&captioned(&captions)), ["Change"]);
+    assert_eq!(captured.items.get(item).unwrap().name, "Hand edited");
+}
+
+#[test]
+fn profile_reuses_across_cover_refresh_but_tracks_selected_auxiliary_audio() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let sound = root.join("fx.wav");
+    fs::write(&sound, b"version1").unwrap();
+    let movie = root.join("movie.mp4");
+    let mut data = draft(&movie);
+    data["timeline"]["musics"] =
+        json!([{"startTime":0,"endTime":500,"musicFileName":sound,"durationMs":500}]);
+    let aux = publish(&data, &root.join(STYLES[1].2), 1);
+    let audio = |doc: &Model| {
+        shown(doc)
+            .find(|(_, i)| {
+                i.media()
+                    .any(|mid| doc.media.get(mid).unwrap().kind == MediaKind::Audio)
+            })
+            .map(|(id, _)| id)
+    };
+    let id = audio(&aux).unwrap();
+    let raw = edit(&aux, |d| {
+        d.items.remove(id).unwrap();
+    });
+    let mut profile = Profile {
+        code: "SEC9876".into(),
+        name: "Fixture".into(),
+        beats: vec![[0, 500]],
+        ..Default::default()
+    };
+    let style = profile.layout();
+    let template_dir = root.join(STYLES[style].2);
+    let base = publish(&sample(&movie, "Sample"), &template_dir, style);
+    let base = edit(&base, |d| {
+        let mid = d.mint().unwrap();
+        let sound = aux
+            .media
+            .iter()
+            .find(|(_, m)| m.kind == MediaKind::Audio)
+            .unwrap()
+            .1;
+        d.media.insert(mid, sound.clone()).unwrap();
+    });
+    fs::write(
+        template_dir.join("project.concat"),
+        concat_doc::file::write(&base),
+    )
+    .unwrap();
+    let palette = Palette {
+        looks: vec![Title::default()],
+        ..Default::default()
+    };
+    let plan_for = |doc: &Document<Model>, profile: &Profile| {
+        plan_profile(doc, root, profile, &palette, &HashSet::new()).unwrap()
+    };
+    let result = apply(&raw, plan_for(&raw, &profile));
+    assert!(audio(&result).is_some());
+    profile.cover = "new.jpg".into();
+    profile.stored = true;
+    profile.candidate.push("unused".into());
+    assert!(matches!(plan_for(&result, &profile), Plan::Select(_)));
+    fs::write(&sound, b"version2").unwrap();
+    assert!(matches!(plan_for(&result, &profile), Plan::Create(..)));
+    fs::write(&sound, b"version1").unwrap();
+    let updated = edit(&aux, |d| {
+        d.items.update(id, |i| i.sound.volume.value = 0.2).unwrap()
+    });
+    let project = root.join(STYLES[1].2).join("project.concat");
+    fs::write(project, concat_doc::file::write(&updated)).unwrap();
+    assert!(matches!(plan_for(&result, &profile), Plan::Create(..)));
+}
+
+#[test]
+fn published_capture_precedes_missing_presets_and_rejects_mismatched_pairs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let src = root.join("source");
+    fs::create_dir(&src).unwrap();
+    let profile = Profile {
+        code: "SEC9999".into(),
+        name: "Test".into(),
+        candidate: vec!["absent".into()],
+        ..Default::default()
+    };
+    let source = import(&sample(&root.join("movie.mp4"), "Keep this"));
+    let plan_for = |doc: &Document<Model>| {
+        plan_profile(doc, root, &profile, &Palette::default(), &HashSet::new())
+    };
+    assert!(plan_for(&source).err().unwrap().is::<MissingPresets>());
+    let mut data = sample(&src.join("offline.mp4"), "Caption");
+    data["timeline"]["formulaModel"] = json!({"identifier":profile.code});
+    fs::write(src.join("draft"), data.to_string()).unwrap();
+    let folder = root.join("开拍配方");
+    super::super::prepare(&src)
+        .unwrap()
+        .publish(folder.to_str().unwrap(), Some(&profile.code))
+        .unwrap();
+    let path = folder.join(&profile.code);
+    let project = path.join("project.concat");
+    let report_path = path.join("kaipai-import.json");
+    let original = fs::read(&project).unwrap();
+    let report: Value = serde_json::from_slice(&fs::read(&report_path).unwrap()).unwrap();
+    assert_eq!(
+        report["projectSha256"],
+        format!("{:x}", Sha256::digest(&original))
+    );
+    let result = apply(&source, plan_for(&source).unwrap());
+    assert!(
+        matches!(plan_for(&result).unwrap(),Plan::Select(id) if Some(id) == result.view.showing)
+    );
+    for other in [&source, &result] {
+        fs::write(&project, concat_doc::file::write(other)).unwrap();
+        assert!(plan_for(&result).is_err());
+    }
+    fs::write(&project, original).unwrap();
+    for key in ["id", "startMs", "lane"] {
+        let mut bad = report.clone();
+        bad["objects"][0]["items"][0][key] = serde_json::json!(777);
+        fs::write(&report_path, bad.to_string()).unwrap();
+        assert!(plan_for(&result).is_err());
+    }
+    let mut conflict = report.clone();
+    conflict["objects"]
+        .as_array_mut()
+        .unwrap()
+        .push(report["objects"][0].clone());
+    fs::write(&report_path, conflict.to_string()).unwrap();
+    assert!(plan_for(&result).is_err());
+    fs::remove_file(&report_path).unwrap();
+    assert!(plan_for(&result).is_err());
+}
