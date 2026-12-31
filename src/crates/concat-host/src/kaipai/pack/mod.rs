@@ -76,7 +76,7 @@ struct Recipe {
     manifest: Option<Manifest>,
     accent: Option<Color>,
     anchors: Option<placement::Anchors>,
-    scenes: Option<usize>,
+    camera_peaks: Vec<f64>,
     highlights: Option<usize>,
 }
 fn local(root: &Path, name: &str) -> Result<PathBuf> {
@@ -134,9 +134,7 @@ impl Recipe {
             manifest,
             accent: None,
             anchors: None,
-            scenes: report["objects"]
-                .as_array()
-                .map(|objects| objects.iter().filter(|o| o["kind"] == "scenes").count()),
+            camera_peaks: report::camera_peaks(&report),
             highlights: None,
         })
     }
@@ -270,31 +268,166 @@ impl Recipe {
     }
 }
 
+fn readable(path: &Path) -> bool {
+    path.is_absolute()
+        && !path.to_string_lossy().starts_with(r"\\")
+        && !path.to_string_lossy().starts_with("//")
+        && fs::File::open(path)
+            .and_then(|f| f.metadata())
+            .is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+// The installed cache and a private mirror can store identical faces at
+// different paths. Compare bytes only for same-family, same-size candidates.
+fn same_font_file(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    if a == b || a.canonicalize()? == b.canonicalize()? {
+        return Ok(true);
+    }
+    let (mut a, mut b) = (fs::File::open(a)?, fs::File::open(b)?);
+    let mut remaining = a.metadata()?.len();
+    if remaining != b.metadata()?.len() || remaining > 64 * 1024 * 1024 {
+        return Ok(false);
+    }
+    let (mut x, mut y) = ([0; 16384], [0; 16384]);
+    while remaining > 0 {
+        let n = remaining.min(x.len() as u64) as usize;
+        a.read_exact(&mut x[..n])?;
+        b.read_exact(&mut y[..n])?;
+        if x[..n] != y[..n] {
+            return Ok(false);
+        }
+        remaining -= n as u64;
+    }
+    Ok(true)
+}
+
+/// Native AddFont deduplicates by path. A family may contain several weights.
+/// Reuse identical faces without registering the mirror twice. A distinct face
+/// must resolve inside the trusted package roots, never replace the source.
+pub fn font_source(font: &Font, installed: &[Font]) -> Option<PathBuf> {
+    if installed.iter().any(|f| f == font) && readable(Path::new(&font.path)) {
+        return Some(font.path.clone().into());
+    }
+    let path = super::material(&font.path, "Fonts").filter(|p| readable(p))?;
+    let mut same_family = false;
+    for f in installed {
+        let existing = Path::new(&f.path);
+        if f.family != font.family {
+            if existing == path {
+                return None;
+            }
+            continue;
+        }
+        same_family = true;
+        if readable(existing) && same_font_file(existing, &path).unwrap_or(false) {
+            return Some(existing.to_owned());
+        }
+    }
+    if same_family
+        && (path.metadata().ok()?.len() > 64 * 1024 * 1024
+            || !concat_text::families_in(&path).contains(&font.family))
+    {
+        return None;
+    }
+    Some(path)
+}
+
 fn asset(draft: &mut Draft<Model>, asset: &Media) -> Result<MediaId> {
-    if let Some((id, _)) = draft.media.iter().find(|(_, m)| m.path == asset.path) {
+    let matching = |path: &Path| {
+        draft
+            .media
+            .iter()
+            .find(|(_, m)| {
+                Path::new(&m.path) == path
+                    && !m.placeholder
+                    && m.kind == asset.kind
+                    && m.size == asset.size
+                    && m.rate == asset.rate
+                    && m.length == asset.length
+            })
+            .map(|(id, _)| id)
+    };
+    let original = Path::new(&asset.path);
+    let in_bin = matching(original);
+    if let Some(id) = in_bin
+        && readable(original)
+    {
         return Ok(id);
     }
     if asset.kind == MediaKind::Video {
-        return Err("Unavailable media".into());
+        // Never redirect the user's take to an unrelated file. Keep the
+        // existing offline reference and report it on the resulting plan.
+        return in_bin.ok_or_else(|| "Unavailable media".into());
     }
-    let mut asset = asset.clone();
-    asset.path = super::material(&asset.path, "Packages")
-        .ok_or("Missing package")?
-        .to_string_lossy()
-        .into_owned();
-    if let Some((id, _)) = draft.media.iter().find(|(_, m)| m.path == asset.path) {
+    let path = super::material(&asset.path, "Packages")
+        .filter(|p| readable(p))
+        .ok_or("Missing package")?;
+    if let Some(id) = matching(&path) {
         return Ok(id);
     }
+    if draft.media.iter().any(|(_, m)| Path::new(&m.path) == path) {
+        return Err("Package media metadata conflict".into());
+    }
+    let mut asset = asset.clone();
+    asset.path = path.to_string_lossy().into_owned();
+    asset.folder = None;
     let id = draft.mint()?;
-    draft.media.insert(id, asset.clone())?;
+    draft.media.insert(id, asset)?;
     Ok(id)
 }
+
+fn offline_media(doc: &Model, seq: SequenceId) -> usize {
+    let media = rows(doc, seq)
+        .flat_map(|(_, item)| item.media())
+        .chain(doc.sequences.get(seq).and_then(|s| s.background.media()))
+        .collect::<HashSet<_>>();
+    media
+        .iter()
+        .filter(|&&id| {
+            doc.media
+                .get(id)
+                .is_none_or(|m| m.placeholder || !readable(Path::new(&m.path)))
+        })
+        .count()
+}
+
+/// Audio belonging to the imported layout ends at the last picture, unless
+/// the manifest explicitly marks this interval as an intentional tail.
+fn audio_limits(recipe: &Recipe) -> BTreeMap<ItemId, Tick> {
+    let role = |id: ItemId| recipe.roles.get(&id.to_string()).map(String::as_str);
+    let mut limits = BTreeMap::new();
+    if let Some(end) = rows(&recipe.doc, recipe.seq)
+        .filter(|(id, _)| role(*id) == Some("video"))
+        .filter_map(|(_, i)| i.end())
+        .max()
+    {
+        for (id, item) in rows(&recipe.doc, recipe.seq) {
+            if role(id) != Some("audio") || item.end().is_none_or(|stop| stop <= end) {
+                continue;
+            }
+            let tail = recipe.manifest.as_ref().is_some_and(|m| {
+                m.audio.iter().any(|audio| {
+                    audio.kind == "tail"
+                        && TickDur::from_millis(audio.start_ms).map(|d| Tick::ZERO + d)
+                            == Some(item.start)
+                        && TickDur::from_millis(audio.end_ms).map(|d| Tick::ZERO + d) == item.end()
+                })
+            });
+            if !tail {
+                limits.insert(id, end);
+            }
+        }
+    }
+    limits
+}
+
 fn copy_layers(
     draft: &mut Draft<Model>,
     doc: &Model,
     from: SequenceId,
     to: SequenceId,
-    exact: bool,
+    template: Option<&Recipe>,
 ) -> Result<BTreeMap<ItemId, ItemId>> {
     let mut lanes = BTreeMap::new();
     for (id, _) in doc.lanes.index().of(from) {
@@ -304,21 +437,38 @@ fn copy_layers(
         draft.lanes.insert(new, lane)?;
         lanes.insert(id, new);
     }
+    let limits = template.map(audio_limits).unwrap_or_default();
     let mut ids = BTreeMap::new();
-    for (id, _) in rows(doc, from) {
-        ids.insert(id, draft.mint()?);
-    }
     for (id, item) in rows(doc, from) {
+        if !limits.get(&id).is_some_and(|&end| item.start >= end) {
+            ids.insert(id, draft.mint()?);
+        }
+    }
+    let remap = |item: &Item, draft: &mut Draft<Model>| -> Result<Item> {
         let mut next = item.with_new_ids(draft)?;
-        next.lane = lanes[&item.lane];
-        if let Some(link) = next.link.as_mut() {
-            link.to = *ids.get(&link.to).ok_or("Missing linked clip")?;
+        next.lane = *lanes.get(&item.lane).ok_or("Missing caption lane")?;
+        next.link = next.link.take().and_then(|mut link| {
+            link.to = *ids.get(&link.to)?;
+            Some(link)
+        });
+        next.heard = item.heard.and_then(|mut heard| {
+            heard.clip = *ids.get(&heard.clip)?;
+            Some(heard)
+        });
+        Ok(next)
+    };
+    for (id, item) in rows(doc, from) {
+        let Some(&new) = ids.get(&id) else { continue };
+        let mut next = remap(item, draft)?;
+        for hidden in &item.unheard {
+            next.unheard.push(remap(hidden, draft)?);
         }
-        if let Some(mut h) = item.heard {
-            h.clip = *ids.get(&h.clip).ok_or("Missing speech source")?;
-            next.heard = Some(h);
+        if let Some(&end) = limits.get(&id) {
+            next.len = (end - next.start)
+                .to_len()
+                .ok_or("Invalid sound duration")?;
         }
-        if exact {
+        if template.is_some() {
             if let Content::Media(cut) = &mut next.content {
                 if cut.enhanced.is_some() || item.media().any(|m| m != cut.media) {
                     return Err("Unsupported template media".into());
@@ -328,7 +478,7 @@ fn copy_layers(
                 return Err("Unsupported template item".into());
             }
         }
-        draft.items.insert(ids[&id], next)?;
+        draft.items.insert(new, next)?;
     }
     Ok(ids)
 }
@@ -406,20 +556,21 @@ pub fn plan_profile(
     palette: &Palette,
     locked: &HashSet<LaneId>,
 ) -> Result<Plan> {
-    if profile.code.len() != 7
-        || !profile.code.starts_with("SEC")
-        || !profile.code[3..].bytes().all(|b| b.is_ascii_digit())
-    {
+    if !super::manifest::valid_template_code(&profile.code) {
         return Err("Invalid template code".into());
     }
     if let Some(index) = STYLES.iter().position(|s| s.0 == profile.code) {
         return plan(doc, root, Some(index), locked);
     }
+    let seq = origin(doc)
+        .and_then(|id| doc.sequences.get(id))
+        .ok_or("Missing source")?;
+    let profile = profile.for_frame(&seq.frame);
     build(
         doc,
         root,
         profile.layout(),
-        Some((profile, palette)),
+        Some((&profile, palette)),
         locked,
     )
 }
@@ -439,7 +590,9 @@ fn build(
     let captured = root.join("开拍配方").join(code);
     let has_capture = captured.try_exists()?;
     if !has_capture
-        && custom.is_some_and(|(p, palette)| !p.candidate.is_empty() && palette.looks.is_empty())
+        && custom.is_some_and(|(p, palette)| {
+            p.slots().iter().any(Option::is_some) && p.presets(palette).iter().all(Option::is_none)
+        })
     {
         return Err(MissingPresets.into());
     }
@@ -469,7 +622,9 @@ fn build(
         if !exact && !m.can_adapt() {
             return Err("Manifest forbids approximation".into());
         }
-        recipe.scenes = Some(m.camera_count());
+        if has_capture || custom.is_none() {
+            recipe.camera_peaks = m.camera_peaks();
+        }
         if !m.caption_roles.is_empty() {
             recipe.anchors = placement::Anchors::manifest(&m.caption_roles);
         }
@@ -516,45 +671,24 @@ fn build(
     draft.view.showing = Some(id);
     let mut missing = 0;
     for font in &recipe.doc.fonts {
-        if draft.fonts.iter().any(|f| f.family == font.family) {
-            continue;
-        }
-        if let Some(file) = super::material(&font.path, "Fonts") {
-            draft.fonts.push(Font {
-                path: file.to_string_lossy().into_owned(),
-                ..font.clone()
-            })
+        if let Some(file) = font_source(font, &draft.fonts) {
+            if !draft.fonts.iter().any(|f| Path::new(&f.path) == file) {
+                draft.fonts.push(Font {
+                    path: file.to_string_lossy().into_owned(),
+                    ..font.clone()
+                });
+            }
         } else {
             missing += 1;
         }
     }
     if exact {
-        let copies = copy_layers(&mut draft, &recipe.doc, recipe.seq, id, true)?;
+        let copies = copy_layers(&mut draft, &recipe.doc, recipe.seq, id, Some(&recipe))?;
         for (old, item) in rows(&recipe.doc, recipe.seq) {
             if let Some(limit) = entrance_limit(&recipe, old, item) {
                 draft.items.update(copies[&old], |i| {
                     i.picture.offset_y.keys[0].value = limit;
                 })?;
-            }
-        }
-        // A final preset sound can run past the last picture (SEC0085).
-        // Bound only imported sounds, never audio on the user's timeline.
-        let role = |id: ItemId| recipe.roles.get(&id.to_string()).map(String::as_str);
-        if let Some(end) = rows(&recipe.doc, recipe.seq)
-            .filter(|(id, _)| role(*id) == Some("video"))
-            .filter_map(|(_, item)| item.end())
-            .max()
-        {
-            for (old, item) in rows(&recipe.doc, recipe.seq) {
-                if role(old) == Some("audio")
-                    && item.start < end
-                    && item.end().is_some_and(|stop| stop > end)
-                {
-                    let len = (end - item.start)
-                        .to_len()
-                        .ok_or("Invalid sound duration")?;
-                    draft.items.update(copies[&old], |i| i.len = len)?;
-                }
             }
         }
         // The P4 two-line blue opening covers the speaker at 16:9. Move only
@@ -578,9 +712,10 @@ fn build(
             }
         }
     } else {
-        let ids = copy_layers(&mut draft, doc, from, id, false)?;
+        let ids = copy_layers(&mut draft, doc, from, id, None)?;
         missing += adaptive::arrange(&mut draft, doc, from, id, &recipe, family, &ids, locked)?;
     }
+    missing += offline_media(draft.tables(), id);
     Ok(Plan::Create(
         Box::new(draft),
         exact && (custom.is_none() || has_capture),
@@ -642,7 +777,7 @@ pub fn caption_version(
     d.sequences.insert(seq, version)?;
     d.view.tabs.push(seq);
     d.view.showing = Some(seq);
-    copy_layers(&mut d, doc, from, seq, false)?;
+    copy_layers(&mut d, doc, from, seq, None)?;
     for (src, _) in r.doc.lanes.index().of(r.seq) {
         let Some(look) = r.doc.lanes.get(src).and_then(|l| l.captions.clone()) else {
             continue;

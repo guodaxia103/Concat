@@ -70,6 +70,23 @@ fn small() -> Document<Model> {
 }
 
 #[test]
+fn selected_live_rows_match_the_whole_file() {
+    use concat_doc::TypedId;
+    let doc = small();
+    let file = file::write(&doc);
+    for id in [
+        doc.sequences.ids().next().unwrap().any(),
+        doc.lanes.ids().next().unwrap().any(),
+        doc.items.ids().next().unwrap().any(),
+        doc.media.ids().next().unwrap().any(),
+    ] {
+        let value = file::write_row(&doc, id).unwrap();
+        assert!(file.contains(&format!("\"{id}\":{value}")));
+        assert!(file::write_row(&Model::default(), id).is_none());
+    }
+}
+
+#[test]
 fn a_small_project_is_written_as_the_format_says() {
     let text = file::write(&small());
     assert_eq!(

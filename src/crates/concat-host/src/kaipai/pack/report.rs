@@ -6,13 +6,11 @@ use serde_json::Value;
 pub(crate) fn bind_project(
     report: &mut Value,
     doc: &Document<Model>,
+    bytes: &[u8],
 ) -> std::result::Result<(), String> {
     let seq = doc.view.showing.ok_or("Missing import timeline")?;
     report["projectSequence"] = Value::String(seq.to_string());
-    report["projectSha256"] = Value::String(format!(
-        "{:x}",
-        Sha256::digest(concat_doc::file::write(doc))
-    ));
+    report["projectSha256"] = Value::String(format!("{:x}", Sha256::digest(bytes)));
     Ok(())
 }
 
@@ -84,4 +82,35 @@ pub(super) fn roles(
         return Err("Unmapped template items".into());
     }
     Ok(roles)
+}
+
+/// Only movements the importer actually applied to a mapped video count.
+/// A picture window or matte is not a request to zoom the subject.
+pub(super) fn camera_peaks(report: &Value) -> Vec<f64> {
+    let Some(objects) = report["objects"].as_array() else {
+        return vec![];
+    };
+    objects
+        .iter()
+        .filter_map(|record| {
+            if record["kind"] != "scenes"
+                || !record["appliedTo"].as_array()?.iter().any(|id| {
+                    id.as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .and_then(|n| objects.get(n))
+                        .is_some_and(|obj| {
+                            obj["kind"] == "video"
+                                && obj["items"].as_array().is_some_and(|i| !i.is_empty())
+                        })
+                })
+            {
+                return None;
+            }
+            match record["status"].as_str()? {
+                "scale-up" => Some(1.09),
+                "scale-down" => Some(0.85),
+                _ => None,
+            }
+        })
+        .collect()
 }

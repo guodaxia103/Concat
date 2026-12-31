@@ -32,6 +32,15 @@ fn edit_relink_save_and_reopen() {
         .publish(location, None)
         .unwrap();
     assert_ne!(a.path, b.path);
+    let report: Value =
+        serde_json::from_slice(&fs::read(Path::new(&a.path).join("kaipai-import.json")).unwrap())
+            .unwrap();
+    let bytes = fs::read(crate::session::document_path(Path::new(&a.path))).unwrap();
+    assert_eq!(
+        report["projectSha256"],
+        format!("{:x}", Sha256::digest(bytes))
+    );
+    assert_eq!(report["portraitMasks"], 0);
     let mut session = Session::open_info(&a).unwrap();
     let doc = session.document();
     let item = doc

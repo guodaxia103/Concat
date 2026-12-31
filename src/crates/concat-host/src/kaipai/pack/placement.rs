@@ -50,7 +50,7 @@ impl Anchors {
                     && (0.05..=0.95).contains(&r.y)
                     && r.count > 1
             })
-            .max_by_key(|r| r.count)
+            .max_by_key(|r| (r.slot == "emphasis", r.scene, r.count, &r.stm))
             .map_or(speech, convert);
         Some(Self { speech, stacked })
     }
@@ -101,10 +101,25 @@ fn delta(target: f64, a: f64, b: f64, limit: f64) -> f64 {
     (target - (a + b) * 0.5).max(-limit - a).min(limit - b)
 }
 
+/// The native lane look is the baseline. Existing offsets, keyframes and
+/// locked lanes pin the composition of their entire overlapping group.
+pub(super) fn movable(doc: &Model, item: &Item, locked: &HashSet<LaneId>) -> bool {
+    !locked.contains(&item.lane)
+        && !item.picture.offset_x.is_keyed()
+        && !item.picture.offset_y.is_keyed()
+        && item.picture.offset_x.value == 0.
+        && doc
+            .lanes
+            .get(item.lane)
+            .and_then(|l| l.captions.as_ref())
+            .is_some_and(|look| look.offset_y == item.picture.offset_y.value)
+}
+
 pub(super) fn positions(
     cues: &[(ItemId, &Item)],
     anchors: Option<Anchors>,
     aspect: f64,
+    can_move: impl Fn(&Item) -> bool,
 ) -> Vec<(ItemId, Pose)> {
     let mut result = Vec::with_capacity(cues.len());
     let heights = adaptive::line_limits(cues);
@@ -117,6 +132,7 @@ pub(super) fn positions(
             stop += 1;
         }
         let group = &cues[start..stop];
+        let anchors = anchors.filter(|_| group.iter().all(|(_, i)| can_move(i)));
         let anchor = anchors.map(|a| if group.len() > 1 { a.stacked } else { a.speech });
         let bounds = |axis: fn(&Item) -> f64| {
             group

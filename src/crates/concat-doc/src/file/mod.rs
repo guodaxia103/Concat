@@ -250,6 +250,22 @@ pub fn write(document: &Document<Model>) -> String {
     write_sealed(document.tables(), document.mint()).0
 }
 
+/// The JSON value of one live table row, with the same spelling as in
+/// [`write`]. Returns None for a missing row or an id nested inside one.
+/// This lets a reader compare selected records without writing the entire file.
+pub fn write_row(model: &Model, id: AnyId) -> Option<String> {
+    let mut out = Out::new(320);
+    match id.tag() {
+        MediaId::TAG => model.media.get(id.typed()?)?.put(&mut out),
+        FolderId::TAG => model.folders.get(id.typed()?)?.put(&mut out),
+        SequenceId::TAG => model.sequences.get(id.typed()?)?.put(&mut out),
+        LaneId::TAG => model.lanes.get(id.typed()?)?.put(&mut out),
+        ItemId::TAG => model.items.get(id.typed()?)?.put(&mut out),
+        _ => return None,
+    }
+    Some(out.text)
+}
+
 /// The file, and the seal of the document as written.
 fn write_sealed(model: &Model, mint: &Mint) -> (String, u64) {
     let estimate = 256 + model.items.len() * 320 + model.media.len() * 256;

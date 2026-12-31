@@ -307,8 +307,9 @@ pub(super) fn arrange(
             .collect::<Vec<_>>()
     };
     let presets = reference("caption");
+    let all = HashSet::new();
     let mut cues: Vec<_> = rows(doc, from)
-        .filter(|(_, i)| caption(doc, i, locked))
+        .filter(|(_, i)| caption(doc, i, &all))
         .collect();
     cues.sort_by_key(|(_, i)| i.start);
     let end = rows(doc, from)
@@ -321,8 +322,13 @@ pub(super) fn arrange(
     let anchors = r
         .anchors
         .or_else(|| placement::Anchors::reference(&presets));
-    let poses = placement::positions(&cues, anchors, aspect);
+    let poses = placement::positions(&cues, anchors, aspect, |item| {
+        placement::movable(doc, item, locked)
+    });
     for ((id, item), (_, position)) in cues.iter().zip(poses) {
+        if locked.contains(&item.lane) {
+            continue;
+        }
         let t = title(item).ok_or("No words")?;
         let at = item.start.display_seconds();
         let count = t.content.chars().count();
@@ -379,7 +385,7 @@ pub(super) fn arrange(
         })?;
     }
     if headings.is_empty()
-        && let Some((_, cue)) = cues.first()
+        && let Some((_, cue)) = cues.iter().find(|(_, item)| !locked.contains(&item.lane))
     {
         headings.push((cue.start, phrase(&title(cue).ok_or("No text")?.content, 10)));
     }
@@ -447,6 +453,17 @@ pub(super) fn arrange(
         motion(&mut heading, 0.78);
         add(d, heading)?;
     }
+    // Choose the bottom visible picture lane before testing locks or keyframes.
+    // A protected main clip must never redirect the motion to an overlay.
+    let main = rows(doc, from).find_map(|(_, i)| {
+        let Content::Media(c) = &i.content else {
+            return None;
+        };
+        (c.take == Take::Whole
+            && doc.lanes.get(i.lane)?.visible
+            && doc.media.get(c.media)?.kind == MediaKind::Video)
+            .then_some(i.lane)
+    });
     let mut music = false;
     for (id, item) in rows(doc, from) {
         let Content::Media(c) = &item.content else {
@@ -458,7 +475,11 @@ pub(super) fn arrange(
         if m.kind == MediaKind::Audio {
             music = true
         }
-        if r.scenes == Some(0)
+        if r.camera_peaks.is_empty()
+            || Some(item.lane) != main
+            || c.take != Take::Whole
+            || item.picture.offset_x != Animated::fixed(0.)
+            || item.picture.offset_y != Animated::fixed(0.)
             || m.kind != MediaKind::Video
             || locked.contains(&item.lane)
             || item.picture.scale.is_keyed()
@@ -470,9 +491,8 @@ pub(super) fn arrange(
             item,
             headings
                 .iter()
-                .take(r.scenes.unwrap_or(usize::MAX))
-                .map(|h| h.0),
-            [1.09, 1.13, 0.82][style],
+                .map(|h| h.0)
+                .zip(r.camera_peaks.iter().copied()),
         )?;
         d.items.update(ids[&id], |i| {
             i.picture.scale.keys = keys;
@@ -481,14 +501,10 @@ pub(super) fn arrange(
     if !music { sound(d, r, seq, end) } else { Ok(0) }
 }
 
-pub(super) fn camera(
-    item: &Item,
-    starts: impl Iterator<Item = Tick>,
-    peak: f64,
-) -> Result<Vec<Key<f64>>> {
+fn camera(item: &Item, starts: impl Iterator<Item = (Tick, f64)>) -> Result<Vec<Key<f64>>> {
     let stop = item.end().ok_or("Invalid clip duration")?;
     let mut keys = Vec::new();
-    for at in starts {
+    for (at, peak) in starts {
         if at < item.start || at >= stop {
             continue;
         }

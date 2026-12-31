@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::Read,
+    io::{BufWriter, Read, Write},
     path::{Path, PathBuf},
 };
 mod fonts;
@@ -228,13 +228,16 @@ impl Prepared {
                 [0, 0, 0, 255],
             )?;
             let root = Path::new(&info.path);
-            concat_doc::save::save_document(
-                &crate::session::document_path(root),
-                &self.plan.document,
-            )
-            .map_err(|e| e.to_string())?;
-            let mut report = self.plan.report.clone();
-            pack::bind_project(&mut report, &self.plan.document)?;
+            let mut report = self.plan.report;
+            let doc = &self.plan.document;
+            {
+                // Same native save path as save_document, with its read-back
+                // check. Bind the report to the very bytes handed to save.
+                let bytes = concat_doc::file::write(doc);
+                concat_doc::save::save(&crate::session::document_path(root), bytes.as_bytes())
+                    .map_err(|e| e.to_string())?;
+                pack::bind_project(&mut report, doc, bytes.as_bytes())?;
+            }
             match visuals::masks(root, &self.plan.document) {
                 Ok(count) => report["portraitMasks"] = json!(count),
                 Err(e) => {
@@ -244,15 +247,20 @@ impl Prepared {
                     }
                 }
             }
-            fs::write(
-                root.join("kaipai-import.json"),
-                serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?,
-            )
-            .map_err(io)?;
+            {
+                let file = fs::File::create(root.join("kaipai-import.json")).map_err(io)?;
+                let mut writer = BufWriter::new(file);
+                serde_json::to_writer_pretty(&mut writer, &report).map_err(|e| e.to_string())?;
+                writer.flush().map_err(io)?;
+            }
+            drop(report);
+            // Compare everything the native writer serializes, including the
+            // ID counters omitted by Document::same_content.
             let reopened = Session::open_info(&info)?.document();
-            if concat_doc::file::write(&reopened) != concat_doc::file::write(&self.plan.document) {
+            if reopened.tables() != doc.tables() || reopened.mint() != doc.mint() {
                 return Err("KaiPai project failed its save/reopen check".into());
             }
+            drop(reopened);
             if snapshot(&self.path)?.1 != self.digest {
                 return Err("Source draft changed during import".into());
             }
@@ -279,6 +287,7 @@ pub fn prepare(folder: &Path) -> Result<Prepared, String> {
     let (bytes, digest) = snapshot(&path)?;
     let root: Value =
         serde_json::from_slice(&bytes).map_err(|e| format!("Invalid KaiPai draft: {e}"))?;
+    drop(bytes);
     let mut files = Vec::new();
     let mut plan = kaipai::plan_checked(
         &root,
@@ -297,7 +306,7 @@ pub fn prepare(folder: &Path) -> Result<Prepared, String> {
         visuals::resolve,
         &mut resources::Local::default(),
     )?;
-    plan.report["files"] = json!(files);
+    plan.report["files"] = Value::Array(files);
     plan.report["sha256"] = json!(digest);
     plan.report["template"] = root["timeline"]["formulaModel"]["identifier"].clone();
     Ok(Prepared { path, digest, plan })

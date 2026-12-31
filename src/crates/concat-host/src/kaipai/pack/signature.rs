@@ -33,19 +33,14 @@ pub(super) fn version(
         exact,
         family,
         &recipe.roles,
-        recipe.scenes,
+        &recipe.camera_peaks,
         recipe.highlights,
         recipe.anchors,
         accent,
         &recipe.manifest,
     ))?);
     for font in &recipe.doc.fonts {
-        let resolved = doc
-            .fonts
-            .iter()
-            .find(|f| f.family == font.family)
-            .map(|f| PathBuf::from(&f.path))
-            .or_else(|| super::super::material(&font.path, "Fonts"));
+        let resolved = font_source(font, &doc.fonts);
         hash.update(serde_json::to_vec(&(&font.family, &font.path, &resolved))?);
         paths.extend(resolved);
     }
@@ -59,10 +54,12 @@ pub(super) fn version(
             hash.update(b"offline");
             continue;
         }
-        let mut file = fs::File::open(path)?;
+        let Ok(mut file) = fs::File::open(path) else {
+            hash.update(b"offline");
+            continue;
+        };
         let mut digest = Sha256::new();
-        // Planning runs on the UI thread. Sample larger media instead of
-        // reading a whole movie every time the user switches versions.
+        // Sample larger media to avoid reading an entire movie on every switch.
         let meta = file.metadata()?;
         const LIMIT: u64 = 512 * 1024;
         const BLOCK: u64 = 16 * 1024;
@@ -78,7 +75,7 @@ pub(super) fn version(
         }
         hash.update(digest.finalize());
     }
-    Ok(format!("p9:{:x}", hash.finalize()))
+    Ok(format!("p10:{:x}", hash.finalize()))
 }
 
 fn timeline(
@@ -90,20 +87,17 @@ fn timeline(
 ) -> Result<()> {
     // Use the document's stable on-disk spelling. Exclude tabs, the mint,
     // bin-only media and other sequences, including hand-edited results.
-    let native: serde_json::Value = serde_json::from_str(&concat_doc::file::write(doc))?;
-    let record = |table: &str, id: &str| {
-        native[table]
-            .get(id)
-            .filter(|r| r.is_object())
-            .ok_or("Missing native record")
+    use concat_doc::TypedId;
+    let record = |id| -> Result<serde_json::Value> {
+        let text = concat_doc::file::write_row(doc, id).ok_or("Missing native record")?;
+        // Keep the canonical JSON key ordering used by existing version bindings.
+        Ok(serde_json::from_str(&text)?)
     };
-    let id = seq.to_string();
-    hash.update(serde_json::to_vec(&(&id, record("sequences", &id)?))?);
+    hash.update(serde_json::to_vec(&(seq.to_string(), record(seq.any())?))?);
     for (lane, _) in doc.lanes.index().of(seq) {
-        let id = lane.to_string();
         hash.update(serde_json::to_vec(&(
-            &id,
-            record("lanes", &id)?,
+            lane.to_string(),
+            record(lane.any())?,
             locks.is_some_and(|s| s.contains(&lane)),
         ))?);
     }
@@ -116,8 +110,10 @@ fn timeline(
             .media(),
     );
     for (item_id, item) in rows(doc, seq) {
-        let id = item_id.to_string();
-        hash.update(serde_json::to_vec(&(&id, record("items", &id)?))?);
+        hash.update(serde_json::to_vec(&(
+            item_id.to_string(),
+            record(item_id.any())?,
+        ))?);
         media.extend(item.media());
         if locks.is_some()
             && let Content::Title(t) = &item.content
@@ -127,8 +123,7 @@ fn timeline(
         }
     }
     for mid in media {
-        let id = mid.to_string();
-        hash.update(serde_json::to_vec(&(&id, record("media", &id)?))?);
+        hash.update(serde_json::to_vec(&(mid.to_string(), record(mid.any())?))?);
         let m = doc.media.get(mid).ok_or("Missing media")?;
         if locks.is_some() {
             paths.insert(PathBuf::from(&m.path));

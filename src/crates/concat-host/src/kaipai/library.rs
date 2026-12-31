@@ -253,6 +253,26 @@ pub fn preview(fonts: &concat_text::Fonts, title: &Title) -> Option<Vec<u8>> {
     concat_text::render_over(fonts, &style, 400, 200, "#25262b").ok()
 }
 
+/// Paint straight RGBA for a material card without routing it through a PNG.
+pub fn preview_frame(
+    fonts: &concat_text::Fonts,
+    title: &Title,
+) -> Option<concat_text::RenderedFrame> {
+    let mut style = crate::titles::title_style(title);
+    style.font_size = 0.19;
+    style.max_width = 0.94;
+    let mut frame = concat_text::render_frame(fonts, &style, 400, 200).ok()?;
+    // Match preview()'s opaque background even over a selected tile.
+    for px in frame.rgba.chunks_exact_mut(4) {
+        let alpha = u32::from(px[3]);
+        for (channel, bg) in px.iter_mut().zip([0x25, 0x26, 0x2b]) {
+            *channel = ((u32::from(*channel) * alpha + bg * (255 - alpha) + 127) / 255) as u8;
+        }
+        px[3] = 255;
+    }
+    Some(frame)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

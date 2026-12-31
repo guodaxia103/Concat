@@ -4,7 +4,7 @@
 //! composition and editable presets from the native material index.
 use super::*;
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Clone, Debug, Deserialize, Default)]
 #[serde(default)]
 /// Local template inventory row, including optional switch observations.
 pub struct Profile {
@@ -31,9 +31,15 @@ pub struct Profile {
     /// Local poster filename.
     pub cover: String,
 }
-#[derive(Debug, Deserialize, Default)]
+#[derive(Clone, Debug, Deserialize, Default)]
 #[serde(default)]
 pub struct Role {
+    pub stm: String,
+    pub scene: usize,
+    pub slot: String,
+    pub orientation: String,
+    #[serde(rename = "materialId")]
+    pub material_id: String,
     pub x: f64,
     pub y: f64,
     pub zoom: f64,
@@ -45,22 +51,115 @@ pub struct Role {
 pub struct Palette {
     /// Editable text styles.
     pub looks: Vec<Title>,
+    /// Stable package id for each installed look. Empty on legacy positional palettes.
+    pub material_ids: Vec<String>,
     /// Fonts for these styles.
     pub fonts: Vec<Font>,
 }
 
+const SLOTS: [&str; 3] = ["caption", "title", "emphasis"];
+
 impl Profile {
+    /// Package identities, independent of translated card details. Preserve
+    /// holes in legacy frequency lists; never promote a later candidate.
+    pub fn material_ids(&self) -> impl Iterator<Item = &str> {
+        self.candidate
+            .iter()
+            .take(SLOTS.len())
+            .map(String::as_str)
+            .chain(
+                self.roles
+                    .iter()
+                    .filter(|r| SLOTS.contains(&r.slot.as_str()))
+                    .map(|r| r.material_id.as_str()),
+            )
+            .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+    }
+
+    pub(super) fn for_frame(&self, frame: &Frame) -> Self {
+        let orientation = match frame.width.cmp(&frame.height) {
+            std::cmp::Ordering::Less => "portrait",
+            std::cmp::Ordering::Greater => "landscape",
+            std::cmp::Ordering::Equal => "square",
+        };
+        let mut profile = self.clone();
+        if profile
+            .roles
+            .iter()
+            .any(|r| SLOTS.contains(&r.slot.as_str()) && !r.material_id.is_empty())
+        {
+            profile.candidate.clear();
+        }
+        profile
+            .roles
+            .retain(|r| r.orientation.is_empty() || r.orientation == orientation);
+        profile
+    }
+
+    /// Without a target canvas, only a single unambiguous caption package
+    /// is safe for the material shelf. Never substitute a title or emphasis.
+    pub fn caption_material(&self) -> Option<&str> {
+        let id = self.slots()[0]?;
+        self.roles
+            .iter()
+            .filter(|r| r.slot == "caption" && !r.material_id.is_empty())
+            .all(|r| r.material_id == id)
+            .then_some(id)
+    }
+
+    pub(super) fn slots(&self) -> [Option<&str>; 3] {
+        let explicit = self
+            .roles
+            .iter()
+            .any(|r| SLOTS.contains(&r.slot.as_str()) && !r.material_id.is_empty());
+        std::array::from_fn(|n| {
+            self.roles
+                .iter()
+                .filter(|r| r.slot == SLOTS[n] && !r.material_id.is_empty())
+                .max_by_key(|r| (!r.orientation.is_empty(), r.count, &r.stm, &r.material_id))
+                .map(|r| r.material_id.as_str())
+                .or_else(|| {
+                    if explicit {
+                        None
+                    } else {
+                        self.candidate.get(n).map(String::as_str)
+                    }
+                })
+        })
+    }
+
+    pub(super) fn presets<'a>(&self, palette: &'a Palette) -> [Option<&'a Title>; 3] {
+        let slots = self.slots();
+        std::array::from_fn(|n| {
+            if palette.material_ids.is_empty() {
+                return palette.looks.get(n);
+            }
+            let index = palette
+                .material_ids
+                .iter()
+                .position(|id| Some(id.as_str()) == slots[n])?;
+            palette.looks.get(index)
+        })
+    }
     pub(super) fn primary(&self) -> Option<&Role> {
         self.roles
             .iter()
             .filter(|r| (0.05..=0.95).contains(&r.y) && (0.05..=0.95).contains(&r.x))
-            .max_by_key(|r| r.count)
+            .max_by_key(|r| {
+                (
+                    r.slot == "caption",
+                    r.count.saturating_sub(r.scene),
+                    r.count,
+                    &r.stm,
+                )
+            })
     }
     pub(super) fn layout(&self) -> usize {
         if self.scenes == Some(0) {
             return 4;
         }
-        if self.name.contains("双语") {
+        let use_name = self.roles.is_empty() && self.effects.is_empty() && self.scenes.is_none();
+        if use_name && self.name.contains("双语") {
             return 5;
         }
         if self.behind > 0 {
@@ -71,7 +170,9 @@ impl Profile {
         {
             return 3;
         }
-        if self.name.contains("画中画") || self.effects.iter().any(|s| s == "613063572") {
+        if (use_name && self.name.contains("画中画"))
+            || self.effects.iter().any(|s| s == "613063572")
+        {
             return 2;
         }
         if self.scenes.is_some() && self.behind == 0 {
@@ -83,7 +184,7 @@ impl Profile {
             };
         }
         if self.beats.len() >= 6 {
-            return if self.roles.len() > 1 || self.name.contains("综艺") {
+            return if self.roles.len() > 1 || (use_name && self.name.contains("综艺")) {
                 1
             } else {
                 0
@@ -94,7 +195,7 @@ impl Profile {
         }
         4
     }
-    fn accent(&self, palette: &Palette) -> Color {
+    pub(super) fn accent(&self, palette: &Palette) -> Color {
         for (keyword, rgb) in [
             ("粉", 0xff99ce),
             ("紫", 0xd5adff),
@@ -110,13 +211,13 @@ impl Profile {
             ("城市", 0xff7739),
             ("简约ins", 0xf6ecd9),
         ] {
-            if self.name.contains(keyword) {
+            if self.roles.is_empty() && self.name.contains(keyword) {
                 return Color::rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
             }
         }
-        palette
-            .looks
-            .iter()
+        self.presets(palette)
+            .into_iter()
+            .flatten()
             .map(|l| l.color)
             .find(|c| {
                 c.r.max(c.g).max(c.b) > 120 && c.r.max(c.g).max(c.b) - c.r.min(c.g).min(c.b) > 40
@@ -183,11 +284,27 @@ pub(super) fn customize(
     palette: &Palette,
 ) -> Result<()> {
     let headings = heading_lines(recipe);
+    let presets = profile.presets(palette);
+    let slots = profile.slots();
+    let reference = STYLES[profile.layout()].0;
+    for (n, slot) in SLOTS.iter().enumerate() {
+        let source = if presets[n].is_some() {
+            slots[n].unwrap_or("legacy")
+        } else {
+            reference
+        };
+        log::info!("KaiPai {} {slot} source={source}", profile.code);
+    }
     let mut edit = recipe.doc.begin("Template style", Origin(0));
     let accent = profile.accent(palette);
     recipe.accent = Some(accent);
-    for f in &palette.fonts {
-        if !edit.fonts.iter().any(|old| old.family == f.family) {
+    for f in palette.fonts.iter().filter(|f| {
+        presets
+            .iter()
+            .flatten()
+            .any(|look| look.font_family == f.family)
+    }) {
+        if !edit.fonts.iter().any(|old| old.path == f.path) {
             edit.fonts.push(f.clone());
         }
     }
@@ -199,10 +316,11 @@ pub(super) fn customize(
         .filter(|(id, _)| role(*id) == Some("caption"))
         .collect();
     cues.sort_by_key(|(_, i)| i.start);
-    recipe.scenes = profile.scenes;
+    // Scene totals lack effect identity, state and targets.
+    recipe.camera_peaks.clear();
     recipe.highlights = profile.highlights;
     recipe.anchors = placement::Anchors::observed(profile);
-    let positions = placement::positions(&cues, recipe.anchors, aspect);
+    let positions = placement::positions(&cues, recipe.anchors, aspect, |_| true);
     let mut poses: BTreeMap<_, _> = positions.into_iter().collect();
     for (id, src) in rows(&recipe.doc, seq) {
         let Content::Title(original) = &src.content else {
@@ -214,14 +332,16 @@ pub(super) fn customize(
             continue;
         }
         let emphasis = original.runs.iter().any(|r| r.color.is_some());
-        let n = if headline {
+        let n = if role(id) == Some("emphasis") {
+            2
+        } else if headline {
             1
         } else if emphasis {
             2
         } else {
             0
         };
-        let preset = palette.looks.get(n).or(palette.looks.first());
+        let preset = presets[n];
         let mut out = preset.unwrap_or(original).clone();
         out.content = headings.get(&id).unwrap_or(&original.content).clone();
         out.words = original.words.clone();
@@ -263,7 +383,9 @@ pub(super) fn customize(
                 adaptive::highlight(&mut out, ink);
             }
         } else if preset.is_none()
-            || (palette.looks.len() == 1 && accent != out.color && out.color == Color::WHITE)
+            || (presets.iter().flatten().count() == 1
+                && accent != out.color
+                && out.color == Color::WHITE)
         {
             out.color = accent;
         }
@@ -278,44 +400,6 @@ pub(super) fn customize(
             i.picture = pose.picture;
             i.content = Content::Title(out);
         })?;
-    }
-    if profile.layout() == 4
-        && let Some(count) = profile.scenes.filter(|&c| c > 0)
-    {
-        // Only the number of scenes survives. Prefer logged accent times
-        // on the demo take, then spaced caption onsets. No borrowed mattes.
-        let mut starts = Vec::new();
-        let events = profile
-            .beats
-            .iter()
-            .filter_map(|&[ms, _]| {
-                if !(0..=86400000).contains(&ms) {
-                    return None;
-                }
-                Some(Tick::ZERO + TickDur::from_millis(ms)?)
-            })
-            .chain(cues.iter().map(|(_, i)| i.start));
-        for at in events {
-            if starts.len() >= count.min(16) {
-                break;
-            }
-            if at.display_seconds() < 1.
-                || starts
-                    .iter()
-                    .any(|t: &Tick| (t.display_seconds() - at.display_seconds()).abs() < 3.)
-            {
-                continue;
-            }
-            starts.push(at);
-        }
-        starts.sort();
-        for (id, i) in rows(&recipe.doc, seq).filter(|(id, _)| role(*id) == Some("video")) {
-            if i.picture.scale.is_keyed() || i.picture.scale.value != 1. {
-                continue;
-            }
-            let keys = adaptive::camera(i, starts.iter().copied(), 1.09)?;
-            edit.items.update(id, |v| v.picture.scale.keys = keys)?;
-        }
     }
     align_sounds(root, &mut edit, recipe, profile)?;
     recipe.doc = edit.commit()?.into_document();

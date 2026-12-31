@@ -127,14 +127,25 @@ impl Manifest {
                 })
     }
 
-    pub(crate) fn camera_count(&self) -> usize {
+    pub(crate) fn camera_peaks(&self) -> Vec<f64> {
         self.scenes
             .items
             .iter()
             .filter(|e| {
-                e.kind == "camera" && matches!(e.fidelity, Fidelity::Exact | Fidelity::NativeApprox)
+                e.kind == "camera"
+                    && matches!(e.fidelity, Fidelity::Exact | Fidelity::NativeApprox)
+                    && e.params["enabled"] != false
+                    && e.params["clipEnabled"] != false
+                    && e.params.get("target").is_none_or(|target| target == "main")
             })
-            .count()
+            .map(|e| {
+                if e.params["direction"] == "out" {
+                    0.85
+                } else {
+                    1.09
+                }
+            })
+            .collect()
     }
 
     /// Parse and validate a manifest in one operation.
@@ -238,6 +249,9 @@ impl Manifest {
                 effect.end_ms,
                 &mut errors,
             );
+            if let Some(asset) = &effect.source_asset {
+                validate_asset(&format!("audio[{index}].sourceAsset"), asset, &mut errors);
+            }
             if effect.kind.trim().is_empty() {
                 errors.push(format!("audio[{index}].kind must not be empty"));
             }
@@ -548,8 +562,9 @@ impl std::fmt::Display for ManifestError {
 
 impl std::error::Error for ManifestError {}
 
-fn valid_template_code(code: &str) -> bool {
-    code.len() == 7
+/// Inventory and manifest identifiers are opaque, including any leading zeros.
+pub fn valid_template_code(code: &str) -> bool {
+    code.len() > 3
         && code.starts_with("SEC")
         && code.as_bytes()[3..]
             .iter()
@@ -620,7 +635,14 @@ fn validate_asset(name: &str, asset: &AssetRef, errors: &mut Vec<String>) {
     if asset.id.trim().is_empty() {
         errors.push(format!("{name}.id must not be empty"));
     }
-    if asset.path.contains("://") || asset.path.starts_with('/') || asset.path.starts_with('\\') {
+    // Apply the same portable spelling on every host, including Windows drives and ADS.
+    if !asset.path.is_empty()
+        && (asset.path.contains([':', '\0'])
+            || asset
+                .path
+                .split(['/', '\\'])
+                .any(|c| matches!(c, "" | "." | "..")))
+    {
         errors.push(format!("{name}.path must be a relative local path"));
     }
     if !asset.sha256.is_empty()
@@ -681,10 +703,44 @@ mod tests {
     }
 
     #[test]
+    fn all_assets_use_portable_local_paths_and_valid_id_and_digest() {
+        let doc: Value = serde_json::from_str(include_str!("full.json")).unwrap();
+        for pointer in [
+            "/audio/0/sourceAsset",
+            "/transitions/items/0/sourceAsset",
+            "/animations/0/fallback/sourceAsset",
+        ] {
+            let mut candidate = doc.clone();
+            let parent = pointer.strip_suffix("/sourceAsset").unwrap();
+            candidate.pointer_mut(parent).unwrap()["sourceAsset"] =
+                serde_json::json!({"id":"ok", "path":"sub/file.wav", "sha256":"a".repeat(64)});
+            assert!(Manifest::parse_str(&candidate.to_string()).is_ok());
+            for (key, value) in [
+                ("id", ""),
+                ("sha256", "xyz"),
+                ("path", "/abs"),
+                ("path", "C:/fx"),
+                ("path", r"C:fx"),
+                ("path", r"foo\..\clip"),
+                ("path", "../file"),
+                ("path", r"\\server\file"),
+                ("path", "fx:stream"),
+            ] {
+                let mut invalid = candidate.clone();
+                invalid.pointer_mut(pointer).unwrap()[key] = Value::String(value.into());
+                assert!(
+                    Manifest::parse_str(&invalid.to_string()).is_err(),
+                    "{pointer} {value}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn rejects_wrong_schema_and_bad_code() {
         let mut value: Value = serde_json::from_str(&sample()).unwrap();
         value["schema"] = Value::String("kaipai-manifest-v2".into());
-        value["template"]["code"] = Value::String("SEC78".into());
+        value["template"]["code"] = Value::String("SEC7X".into());
         let error = Manifest::parse(value.to_string().as_bytes()).unwrap_err();
         let ManifestError::Invalid(messages) = error else {
             panic!("expected structural validation errors")

@@ -216,7 +216,7 @@ fn a_busy_template_is_not_implicitly_bilingual() {
 #[test]
 fn invalid_codes_are_not_paths() {
     let doc = Document::<Model>::new();
-    for code in ["SEC../a", "SEC001", "SEC00001", "SEC１２"] {
+    for code in ["SEC../a", "SEC", "SEC1b", "SEC１２"] {
         let p = Profile {
             code: code.into(),
             ..Default::default()
@@ -256,12 +256,13 @@ fn placement_translates_stacked_lines_with_their_keys() {
     let mut b = a.clone();
     b.picture.offset_y.value = 0.3;
     let cues = [("c1".parse().unwrap(), &a), ("c2".parse().unwrap(), &b)];
-    let placed = placement::positions(&cues, placement::Anchors::observed(&p), 1.78);
+    let placed = placement::positions(&cues, placement::Anchors::observed(&p), 1.78, |_| true);
     let y = &placed[0].1.item.picture.offset_y;
     assert!((y.value - 0.03).abs() < 1e-6);
     assert!((y.keys[0].value - 0.06).abs() < 1e-6);
     assert!((placed[1].1.item.picture.offset_y.value - y.value - 0.10).abs() < 1e-6);
-    let portrait = placement::positions(&cues, placement::Anchors::observed(&p), 9. / 16.);
+    let portrait =
+        placement::positions(&cues, placement::Anchors::observed(&p), 9. / 16., |_| true);
     assert!(portrait[0].1.item.picture.offset_x.value <= 0.18);
 }
 
@@ -280,7 +281,7 @@ fn narrower_canvas_compacts_only_separate_rows() {
     for (y, expected) in [(0.1, 0.16), (0., 0.5)] {
         b.picture.offset_y.value = y;
         let cues = [("c1".parse().unwrap(), &a), ("c2".parse().unwrap(), &b)];
-        let poses = placement::positions(&cues, placement::Anchors::observed(&p), 1.);
+        let poses = placement::positions(&cues, placement::Anchors::observed(&p), 1., |_| true);
         let dx = poses[1].1.item.picture.offset_x.value - poses[0].1.item.picture.offset_x.value;
         assert!((dx - expected).abs() < 1e-6);
     }
@@ -305,7 +306,7 @@ fn progressive_lines_follow_speech_order_and_keep_the_shared_end() {
         ("c2".parse().unwrap(), &b),
         ("c3".parse().unwrap(), &c),
     ];
-    let poses = placement::positions(&cues, placement::Anchors::observed(&p), 9. / 16.);
+    let poses = placement::positions(&cues, placement::Anchors::observed(&p), 9. / 16., |_| true);
     assert!(
         poses.windows(2).all(
             |p| p[0].1.item.picture.offset_y.value + 0.065 < p[1].1.item.picture.offset_y.value
@@ -677,4 +678,317 @@ fn published_capture_precedes_missing_presets_and_rejects_mismatched_pairs() {
     assert!(plan_for(&result).is_err());
     fs::remove_file(&report_path).unwrap();
     assert!(plan_for(&result).is_err());
+}
+
+#[test]
+fn adapted_layout_pins_manual_curves_and_overlapping_locked_lanes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = sample(&tmp.path().join("take.mp4"), "Keep");
+    let doc = publish(&data, &tmp.path().join(STYLES[0].2), 0);
+    let (cue, item) = shown(&doc).find(|(_, i)| doc.is_caption(i)).unwrap();
+    let lane = item.lane;
+    for mode in ["offset", "curve", "lock"] {
+        let mut locked = HashSet::new();
+        let edited = edit(&doc, |d| {
+            d.lanes
+                .update(lane, |l| l.captions.as_mut().unwrap().offset_y = 0.21)
+                .unwrap();
+            d.items
+                .update(cue, |i| {
+                    i.picture.offset_y.value = 0.21;
+                    if mode == "offset" {
+                        i.picture.offset_x.value = 0.2;
+                    }
+                    if mode == "curve" {
+                        i.picture.offset_y.keys.push(Key::linear(Tick::ZERO, 0.23));
+                    }
+                })
+                .unwrap();
+            if mode == "lock" {
+                let other = adaptive::lane(d, doc.view.showing.unwrap(), true).unwrap();
+                d.lanes
+                    .update(other, |l| l.captions = Some(CaptionLook::default()))
+                    .unwrap();
+                let mut copy = item.clone();
+                copy.lane = other;
+                copy.picture.offset_y.value = 0.22;
+                copy.name = "Locked".into();
+                let new = d.mint().unwrap();
+                d.items.insert(new, copy).unwrap();
+                locked.insert(other);
+            }
+        });
+        let mut recipe = Recipe::load(tmp.path(), 0).unwrap();
+        let profile: Profile =
+            serde_json::from_value(json!({"roles":[{"x":0.75, "y":0.64, "count":5}]})).unwrap();
+        recipe.anchors = placement::Anchors::observed(&profile);
+        let seq = doc.view.showing.unwrap();
+        let mut draft = edited.begin("adaptive", Origin(0));
+        let ids = shown(&edited).map(|(id, _)| (id, id)).collect();
+        adaptive::arrange(&mut draft, &edited, seq, seq, &recipe, 0, &ids, &locked).unwrap();
+        let result = draft.commit().unwrap().into_document();
+        let before = edited.items.get(cue).unwrap();
+        let after = result.items.get(cue).unwrap();
+        assert_eq!(after.picture.offset_x, before.picture.offset_x);
+        assert_eq!(after.picture.offset_y, before.picture.offset_y);
+        if mode == "lock" {
+            let (id, frozen) = shown(&edited).find(|(_, i)| i.name == "Locked").unwrap();
+            assert_eq!(result.items.get(id).unwrap().as_ref(), frozen);
+            assert!(matches!(&after.content, Content::Title(t) if t.font_size <= 0.012));
+        }
+    }
+}
+
+#[test]
+fn trim_pack_extend_and_reopen_restores_hidden_words_on_new_lanes() {
+    use concat_doc::commands::{Command, Cue, Edge, made};
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("take.mp4");
+    publish(
+        &sample(&path, "Reference"),
+        &tmp.path().join(STYLES[0].2),
+        0,
+    );
+    let raw = import(&draft(&path));
+    let clip = shown(&raw).next().unwrap().0;
+    let cue = |start, text: &str| Cue {
+        start: Tick::ZERO + TickDur::from_millis(start).unwrap(),
+        len: TickDur::from_millis(750).unwrap().to_len().unwrap(),
+        words: text.to_owned(),
+        heard: Some(clip),
+        times: vec![TimedWord {
+            start: 0.,
+            end: 0.5,
+            from: 0,
+            to: 4,
+            keyword: false,
+        }],
+    };
+    let doc = made(
+        &raw,
+        &Command::PlaceCaptions {
+            cues: vec![cue(0, "Live"), cue(2000, "Kept")],
+            lane: None,
+            look: CaptionLook::default(),
+        },
+    )
+    .unwrap()
+    .0;
+    let trim = |source: &Document<Model>, item, ms| {
+        made(
+            source,
+            &Command::TrimClip {
+                item,
+                edge: Edge::Tail,
+                delta: TickDur::from_millis(ms).unwrap(),
+                ripple: false,
+            },
+        )
+        .unwrap()
+        .0
+    };
+    let cut = trim(&doc, clip, -1500);
+    let hidden = &cut.items.get(clip).unwrap().unheard[0];
+    let packed = apply(&cut, prepare(&cut, tmp.path(), 0));
+    let (copied, source) = shown(&packed).find(|(_, i)| !i.unheard.is_empty()).unwrap();
+    let lane = source.unheard[0].lane;
+    assert_ne!(lane, hidden.lane);
+    assert_eq!(source.unheard[0].heard.unwrap().clip, copied);
+    let extended = trim(&packed, copied, 1500);
+    let reopened = concat_doc::file::read(concat_doc::file::write(&extended).as_bytes())
+        .unwrap()
+        .document;
+    let restored = shown(&reopened)
+        .find(|(_, i)| i.content == hidden.content)
+        .unwrap()
+        .1;
+    assert_eq!(
+        (restored.lane, restored.start, restored.len),
+        (lane, hidden.start, hidden.len)
+    );
+    assert_eq!(restored.heard.unwrap().clip, copied);
+    assert_eq!(reopened.items.get(clip).unwrap().unheard, [hidden.clone()]);
+}
+
+#[test]
+fn camera_requires_applied_motion_and_leaves_the_overlay_untouched() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("take.mp4");
+    let base = import(&sample(&path, "My Caption"));
+    let source = edit(&base, |d| {
+        let mut overlay = shown(&base)
+            .find(|(_, i)| matches!(i.content, Content::Media(_)))
+            .unwrap()
+            .1
+            .clone();
+        overlay.lane = adaptive::lane(d, base.view.showing.unwrap(), true).unwrap();
+        overlay.name = "Overlay".into();
+        let id = d.mint().unwrap();
+        d.items.insert(id, overlay).unwrap();
+    });
+    for (id, enabled, keys) in [
+        (None, true, 0),
+        (Some(604000562), false, 0),
+        (Some(604049527), true, 0),
+        (Some(999999999), true, 0),
+        (Some(604000562), true, 4),
+    ] {
+        let mut data = sample(&path, "Reference");
+        if let Some(scene) = id {
+            data["timeline"]["scenes"] =
+                json!([{"sceneId":scene, "clipEnabled":enabled, "startTime":0, "endTime":1200}]);
+        }
+        publish(&data, &tmp.path().join(STYLES[0].2), 0);
+        let result = apply(&source, prepare(&source, tmp.path(), 0));
+        for (_, item) in shown(&result).filter(|(_, i)| matches!(i.content, Content::Media(_))) {
+            let count = if item.name == "Overlay" { 0 } else { keys };
+            assert_eq!(item.picture.scale.keys.len(), count, "{id:?} {enabled}");
+            if count > 0 {
+                assert_eq!(item.picture.scale.keys[0].at, item.offset);
+            }
+        }
+    }
+}
+
+#[test]
+fn structured_slots_preserve_ids_across_missing_candidates_and_language_changes() {
+    let mut p: Profile = serde_json::from_value(json!({
+        "code":"SEC10000", "name":"双语", "candidate":["111", "222", "333"],
+        "roles":[
+            {"stm":"STM1","slot":"caption","orientation":"portrait","materialId":"444","count":40},
+            {"stm":"STM2","slot":"title","materialId":"222","count":1},
+            {"stm":"STM3","slot":"emphasis","materialId":"333","count":20},
+            {"stm":"STM4","slot":"caption","orientation":"landscape","materialId":"111","count":15}
+        ]
+    }))
+    .unwrap();
+    assert!(super::super::manifest::valid_template_code(&p.code));
+    let palette = Palette {
+        material_ids: vec!["333".into(), "222".into(), "444".into()],
+        looks: ["emphasis", "title", "portrait"]
+            .map(|name| Title {
+                content: name.into(),
+                ..Default::default()
+            })
+            .into(),
+        ..Default::default()
+    };
+    let mut frame = Frame::hd();
+    assert!(p.caption_material().is_none());
+    let landscape = p.for_frame(&frame);
+    assert_eq!(landscape.caption_material(), Some("111"));
+    let names = |profile: &Profile| {
+        profile
+            .presets(&palette)
+            .map(|t| t.map(|t| t.content.as_str()))
+    };
+    assert_eq!(names(&landscape), [None, Some("title"), Some("emphasis")]);
+    p.roles.reverse();
+    p.candidate.reverse();
+    p.name = "Localised".into();
+    let other = p.for_frame(&frame);
+    assert_eq!(names(&other), names(&landscape));
+    assert_eq!(other.layout(), landscape.layout());
+    assert_eq!(other.accent(&palette), landscape.accent(&palette));
+    std::mem::swap(&mut frame.width, &mut frame.height);
+    assert_eq!(names(&p.for_frame(&frame))[0], Some("portrait"));
+}
+
+#[test]
+fn offline_media_and_conflicting_fonts_do_not_count_as_verified() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("source.mp4");
+    let source = publish(&sample(&path, "Text"), &tmp.path().join(STYLES[0].2), 0);
+    assert!(matches!(
+        prepare(&source, tmp.path(), 0),
+        Plan::Create(_, true, 1)
+    ));
+    fs::write(path, b"fixture").unwrap();
+    assert!(matches!(
+        prepare(&source, tmp.path(), 0),
+        Plan::Create(_, true, 0)
+    ));
+    let font = |name: &str| Font {
+        family: "Same family".into(),
+        path: tmp.path().join(name).to_string_lossy().into_owned(),
+    };
+    let a = font("a.ttf");
+    let b = font("b.ttf");
+    assert!(font_source(&a, std::slice::from_ref(&a)).is_none());
+    fs::write(&a.path, b"original").unwrap();
+    fs::write(&b.path, b"replacement").unwrap();
+    assert!(font_source(&a, std::slice::from_ref(&a)).is_some());
+    assert!(font_source(&b, std::slice::from_ref(&a)).is_none());
+    let faces = [a.clone(), b.clone()];
+    assert_eq!(font_source(&b, &faces), Some(PathBuf::from(&b.path)));
+    let copy = tmp.path().join("mirror.ttf");
+    fs::copy(&a.path, &copy).unwrap();
+    assert!(same_font_file(Path::new(&a.path), &copy).unwrap());
+    fs::write(&copy, b"modified").unwrap();
+    assert!(!same_font_file(Path::new(&a.path), &copy).unwrap());
+}
+
+#[test]
+fn only_imported_sounds_end_at_picture_unless_a_tail_is_declared() {
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = tmp.path().join(STYLES[0].2);
+    let sound = tmp.path().join("fx.wav");
+    fs::write(&sound, b"audio").unwrap();
+    let mut data = sample(&tmp.path().join("movie.mp4"), "Caption");
+    data["timeline"]["musics"] =
+        json!([{"startTime":0,"endTime":500,"musicFileName":sound,"durationMs":500}]);
+    let original = publish(&data, &folder, 0);
+    let mut recipe = Recipe::load(tmp.path(), 0).unwrap();
+    let audio = shown(&original)
+        .find(|(id, _)| recipe.roles[&id.to_string()] == "audio")
+        .unwrap()
+        .0;
+    let end = Tick::ZERO + TickDur::from_millis(3000).unwrap();
+    for (offset, tail, expected) in [
+        (-1, false, Some(1)),
+        (0, false, None),
+        (1, false, None),
+        (0, true, Some(TickDur::from_millis(500).unwrap().get())),
+    ] {
+        recipe.doc = edit(&original, |d| {
+            d.items
+                .update(audio, |i| i.start = end + TickDur::new(offset))
+                .unwrap()
+        });
+        if tail {
+            let mut m = Manifest::parse_str(include_str!("../manifest/full.json")).unwrap();
+            m.audio[0].kind = "tail".into();
+            m.audio[0].start_ms = 3000;
+            m.audio[0].end_ms = 3500;
+            recipe.manifest = Some(m);
+        }
+        for template in [true, false] {
+            let mut draft = recipe.doc.begin("Copy", Origin(0));
+            let seq = draft.mint().unwrap();
+            draft
+                .sequences
+                .insert(seq, Sequence::new("Copy", Frame::hd()))
+                .unwrap();
+            let ids = copy_layers(
+                &mut draft,
+                &recipe.doc,
+                recipe.seq,
+                seq,
+                template.then_some(&recipe),
+            )
+            .unwrap();
+            let result = draft.commit().unwrap().into_document();
+            let duration = ids
+                .get(&audio)
+                .map(|&id| result.items.get(id).unwrap().len.get());
+            assert_eq!(
+                duration,
+                if template {
+                    expected
+                } else {
+                    Some(TickDur::from_millis(500).unwrap().get())
+                }
+            );
+        }
+    }
 }
