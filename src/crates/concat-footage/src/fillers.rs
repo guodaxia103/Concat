@@ -90,7 +90,7 @@ pub fn find(said: &Said, sound: &Sound, language: Option<&str>) -> Vec<Filler> {
     let mut out = Vec::new();
 
     for (index, text) in plain.iter().enumerate() {
-        if HESITATIONS.contains(&text.as_str()) || (zh && chinese::filler(&plain, index)) {
+        if HESITATIONS.contains(&text.as_str()) || (zh && chinese::filler(said, &plain, index)) {
             taken[index] = true;
             out.push((Kind::Hesitation, index..index + 1));
         }

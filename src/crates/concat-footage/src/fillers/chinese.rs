@@ -14,8 +14,12 @@ pub(super) fn han(s: &str) -> bool {
     s.chars().any(|c| matches!(c, '一'..='鿿'))
 }
 
-pub(super) fn filler(plain: &[String], i: usize) -> bool {
-    hesitation(&plain[i])
+pub(super) fn filler(said: &Said, plain: &[String], i: usize) -> bool {
+    // A faint second speaker can decode as a string of uncertain hesitation
+    // sounds under noise. Keep these words in the transcript and out of the
+    // default deletion, even when VAD also missed the speaker.
+    (said.exact || said.words[i].confidence >= 0.65)
+        && hesitation(&plain[i])
         && !matches!(
             (plain[i].as_str(), plain.get(i + 1).map(String::as_str)),
             ("呃", Some("逆")) | ("唔", Some("系" | "係" | "得" | "知" | "好"))
@@ -87,6 +91,19 @@ pub(super) fn restart(
 #[cfg(test)]
 mod tests {
     use super::super::{Kind, find, tests::said};
+    #[test]
+    fn keeps_uncertain_ctc_interjections_out_of_bulk_deletion() {
+        let (mut s, sound) = said("视 频。 嗯 嗯 第 一 步");
+        s.exact = false;
+        s.words[2].confidence = 0.50;
+        s.words[3].confidence = 0.52;
+        assert!(find(&s, &sound, Some("zh")).is_empty());
+        s.words[3].confidence = 0.92;
+        let found = find(&s, &sound, Some("zh"));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].words, 3..4);
+    }
+
     #[test]
     fn keeps_final_attempt_and_separates_hesitations() {
         let (mut s, sound) = said("今 天 嗯 今 天 嗯 今 天 带 大 家");

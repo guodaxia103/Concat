@@ -14,6 +14,7 @@
 
 mod alignment;
 mod automatic;
+mod background;
 mod invalid;
 mod manuscript;
 mod review;
@@ -979,7 +980,15 @@ impl TranscriptPane {
                         Ok(Some(sound)) => {
                             let said =
                                 Said::known(&dirs, file, source.1, &heard_by, language.as_deref());
-                            Learnt::Known(known(sound, said, language.as_deref()))
+                            Learnt::Known(known(
+                                sound,
+                                said,
+                                language.as_deref(),
+                                file,
+                                source.1,
+                                &heard_by,
+                                &cancel,
+                            ))
                         }
                         Ok(None) => Learnt::Unheard,
                         Err(Halt::Cancelled) => return Err(Halt::Cancelled),
@@ -1101,7 +1110,15 @@ impl TranscriptPane {
                         &mut listener,
                         &cancel,
                     )?;
-                    let known = known((*sound).clone(), Some(said), language.as_deref());
+                    let known = known(
+                        (*sound).clone(),
+                        Some(said),
+                        language.as_deref(),
+                        Path::new(&path),
+                        source.1,
+                        &heard_by,
+                        &cancel,
+                    );
                     tell(
                         epoch,
                         TranscriptMsg::Found(Box::new(Found {
@@ -1727,7 +1744,20 @@ fn apart(
 }
 
 /// Everything known of a file, from its sound and its words.
-fn known(sound: Sound, said: Option<Said>, language: Option<&str>) -> Known {
+fn known(
+    sound: Sound,
+    said: Option<Said>,
+    language: Option<&str>,
+    file: &Path,
+    stream: Option<u32>,
+    model: &str,
+    cancel: &AtomicBool,
+) -> Known {
+    let background_gaps = said
+        .as_ref()
+        .filter(|_| model == concat_speech::sensevoice::ID)
+        .map(|said| background::find(file, stream, &sound, said, cancel))
+        .unwrap_or_default();
     let fillers = said
         .as_ref()
         .map(|said| fillers::find(said, &sound, language))
@@ -1736,6 +1766,7 @@ fn known(sound: Sound, said: Option<Said>, language: Option<&str>) -> Known {
         sound: Arc::new(sound),
         said: said.map(Arc::new),
         fillers: fillers.into(),
+        background_gaps: background_gaps.into(),
     }
 }
 
@@ -1923,6 +1954,15 @@ fn talking_pauses(
                 if sensevoice && hints.is_empty() {
                     timing::trim_padding(sound, said, settings, (from, to), &mut source);
                     timing::sentence_breaths(sound, said, settings, (from, to), &mut source);
+                }
+                if sensevoice {
+                    background::add(
+                        &known.background_gaps,
+                        said,
+                        settings,
+                        (from, to),
+                        &mut source,
+                    );
                 }
             }
             Some(Cuts { clip, source })
@@ -2174,7 +2214,18 @@ mod tests {
                 continue;
             };
             let said = Said::known(&dirs, file, source.1, &model, language);
-            facts.insert(source, known(sound, said, language));
+            facts.insert(
+                source,
+                known(
+                    sound,
+                    said,
+                    language,
+                    file,
+                    source.1,
+                    &model,
+                    &AtomicBool::new(false),
+                ),
+            );
         }
         let hints = sentences::hints(doc, sequence);
         let aligned = alignment::aligned(doc, sequence, &facts, &hints, language);

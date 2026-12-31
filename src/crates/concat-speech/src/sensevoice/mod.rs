@@ -3,6 +3,7 @@
 
 //! SenseVoiceSmall on the editor's existing CPU ONNX runtime. Keep pauses in the
 //! recording: a speech detector may mistake restarts under music for silence.
+mod background;
 mod features;
 mod model;
 mod timing;
@@ -23,6 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The installed model and transcription cache identity.
 pub use crate::SENSEVOICE_ID as ID;
+pub use background::steady_background;
 const RATE: usize = 16000;
 
 /// Languages covered by the pinned export, including automatic detection.

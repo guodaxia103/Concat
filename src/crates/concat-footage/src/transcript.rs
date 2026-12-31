@@ -31,6 +31,8 @@ pub struct Known {
     pub said: Option<Arc<Said>>,
     /// The fillers among that.
     pub fillers: Arc<[Filler]>,
+    /// Verified gaps under continuous background sound, in source seconds.
+    pub background_gaps: Arc<[(f64, f64)]>,
 }
 
 /// A file's sound stream: what facts are known of.
@@ -367,6 +369,7 @@ mod tests {
             exact: true,
         };
         let known = Known {
+            background_gaps: Default::default(),
             fillers: fillers::find(&said, &sound, None).into(),
             sound: Arc::new(sound),
             said: Some(Arc::new(said)),

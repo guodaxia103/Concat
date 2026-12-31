@@ -675,6 +675,7 @@ mod tests {
             },
         );
         let known = Known {
+            background_gaps: Default::default(),
             sound: Arc::new(sound),
             said: Some(Arc::new(said)),
             fillers: Arc::from([]),
