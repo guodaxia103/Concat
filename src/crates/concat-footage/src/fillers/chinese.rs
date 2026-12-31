@@ -18,12 +18,25 @@ pub(super) fn filler(said: &Said, plain: &[String], i: usize) -> bool {
     // A faint second speaker can decode as a string of uncertain hesitation
     // sounds under noise. Keep these words in the transcript and out of the
     // default deletion, even when VAD also missed the speaker.
-    (said.exact || said.words[i].confidence >= 0.65)
-        && hesitation(&plain[i])
-        && !matches!(
-            (plain[i].as_str(), plain.get(i + 1).map(String::as_str)),
-            ("呃", Some("逆")) | ("唔", Some("系" | "係" | "得" | "知" | "好"))
-        )
+    let word = &said.words[i];
+    if (!said.exact && word.confidence < 0.65) || !hesitation(&plain[i]) {
+        return false;
+    }
+    // A Cantonese negation remains meaningful even in mixed-language audio.
+    // Never infer permission to cut it from the next token's spelling.
+    if plain[i] == "唔" || (plain[i] == "呃" && plain.get(i + 1).is_some_and(|s| s == "逆")) {
+        return false;
+    }
+    // A standalone reply can be an entire turn. Require a preceding utterance
+    // in the same phrase and no terminal punctuation on the sound itself.
+    let ends = |s: &str| {
+        s.trim_end()
+            .ends_with(['。', '！', '？', '；', '!', '?', '.'])
+    };
+    i > 0
+        && !ends(&word.text)
+        && !ends(&said.words[i - 1].text)
+        && word.start - said.words[i - 1].end <= super::AT_ONCE
 }
 
 /// Compare the original adjacent token ranges, skipping only trailing
@@ -102,6 +115,30 @@ mod tests {
         let found = find(&s, &sound, Some("zh"));
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].words, 3..4);
+    }
+
+    #[test]
+    fn negation_and_standalone_replies_survive_tokenization() {
+        for language in [Some("yue"), Some("zh"), None] {
+            for text in [
+                "我 唔 要",
+                "我 唔可以",
+                "我 唔 識",
+                "唔 系",
+                "嗯。",
+                "是 吗？ 嗯",
+                "嗯 好",
+            ] {
+                let (s, sound) = said(text);
+                assert!(find(&s, &sound, language).is_empty(), "{text}");
+            }
+        }
+        let (mut s, mut sound) = said("好 嗯");
+        s.words[1].start += 1.;
+        s.words[1].end += 1.;
+        // Move the VAD span too, or the fixture describes extra, untranscribed speech.
+        sound.speech = s.words.iter().map(|w| (w.start, w.end)).collect();
+        assert!(find(&s, &sound, None).is_empty());
     }
 
     #[test]

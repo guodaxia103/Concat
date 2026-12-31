@@ -43,6 +43,8 @@ pub fn background_kind(samples: &[f32]) -> Option<Background> {
     let mut low_frames = 0;
     let mut bass = 0;
     let mut energy = 0.;
+    let mut mid_min = f32::INFINITY;
+    let mut mid_max = 0_f32;
     let (mut mean, mut variance) = (0., 0.);
     // 64 ms Hann windows, 20 ms hop. Each bin spans 15.625 Hz.
     for frame in samples.windows(N).step_by(320) {
@@ -86,7 +88,10 @@ pub fn background_kind(samples: &[f32]) -> Option<Background> {
         // Broadband noise can swell. Reject narrow harmonics and changes in
         // spectral balance even when total volume stays nearly constant.
         diffuse &= high > 1e-4 && peak(40..128) < 0.22 * sum(40..128);
-        let balance = 10. * (sum(40..180) / sum(200..400)).log10();
+        let mid = sum(40..180);
+        mid_min = mid_min.min(mid / total);
+        mid_max = mid_max.max(mid / total);
+        let balance = 10. * (mid / sum(200..400)).log10();
         let delta = balance - mean;
         mean += delta / count as f32;
         variance += delta * (balance - mean);
@@ -133,6 +138,12 @@ pub fn background_kind(samples: &[f32]) -> Option<Background> {
         return Some(Background::Review);
     }
     if dark * 3 >= count * 2 && tonal >= 6 {
+        // A stable bass note can dominate even through a brief interjection.
+        // A 9 dB rise in the 625–2812 Hz share overrides the majority vote.
+        // Ignore leakage below the same residual floor as the dark-frame test.
+        if mid_max >= 8. * mid_min.max(1.6e-6) {
+            return Some(Background::Review);
+        }
         return Some(Background::Steady);
     }
     if variance >= 1.4_f32.powi(2) * count as f32 || !variance.is_finite() {
@@ -205,6 +216,25 @@ mod tests {
         assert!(steady_background(&tone(0.0001)));
         assert!(!steady_background(&tone(0.)));
         assert!(!steady_background(&tone(0.02)));
+    }
+
+    #[test]
+    fn a_short_midband_burst_under_a_dark_tail_requires_listening() {
+        let tone: Vec<_> = (0..19200)
+            .map(|i| {
+                let t = TAU * i as f32 / 16000.;
+                0.25 * (250. * t).sin() + 0.0001 * (6250. * t).sin()
+            })
+            .collect();
+        assert!(steady_background(&tone));
+        for (offset, length, level) in [(0, 960, 0.004), (8000, 2400, 0.008), (14400, 4800, 0.012)]
+        {
+            let mut samples = tone.clone();
+            for (i, sample) in samples[offset..offset + length].iter_mut().enumerate() {
+                *sample += level * (TAU * 950. * i as f32 / 16000.).sin();
+            }
+            assert_eq!(background_kind(&samples), Some(Background::Review));
+        }
     }
 
     #[test]
