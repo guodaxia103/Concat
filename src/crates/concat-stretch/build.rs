@@ -12,6 +12,13 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
     let mut bungee = cc::Build::new();
+    // The Windows editor can link ONNX Runtime statically. Its Eigen
+    // allocator has a different alignment contract from Bungee's. Keep
+    // these private C++ symbols separate even when MSVC folds inline
+    // definitions across the two libraries.
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        bungee.define("Eigen", Some("ConcatStretchEigen"));
+    }
     bungee
         .cpp(true)
         .std("c++20")
