@@ -3,6 +3,8 @@
 
 //! From what is known of a file to one edit of the timeline.
 
+use std::collections::BTreeMap;
+
 use concat_doc::commands::{Command, plays, shows};
 use concat_doc::model::{Content, Item, ItemId, MediaCut, Model, SequenceId};
 use concat_doc::{Rate, TICKS_PER_SECOND, Tick, TickDur};
@@ -74,35 +76,67 @@ pub fn plan(model: &Model, cuts: &[Cuts]) -> Plan {
 /// Explicitly matched captions may follow the words they describe even
 /// without a native heard link. Other overlays retain the usual protection.
 pub(crate) fn plan_with_followers(model: &Model, cuts: &[Cuts], followers: &[ItemId]) -> Plan {
-    let mut clips = Vec::new();
-    let mut gone = Vec::new();
-    let mut kept = Vec::new();
-    let mut within: Option<SequenceId> = None;
+    plan_selection(model, cuts, &[], &[], followers)
+}
+
+/// Combine word cuts in source time with exact selections already placed
+/// on the timeline. An empty source cut protects that clip's entire window.
+/// An unchecked pause protects its interval even inside an expanded word cut.
+pub(crate) fn plan_selection(
+    model: &Model,
+    cuts: &[Cuts],
+    placed: &[(ItemId, Span)],
+    protected: &[Span],
+    followers: &[ItemId],
+) -> Plan {
+    let mut by_clip = BTreeMap::<ItemId, Vec<Span>>::new();
     for cut in cuts {
         let Some(item) = model.items.get(cut.clip) else {
             continue;
         };
-        let sequence = model.lanes.get(item.lane).map(|lane| lane.sequence);
-        if within.is_some() && within != sequence {
+        by_clip
+            .entry(cut.clip)
+            .or_default()
+            .extend(cut.source.iter().filter_map(|(from, to)| {
+                plays(
+                    item,
+                    Tick::from_display_seconds(*from)?,
+                    Tick::from_display_seconds(*to)?,
+                )
+            }));
+    }
+    for &(clip, (a, b)) in placed {
+        let Some(item) = model.items.get(clip) else {
+            continue;
+        };
+        let Some(end) = item.end() else { continue };
+        let span = (a.max(item.start), b.min(end));
+        if span.0 < span.1 {
+            by_clip.entry(clip).or_default().push(span);
+        }
+    }
+    let mut clips = Vec::new();
+    let mut gone = Vec::new();
+    let mut kept = protected.to_vec();
+    let mut within: Option<SequenceId> = None;
+    for (clip, spans) in by_clip {
+        let Some(item) = model.items.get(clip) else {
+            continue;
+        };
+        let Some(sequence) = model.lanes.get(item.lane).map(|lane| lane.sequence) else {
+            continue;
+        };
+        if within.is_some_and(|s| s != sequence) {
             continue;
         }
-        within = sequence;
+        within = Some(sequence);
         let Some(end) = item.end() else { continue };
-        let mine = joined(
-            cut.source
-                .iter()
-                .filter_map(|(from, to)| {
-                    plays(
-                        item,
-                        Tick::from_display_seconds(*from)?,
-                        Tick::from_display_seconds(*to)?,
-                    )
-                })
-                .collect(),
-        );
+        let mine = joined(spans);
         kept.extend(without(vec![(item.start, end)], &mine));
-        gone.extend(mine);
-        clips.push(cut.clip);
+        if !mine.is_empty() {
+            gone.extend(mine);
+            clips.push(clip);
+        }
     }
     let Some(sequence) = within else {
         return Plan {
@@ -129,6 +163,15 @@ pub(crate) fn plan_with_followers(model: &Model, cuts: &[Cuts], followers: &[Ite
             .filter_map(|span| on_frames(span, rate))
             .collect();
     }
+    // A veto is not permission to ripple that clip's lane.
+    clips.retain(|&id| {
+        model.items.get(id).is_some_and(|item| {
+            let i = spans.partition_point(|&(_, b)| b <= item.start);
+            spans
+                .get(i)
+                .is_some_and(|&(a, _)| a < item.start + item.len)
+        })
+    });
     Plan { clips, spans }
 }
 
@@ -143,7 +186,7 @@ fn inside(model: &Model, sequence: SequenceId, clips: &[ItemId], spans: &[Span])
                     continue;
                 };
                 let follows = clips.contains(&id)
-                    || item.heard.is_some()
+                    || item.heard.is_some_and(|heard| clips.contains(&heard.clip))
                     || item.is_transition()
                     || item
                         .link

@@ -547,19 +547,64 @@ fn replace(rows: &[Row], query: &str, input: &str, current: Option<usize>) -> Op
     (out != rows).then_some(out)
 }
 
-// Shared by the manuscript category counts and the review selection.
-fn suggestion_kind(row: &Row) -> Option<usize> {
-    if matches!(row.pieces.as_slice(), [Piece::Pause(_)]) {
-        return Some(0);
-    }
-    match row.suggestion()? {
-        Kind::Repeat => Some(1),
-        Kind::Hesitation => Some(2),
-        Kind::Phrase => None,
-    }
-}
-
 impl TranscriptPane {
+    // Both automatic selectors use the same eligibility as their displayed counts.
+    pub(super) fn suggestion_kind(&self, row: &Row) -> Option<usize> {
+        if self.needs_listening(row) {
+            return None;
+        }
+        if matches!(row.pieces.as_slice(), [Piece::Pause(_)]) {
+            return Some(0);
+        }
+        match row.suggestion()? {
+            Kind::Repeat => Some(1),
+            Kind::Hesitation => Some(2),
+            Kind::Phrase => None,
+        }
+    }
+
+    // Compact controls use the reviewed suggestions, including the decision
+    // to keep the last take. Only this view offers optional phrases and
+    // nonverbal sounds. Select those pieces separately from nearby speech.
+    pub(super) fn refresh_fillers(&mut self, doc: &Model) {
+        let mut counts = [0; KINDS.len()];
+        let mut checked = BTreeSet::new();
+        let mut select = |kind, line, range: std::ops::Range<usize>| {
+            if let Some(i) = KINDS.iter().position(|&k| k == kind) {
+                counts[i] += 1;
+                if self.kinds[i] {
+                    checked.extend(range.map(|word| (line, word)));
+                }
+            }
+        };
+        for (line, row) in self.rows.iter().enumerate() {
+            if self.needs_listening(row) {
+                continue;
+            }
+            if let Some(kind) = row.suggestion() {
+                select(kind, line, 0..row.pieces.len());
+                continue;
+            }
+            for (i, piece) in row.pieces.iter().enumerate() {
+                if let Piece::Said(word) = piece
+                    && let Some(kind) = word.filler
+                    && (kind == Kind::Phrase
+                        || matches!(word.spot.what, transcript::What::Sound(_)))
+                {
+                    select(kind, line, i..i + 1);
+                }
+            }
+        }
+        self.counts = counts;
+        self.fillers = Some(strike_rows(
+            doc,
+            &self.aligned,
+            &self.rows,
+            |place| checked.contains(&place),
+            None,
+        ));
+    }
+
     // Search the manuscript in reading order, independent of seeking and previous matches.
     pub(super) fn start_search(&mut self, query: String) {
         self.review.checking = false;
@@ -576,7 +621,7 @@ impl TranscriptPane {
 
     pub(crate) fn suggestions_by_kind(&self) -> [i32; 3] {
         let mut counts = [0; 3];
-        for kind in self.rows.iter().filter_map(suggestion_kind) {
+        for kind in self.rows.iter().filter_map(|row| self.suggestion_kind(row)) {
             counts[kind] += 1;
         }
         counts
@@ -589,7 +634,7 @@ impl TranscriptPane {
             .iter()
             .enumerate()
             .filter_map(|(i, row)| {
-                let kind = suggestion_kind(row)?;
+                let kind = self.suggestion_kind(row)?;
                 (mask & (1 << kind) != 0).then_some(i)
             })
             .collect();
@@ -1058,6 +1103,7 @@ impl TranscriptPane {
                 self.review.change(&mut self.rows, line, count, new);
             }
         }
+        let mut relaid = false;
         if self.review.segmentation.is_none()
             && let Some(before) = self.review.original.take()
         {
@@ -1092,6 +1138,7 @@ impl TranscriptPane {
                 }) {
                     self.match_script = true;
                     self.lay(studio);
+                    relaid = true;
                     // Enter leaves the caret's suffix selected. Follow its
                     // committed time and title, as on the reference timeline.
                     let focus = line + usize::from(action == 23);
@@ -1107,6 +1154,9 @@ impl TranscriptPane {
                 self.rows = before;
                 studio.notify(&t("transcript.protectedCaptions"), true);
             }
+        }
+        if !relaid {
+            self.refresh_fillers(studio.committed());
         }
         self.laid += 1;
         self.selected = None;
@@ -1388,16 +1438,207 @@ mod tests {
         assert_eq!(gap[1].at, row.pieces[1].from());
     }
 
+    use manuscript::tests::{reopen, source_project};
+
+    fn record(doc: &Document<Model>, command: Command) -> concat_doc::History<Model, Command, ()> {
+        let outcome = concat_doc::commands::run(doc, &command, concat_doc::Origin(0)).unwrap();
+        let mut history = concat_doc::History::new(doc.clone(), Default::default());
+        history
+            .record(
+                outcome.commit.unwrap(),
+                concat_doc::Entry::new(vec![command], (), ()),
+            )
+            .unwrap();
+        history
+    }
+
+    fn publish(doc: &Document<Model>, seq: SequenceId, rows: &[Row]) -> Document<Model> {
+        let command = manuscript::publish(doc.tables(), seq, rows, &BTreeMap::new()).unwrap();
+        reopen(&made(doc, &command).unwrap().0)
+    }
+
+    fn reviewed_speech(doc: &Model, tokens: [&str; 3], filler: Option<Kind>) -> TranscriptPane {
+        let seq = doc_view::showing(doc).unwrap();
+        let (_, source) = transcript::clips(doc, seq)[0];
+        let mut known = cut_tests::speech_facts(&[1.0, 1.4, 1.8]);
+        let said = Arc::make_mut(known.said.as_mut().unwrap());
+        for (word, text) in said.words.iter_mut().zip(tokens) {
+            word.text = text.into();
+        }
+        if let Some(kind) = filler {
+            known.fillers = [fillers::Filler {
+                kind,
+                words: 1..2,
+                cut: (1.4, 1.8),
+            }]
+            .into();
+        }
+        let aligned = Facts::from([(source, known)]);
+        let lines = transcript::lines(doc, seq, &aligned);
+        let mut rows = sentences::lay(&lines, &[], &[], false);
+        invalid::isolate(&mut rows);
+        TranscriptPane {
+            rows,
+            lines,
+            aligned,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn automatic_categories_never_promote_a_review_only_gap_to_a_cut() {
+        let opened = source_project();
+        let doc = opened.document.tables();
+        let seq = doc_view::showing(doc).unwrap();
+        let clip = transcript::clips(doc, seq)[0].0;
+        let rows = super::super::tests::rows();
+        let pause = |i: usize| (rows[i].pieces[0].from(), rows[i].pieces[0].to());
+        let (trusted, masked) = (pause(0), pause(2));
+        let plan = |span| {
+            Some(Plan {
+                clips: vec![clip],
+                spans: vec![span],
+            })
+        };
+        let mut pane = TranscriptPane {
+            rows,
+            pauses: plan(trusted),
+            review_pauses: plan(masked),
+            ..Default::default()
+        };
+        assert_eq!(pane.suggestions_by_kind(), [1, 0, 0]);
+        for mask in [1, 7] {
+            pane.toggle_row(2);
+            pane.toggle_row(2);
+            pane.select_suggestions(mask);
+            assert_eq!(pane.checked, pane.invalid_indices());
+            let plan = pane.strike(doc);
+            assert_eq!(plan.spans, [trusted]);
+            let restored = record(&opened.document, plan.command().unwrap())
+                .undo()
+                .unwrap()
+                .document;
+            pane.select_suggestions(mask);
+            assert_eq!(pane.strike(restored.tables()).spans, [trusted]);
+        }
+        pane.rows.remove(0);
+        pane.pauses.as_mut().unwrap().spans.clear();
+        assert_eq!(pane.suggestions_by_kind(), [0, 0, 0]);
+        pane.select_suggestions(7);
+        assert!(pane.strike(doc).command().is_none());
+        pane.toggle_row(1);
+        assert_eq!(pane.strike(doc).spans, [masked]);
+    }
+
+    #[test]
+    fn compact_phrase_is_opt_in_and_never_takes_the_rest_of_its_sentence() {
+        let opened = source_project();
+        let doc = opened.document.tables();
+        let mut pane = reviewed_speech(doc, ["大家", "那个", "好"], Some(Kind::Phrase));
+        pane.refresh_fillers(doc);
+        assert_eq!(pane.counts, [0, 0, 1]);
+        assert!(pane.fillers.take().unwrap().command().is_none());
+        assert_eq!(pane.suggestions_by_kind(), [0, 0, 0]);
+        pane.kinds = KINDS.map(|k| k == Kind::Phrase);
+        pane.refresh_fillers(doc);
+        assert_eq!(
+            pane.fillers.take().unwrap().spans,
+            [(doc_view::tick(1.4), doc_view::tick(1.8))]
+        );
+    }
+
+    #[test]
+    fn removing_only_a_title_keeps_uncovered_speech_out_of_the_previous_cut() {
+        let opened = source_project();
+        let doc = opened.document.tables();
+        let seq = doc_view::showing(doc).unwrap();
+        let mut pane = reviewed_speech(doc, ["甲", "乙", "丙"], None);
+        assert_eq!(pane.rows.len(), 1);
+        let mut rows = pane.rows[0].split(1).unwrap();
+        let tail = rows.pop().unwrap();
+        rows.extend(tail.split(1).unwrap());
+        let native = publish(&opened.document, seq, &rows);
+        let model = native.tables();
+        let mut titles = model
+            .items
+            .iter()
+            .filter(|(_, item)| model.is_caption(item));
+        let lane = titles.next().unwrap().1.lane;
+        let mut titles = model.items.index().on_lane(lane).map(|(id, _, _)| id);
+        let first = titles.next().unwrap();
+        let middle = titles.next().unwrap();
+        // An intentional native merge does extend the first cue over both spots.
+        let merge = Command::EditCaptions {
+            edits: vec![concat_doc::commands::CaptionEdit::Merge { item: first }],
+        };
+        let merged = reopen(&made(&native, &merge).unwrap().0);
+        let mut joined = pane.rows.clone();
+        manuscript::restore(merged.tables(), seq, &mut joined);
+        assert_eq!(joined.len(), 2);
+        assert_eq!(plain(&joined[0].text()), "甲乙");
+        assert_eq!(joined[0].pieces.len(), 2);
+        let (trimmed, _) = made(
+            &native,
+            &Command::RemoveClips {
+                items: vec![middle],
+                ripple: false,
+            },
+        )
+        .unwrap();
+        let reopened = reopen(&trimmed);
+        let active = reopened.tables();
+        let lines = transcript::lines(active, seq, &pane.aligned);
+        pane.rows = sentences::lay(&lines, &[], &[], false);
+        manuscript::restore(active, seq, &mut pane.rows);
+        assert_eq!(pane.rows, rows);
+        pane.checked.insert(0);
+        let plan = pane.strike(active);
+        assert!(!plan.spans.is_empty());
+        assert!(plan.spans.iter().all(|&(_, end)| end <= rows[1].at));
+        let cut = cut_tests::cut_and_reopen(reopened, plan);
+        let words: Vec<_> = transcript::lines(cut.tables(), seq, &pane.aligned)
+            .into_iter()
+            .flat_map(|line| line.words)
+            .map(|word| word.text)
+            .collect();
+        assert_eq!(words, ["乙", "丙"]);
+    }
+
+    #[test]
+    fn compact_fillers_follow_corrected_speech_through_undo_redo_and_reopen() {
+        let opened = source_project();
+        let doc = opened.document.tables();
+        let seq = doc_view::showing(doc).unwrap();
+        let mut pane = reviewed_speech(doc, ["大家", "嗯", "好"], Some(Kind::Hesitation));
+        let original = pane.rows.clone();
+        let native = publish(&opened.document, seq, &original);
+        let mut revised = original.clone();
+        revised[1] = original[1].corrected("真").unwrap();
+        let command =
+            manuscript::sync(native.tables(), seq, &original, &revised, &BTreeMap::new()).unwrap();
+        let mut history = record(&native, command);
+        pane.kinds = KINDS.map(|k| k == Kind::Hesitation);
+        let mut check = |document: &Document<Model>, corrected: bool| {
+            let reopened = reopen(document);
+            let active = reopened.tables();
+            pane.rows.clone_from(&original);
+            manuscript::restore(active, seq, &mut pane.rows);
+            assert_eq!(pane.rows[1].text(), if corrected { "真" } else { "嗯" });
+            pane.refresh_fillers(active);
+            pane.select_suggestions(4);
+            assert_eq!(pane.counts, [usize::from(!corrected), 0, 0]);
+            let compact = pane.fillers.clone().unwrap();
+            assert_eq!(compact, pane.strike(active));
+            assert_eq!(compact.command().is_none(), corrected);
+        };
+        check(history.current(), true);
+        check(&history.undo().unwrap().document, false);
+        check(&history.redo().unwrap().document, true);
+    }
+
     #[test]
     fn split_word_survives_native_save_and_only_selected_half_is_cut() {
-        let project = br#"{"concat-project":1,"mint":{"0":10},
-          "view":{"showing":"tl1","tabs":["tl1"]},
-          "media":{"m8":{"path":"source.mp4","name":"source.mp4","length":46530086400,
-          "rate":{"num":30,"den":1},"size":{"width":1080,"height":1920},"has_sound":true}},
-          "sequences":{"tl1":{"name":"test","frame":{"width":1080,"height":1920,"rate":{"num":30,"den":1}}}},
-          "lanes":{"t2":{"sequence":"tl1","order":"i"}},
-          "items":{"c9":{"lane":"t2","start":0,"len":46530086400,"content":{"media":{"media":"m8"}},"name":"source.mp4"}}}"#;
-        let opened = concat_doc::file::read(project).unwrap();
+        let opened = source_project();
         let doc = opened.document.tables();
         let seq = doc_view::showing(doc).unwrap();
         let mut row = super::super::tests::rows()[1].clone();

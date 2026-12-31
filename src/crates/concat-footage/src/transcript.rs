@@ -240,6 +240,28 @@ pub fn strike_with_captions(
     gone: &[Spot],
     captions: &[ItemId],
 ) -> Plan {
+    crate::edits::plan_with_followers(model, &word_cuts(model, facts, gone), captions)
+}
+
+/// Plan whole words together with clip-owned word fragments and approved
+/// pauses. Protected timeline spans are excluded before joining and snapping.
+pub fn strike_selection(
+    model: &Model,
+    facts: &Facts,
+    gone: &[Spot],
+    placed: &[(ItemId, (Tick, Tick))],
+    protected: &[(Tick, Tick)],
+) -> Plan {
+    crate::edits::plan_selection(
+        model,
+        &word_cuts(model, facts, gone),
+        placed,
+        protected,
+        &[],
+    )
+}
+
+fn word_cuts(model: &Model, facts: &Facts, gone: &[Spot]) -> Vec<Cuts> {
     let mut by_clip: BTreeMap<ItemId, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
     for spot in gone {
         let (words, sounds) = by_clip.entry(spot.clip).or_default();
@@ -248,7 +270,7 @@ pub fn strike_with_captions(
             What::Sound(index) => sounds.push(index),
         }
     }
-    let cuts: Vec<Cuts> = by_clip
+    by_clip
         .into_iter()
         .filter_map(|(clip, (words, sounds))| {
             let cut = cut_of(model.items.get(clip)?)?;
@@ -262,8 +284,7 @@ pub fn strike_with_captions(
             );
             Some(Cuts { clip, source })
         })
-        .collect();
-    crate::edits::plan_with_followers(model, &cuts, captions)
+        .collect()
 }
 
 /// The cut that takes the pauses out of a sequence's talking.

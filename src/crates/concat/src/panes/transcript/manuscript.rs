@@ -15,37 +15,67 @@ fn emphasis() -> WordLook {
     }
 }
 
-// A single visible lane with per-character timings can supply the reviewed
-// text. Require the same word look AND a complete match to source boundaries
-// before reading it back. Never modify or delete a lane based on this test.
+// A style can be copied or changed. Reuse only an unambiguous caption
+// lane with complete character timings and live source bindings.
 pub(crate) fn review_lane(doc: &Model, lane: LaneId) -> bool {
-    doc.lanes
-        .get(lane)
-        .and_then(|l| l.captions.as_ref())
-        .and_then(|look| look.title.word_looks.as_ref())
-        .is_some_and(|looks| looks.keyword == emphasis())
+    let Some(track) = doc.lanes.get(lane) else {
+        return false;
+    };
+    if !track.visible
+        || track.captions.is_none()
+        || doc.lanes.index().of(track.sequence).any(|(id, _)| {
+            id != lane
+                && doc
+                    .lanes
+                    .get(id)
+                    .is_some_and(|l| l.visible && l.captions.is_some())
+                && doc.items.index().on_lane(id).next().is_some()
+        })
+    {
+        return false;
+    }
+    let mut items = doc.items.index().on_lane(lane).peekable();
+    items.peek().is_some()
+        && items.all(|(id, start, end)| {
+            let Some(item) = doc.items.get(id).filter(|item| doc.is_caption(item)) else {
+                return false;
+            };
+            let (Some(title), Some(heard)) = (doc_view::title(item), item.heard) else {
+                return false;
+            };
+            let Some(clip) = doc.items.get(heard.clip) else {
+                return false;
+            };
+            concat_doc::commands::plays(clip, heard.from, heard.to) == Some((start, end))
+                && !title.words.is_empty()
+                && title
+                    .content
+                    .chars()
+                    .enumerate()
+                    .filter(|(_, ch)| !ch.is_whitespace())
+                    .map(|(i, _)| (i as u32, i as u32 + 1))
+                    .eq(title.words.iter().map(|w| (w.from, w.to)))
+        })
 }
 
 pub(super) fn restore(doc: &Model, seq: SequenceId, rows: &mut Vec<Row>) {
-    let mut lanes = doc
+    let Some((lane, _)) = doc
         .lanes
         .index()
         .of(seq)
-        .map(|(lane, _)| lane)
-        .filter(|&lane| review_lane(doc, lane) && doc.lanes.get(lane).is_some_and(|l| l.visible));
-    let Some(lane) = lanes.next() else { return };
-    if lanes.next().is_some() {
+        .find(|(lane, _)| review_lane(doc, *lane))
+    else {
         return;
-    }
+    };
     let mut titles = BTreeMap::new();
-    for (id, start, _) in doc.items.index().on_lane(lane) {
-        let Some(title) = doc.items.get(id).and_then(|item| doc_view::title(item)) else {
+    for (id, start, end) in doc.items.index().on_lane(lane) {
+        let Some(item) = doc.items.get(id) else {
             return;
         };
-        if title.words.is_empty()
-            || !title.words.iter().all(|w| w.to == w.from + 1)
-            || titles.insert(start, title).is_some()
-        {
+        let (Some(title), Some(heard)) = (doc_view::title(item), item.heard) else {
+            return;
+        };
+        if titles.insert(start, (end, heard.clip, title)).is_some() {
             return;
         }
     }
@@ -69,7 +99,16 @@ pub(super) fn restore(doc: &Model, seq: SequenceId, rows: &mut Vec<Row>) {
         }
         for (pos, part) in row.pieces.iter().enumerate() {
             let start = if pos == 0 { row.at } else { part.from() };
-            if titles.contains_key(&start) {
+            // A missing cue is not a merge. A merged cue extends over the
+            // following words on the same clip. Keep uncovered speech in
+            // its own source row, even inside one continuous ASR sentence.
+            let Piece::Said(word) = part else { return };
+            let previous = rebuilt.last().and_then(|last| titles.get(&last.at));
+            let new_row = match previous {
+                Some(&(end, clip, _)) => word.from >= end || word.spot.clip != clip,
+                None => pos == 0,
+            };
+            if titles.contains_key(&start) || new_row {
                 rebuilt.push(Row {
                     at: start,
                     pieces: Vec::new(),
@@ -99,7 +138,7 @@ pub(super) fn restore(doc: &Model, seq: SequenceId, rows: &mut Vec<Row>) {
                     // characters. Preserve timings of the following words.
                     if let Some(tail) = titles
                         .get(&previous.at)
-                        .and_then(|title| title.content.strip_prefix(&previous.text()))
+                        .and_then(|(_, _, title)| title.content.strip_prefix(&previous.text()))
                         .map(str::trim)
                         .filter(|tail| !tail.is_empty())
                         && let Some(rest) = word.text.trim().strip_prefix(tail)
@@ -124,9 +163,16 @@ pub(super) fn restore(doc: &Model, seq: SequenceId, rows: &mut Vec<Row>) {
         if matches!(row.pieces.first(), Some(Piece::Pause(_))) {
             continue;
         }
-        let Some(title) = titles.remove(&row.at) else {
-            return;
+        let Some((end, clip, title)) = titles.remove(&row.at) else {
+            continue;
         };
+        if !row
+            .pieces
+            .iter()
+            .all(|part| matches!(part, Piece::Said(w) if w.spot.clip == clip && w.from < end))
+        {
+            return;
+        }
         if row.text() != title.content {
             let Some(corrected) = row.corrected(&title.content) else {
                 return;
@@ -252,13 +298,18 @@ pub(super) fn sync(
         target = Some(lane);
         for (id, start, end) in doc.items.index().on_lane(lane) {
             native_ends.insert(start, end);
-            let title = doc_view::title(doc.items.get(id)?)?;
+            let item = doc.items.get(id)?;
+            let title = doc_view::title(item)?;
             let before = old.get(&start)?;
+            let clip = item.heard?.clip;
             if title.content != before.text()
-                || title.words.is_empty()
-                || title.words.iter().any(|w| {
-                    w.to != w.from + 1 || w.keyword != before.marks.contains(&(w.from as usize))
-                })
+                || !before.pieces.iter().all(
+                    |part| matches!(part, Piece::Said(w) if w.spot.clip == clip && w.from < end),
+                )
+                || title
+                    .words
+                    .iter()
+                    .any(|w| w.keyword != before.marks.contains(&(w.from as usize)))
                 || existing.insert(start, id).is_some()
             {
                 return None;
@@ -524,25 +575,95 @@ pub(super) fn align(rows: &[Row], script: &str) -> Option<Vec<Row>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    #[test]
-    fn proofreading_keeps_the_selected_caption_and_splits_and_joins_its_look() {
-        use concat_doc::model::{Motion, Move, TextRun};
-        let opened = concat_doc::file::read(br#"{"concat-project":1,"mint":{"0":10},
+    pub(crate) fn source_project() -> concat_doc::file::Opened {
+        concat_doc::file::read(br#"{"concat-project":1,"mint":{"0":10},
           "view":{"showing":"tl1","tabs":["tl1"]},
           "media":{"m8":{"path":"source.mp4","name":"source.mp4","length":46530086400,
           "rate":{"num":30,"den":1},"size":{"width":1080,"height":1920},"has_sound":true}},
           "sequences":{"tl1":{"name":"test","frame":{"width":1080,"height":1920,"rate":{"num":30,"den":1}}}},
           "lanes":{"t2":{"sequence":"tl1","order":"i"}},
-          "items":{"c9":{"lane":"t2","start":0,"len":46530086400,"content":{"media":{"media":"m8"}},"name":"source.mp4"}}}"#).unwrap();
+          "items":{"c9":{"lane":"t2","start":0,"len":46530086400,"content":{"media":{"media":"m8"}},"name":"source.mp4"}}}"#).unwrap()
+    }
+
+    pub(crate) fn reopen(doc: &Document<Model>) -> Document<Model> {
+        concat_doc::file::read(concat_doc::file::write(doc).as_bytes())
+            .unwrap()
+            .document
+    }
+
+    pub(crate) fn source_row(doc: &Model, seq: SequenceId) -> Row {
+        let mut row = super::super::tests::rows()[1].clone();
+        let clip = transcript::clips(doc, seq)[0].0;
+        for part in &mut row.pieces {
+            let Piece::Said(word) = part else { panic!() };
+            word.spot.clip = clip;
+        }
+        row
+    }
+
+    #[test]
+    fn review_identity_requires_a_single_source_bound_lane_and_survives_restyling() {
+        let opened = source_project();
         let doc = opened.document.tables();
         let seq = doc_view::showing(doc).unwrap();
-        let mut row = super::super::tests::rows()[1].clone();
+        let row = source_row(doc, seq);
+        let mut reviewed = row.corrected("改好的字幕").unwrap();
+        reviewed.marks.insert(0);
+        let rows = std::slice::from_ref(&reviewed);
+        let command = publish(doc, seq, rows, &BTreeMap::new()).unwrap();
+        let (native, _) = made(&opened.document, &command).unwrap();
+        let model = native.tables();
+        let lane = model
+            .items
+            .iter()
+            .find(|(_, item)| model.is_caption(item))
+            .unwrap()
+            .1
+            .lane;
+        let look = model.lanes.get(lane).unwrap().captions.clone().unwrap();
+        let mut foreign = cue(&reviewed, doc_view::tick(3.0), None).unwrap();
+        foreign.heard = None;
+        let external = Command::PlaceCaptions {
+            cues: vec![foreign],
+            look: look.clone(),
+            lane: None,
+        };
+        let (ordinary, _) = made(&opened.document, &external).unwrap();
+        assert!(!review_lane(ordinary.tables(), lane));
+        assert!(!sentences::hints(ordinary.tables(), seq).is_empty());
+
+        let mut changed = look;
+        changed.title.word_looks.as_mut().unwrap().keyword.color = Some(Color::rgb(0, 0, 255));
+        let (restyled, _) = made(
+            &native,
+            &Command::SetCaptionLook {
+                lane,
+                look: Some(changed),
+            },
+        )
+        .unwrap();
+        let mut restored = vec![row.clone()];
+        restore(reopen(&restyled).tables(), seq, &mut restored);
+        assert_eq!(restored, rows);
+        let (dual, _) = made(&restyled, &external).unwrap();
+        assert!(!review_lane(dual.tables(), lane));
+        let mut untouched = vec![row.clone()];
+        restore(dual.tables(), seq, &mut untouched);
+        assert_eq!(untouched, [row]);
+    }
+
+    #[test]
+    fn proofreading_keeps_the_selected_caption_and_splits_and_joins_its_look() {
+        use concat_doc::model::{Motion, Move, TextRun};
+        let opened = source_project();
+        let doc = opened.document.tables();
+        let seq = doc_view::showing(doc).unwrap();
+        let mut row = source_row(doc, seq);
         for (part, token) in row.pieces.iter_mut().zip(["字幕", "测试"]) {
             let Piece::Said(w) = part else { panic!() };
-            w.spot.clip = transcript::clips(doc, seq)[0].0;
             w.text = token.into();
         }
         let rows = std::slice::from_ref(&row);

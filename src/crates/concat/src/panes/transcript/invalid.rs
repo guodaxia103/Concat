@@ -116,53 +116,57 @@ pub(super) fn visible_repeats(lines: &mut [Line]) {
     }
 }
 
-/// Imported bilingual captions can be independent title items. Require a
-/// matching text and time on a caption lane before following its translation.
-/// Never opt another overlay, or a sequence with linkage off, into the edit.
-pub(super) fn matching_captions(
+/// A repeated phrase alone can be emphasis or a second speaker. Keep the
+/// candidate visible, but only preselect a restart with an intervening
+/// hesitation and reliable timings for both attempts on the same clip.
+pub(super) fn review_repeats(
     doc: &Model,
-    rows: &[Row],
-    checked: &BTreeSet<usize>,
-) -> Vec<ItemId> {
-    let Some(sequence) = doc_view::showing(doc) else {
-        return vec![];
-    };
-    if !doc.sequences.get(sequence).is_some_and(|s| s.linkage) {
-        return vec![];
-    }
-    let mut matches = BTreeSet::new();
-    for row in checked
-        .iter()
-        .filter_map(|&i| rows.get(i))
-        .filter(|r| r.suggestion().is_some())
-    {
-        let text = plain(&row.text());
-        let from = row.pieces[0].from();
-        let to = row.pieces.last().unwrap().to();
-        let mut paired = BTreeMap::<_, Vec<ItemId>>::new();
-        let mut confirmed = BTreeSet::new();
-        for (lane, _) in doc.lanes.index().of(sequence) {
-            if !doc.lanes.get(lane).is_some_and(|l| l.captions.is_some()) {
-                continue;
-            }
-            for (id, start, end) in doc.items.index().overlapping(lane, from, to) {
-                if (doc_view::secs(start) - doc_view::secs(from)).abs() > 0.25
-                    || (doc_view::secs(end) - doc_view::secs(to)).abs() > 0.25
-                {
-                    continue;
-                }
-                let Some(title) = doc.items.get(id).and_then(|item| doc_view::title(item)) else {
-                    continue;
-                };
-                if plain(&sentences::simplify_chinese(&title.content)) == text {
-                    confirmed.insert((start, end));
-                }
-                paired.entry((start, end)).or_default().push(id);
-            }
+    facts: &Facts,
+    lines: &[Line],
+) -> BTreeSet<transcript::Spot> {
+    let mut review = BTreeSet::new();
+    let words: Vec<_> = lines.iter().flat_map(|l| &l.words).collect();
+    let mut i = 0;
+    while i < words.len() {
+        if words[i].filler != Some(Kind::Repeat) {
+            i += 1;
+            continue;
         }
-        for key in confirmed {
-            matches.extend(paired.remove(&key).unwrap_or_default());
+        let clip = words[i].spot.clip;
+        let start = i;
+        while i < words.len() && words[i].spot.clip == clip && words[i].filler == Some(Kind::Repeat)
+        {
+            i += 1;
+        }
+        let end = i;
+        while i < words.len()
+            && words[i].spot.clip == clip
+            && words[i].filler == Some(Kind::Hesitation)
+        {
+            i += 1;
+        }
+        let said = doc
+            .items
+            .get(clip)
+            .and_then(|item| concat_footage::edits::cut_of(item))
+            .and_then(|cut| facts.get(&(cut.media, cut.stream)))
+            .and_then(|known| known.said.as_ref());
+        let reliable = |word: &&Placed| {
+            let transcript::What::Word(index) = word.spot.what else {
+                return false;
+            };
+            word.spot.clip == clip
+                && said
+                    .and_then(|s| s.words.get(index))
+                    .is_some_and(|w| (0.85..=1.).contains(&w.confidence))
+        };
+        if i == end
+            || !words
+                .get(start..i + (end - start))
+                .is_some_and(|both| both.iter().all(reliable))
+        {
+            review.extend(words[start..i].iter().map(|w| w.spot));
         }
     }
-    matches.into_iter().collect()
+    review
 }

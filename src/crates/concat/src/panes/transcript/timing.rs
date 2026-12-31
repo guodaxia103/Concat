@@ -283,28 +283,25 @@ pub(super) fn pauses(
         if right - left < settings.shortest.max(0.36) {
             continue;
         }
-        let padding = settings.keep.min(0.04);
-        let quiet = (left + padding, right - padding);
-        while next < cuts.len() && cuts[next].1 <= a {
-            next += 1
-        }
-        if let Some(cut) = cuts.get_mut(next).filter(|span| span.0 >= a && span.1 <= b) {
-            if quiet.0 <= cut.1 && cut.0 <= quiet.1 {
-                cut.0 = cut.0.min(quiet.0);
-                cut.1 = cut.1.max(quiet.1);
+        // Restrict each proposal to one VAD gap. A quiet second voice can be
+        // below the primary speaker's energy floor on either side of it.
+        let first = sound.speech.partition_point(|&(_, e)| e <= left);
+        let mut cursor = left;
+        for &(onset, end) in &sound.speech[first..] {
+            let stop = right.min(onset);
+            if stop - cursor >= settings.shortest {
+                let quiet = (cursor + settings.keep, stop - settings.keep);
+                while next < cuts.len() && cuts[next].1 <= cursor {
+                    next += 1;
+                }
+                if quiet.1 > quiet.0 && cuts.get(next).is_none_or(|span| span.0 >= stop) {
+                    added.push(quiet);
+                }
             }
-        } else if cuts.get(next).is_none_or(|span| span.0 >= b) && b - a >= settings.shortest + 0.2
-        {
-            let i = sound.speech.partition_point(|&(_, end)| end <= left);
-            if let Some(speech) = sound.speech.get(i)
-                && (speech.0.min(right) - left) >= 0.2
-            {
-                added.push(quiet);
-            } else if let Some([prev, after]) = sound.speech.get(i..i + 2)
-                && after.0.min(right) - prev.1.max(left) >= 0.2
-            {
-                added.push(quiet);
+            if end >= right {
+                break;
             }
+            cursor = end.max(cursor);
         }
     }
     cuts.extend(added);
@@ -395,7 +392,7 @@ pub(super) fn trim_padding(
     said: &Said,
     settings: &Pauses,
     (from, to): (f64, f64),
-    cuts: &mut [(f64, f64)],
+    cuts: &mut Vec<(f64, f64)>,
 ) {
     if said.exact || cuts.is_empty() {
         return;
@@ -409,6 +406,7 @@ pub(super) fn trim_padding(
     // token, the clip edge or a sound above the noise threshold. The native
     // planner will still round inwards and protect overlapping clips.
     for (start, end) in cuts.iter_mut() {
+        let original_start = *start;
         let next = said.words.partition_point(|w| w.end <= *start);
         let Some(right) = said
             .words
@@ -442,21 +440,17 @@ pub(super) fn trim_padding(
         *start = (*start - extra(head.saturating_sub(1))).max(from).max(left);
         *end = (*end + extra(tail)).min(right.start).min(to);
 
-        // A quieter speaker may be missing from the transcript. An energy
-        // minimum can extend past their VAD onset, into the first consonant.
-        // Confirm the onset acoustically so early VAD on room tone alone
-        // does not shorten a good cut. Leave at least one 30 fps frame.
-        let next_voice = sound.speech.partition_point(|&(s, _)| s <= *start);
-        if let Some(&(onset, until)) = sound.speech.get(next_voice)
-            && onset < *end + 0.04
-            && sound
-                .levels_in(onset, (onset + 0.1).min(until).min(to))
-                .windows(3)
-                .any(|w| w.iter().all(|&v| v > floor))
-        {
-            *end = (*end).min((onset - 0.04).max(*start));
+        // A VAD boundary is a veto even when no sustained attack follows.
+        // Do not consume the user-specified breath on either side of speech.
+        let i = sound.speech.partition_point(|&(_, e)| e <= original_start);
+        if let Some(&(_, offset)) = i.checked_sub(1).and_then(|j| sound.speech.get(j)) {
+            *start = start.max(offset + settings.keep);
+        }
+        if let Some(&(onset, _)) = sound.speech.get(i) {
+            *end = end.min(onset - settings.keep);
         }
     }
+    cuts.retain(|(start, end)| start < end);
 }
 
 // CTC boundaries can sit in the leading blank or just before the final
@@ -495,67 +489,50 @@ fn retake_edges(doc: &Model, facts: &Facts, first: &Piece, last: &Piece) -> Opti
     concat_doc::commands::plays(item, doc_view::tick(from), doc_view::tick(to))
 }
 
-/// Deleting one sentence or a retake must not implicitly select the independent
-/// pauses next to it. Only narrow the native planner's already-safe spans.
+/// Leave breath padding next to each unchecked pause as well as the
+/// protected pause itself. Retake timing can refine this margin, but can
+/// never move a cut into a pause. Selection size and hints are immaterial.
 pub(super) fn protect_adjacent_pauses(
     doc: &Model,
     facts: &Facts,
     rows: &[Row],
-    checked: &BTreeSet<usize>,
-    plan: &mut Plan,
+    chosen: impl Fn(Place) -> bool,
+    protected: &mut Vec<(Tick, Tick)>,
 ) {
     let Some(seq) = doc_view::showing(doc).and_then(|s| doc.sequences.get(s)) else {
         return;
     };
     let rate = seq.frame.rate;
-    for &i in checked {
-        let Some(row) = rows.get(i).filter(|r| {
-            r.suggestion() == Some(Kind::Repeat)
-                || (checked.len() == 1 && matches!(r.pieces.first(), Some(Piece::Said(_))))
-        }) else {
+    let pause = |idx: usize| match rows.get(idx)?.pieces.as_slice() {
+        [Piece::Pause(span)] if !chosen((idx, 0)) => Some(*span),
+        _ => None,
+    };
+    for (i, row) in rows.iter().enumerate() {
+        let (Some(first @ Piece::Said(_)), Some(last)) = (row.pieces.first(), row.pieces.last())
+        else {
             continue;
         };
-        let (Some(first), Some(last)) = (row.pieces.first(), row.pieces.last()) else {
+        let left = i.checked_sub(1).and_then(pause).filter(|_| chosen((i, 0)));
+        let right = pause(i + 1).filter(|_| chosen((i, row.pieces.len() - 1)));
+        if left.is_none() && right.is_none() {
             continue;
-        };
+        }
         let (a, b) = if row.suggestion() == Some(Kind::Repeat) {
             retake_edges(doc, facts, first, last).unwrap_or((first.from(), last.to()))
         } else {
             (first.from(), last.to())
         };
-        let Some(start) = rate.frame_at(a).and_then(|n| rate.frame_start(n)) else {
-            continue;
-        };
-        let Some(end) = rate.frame_at(b).and_then(|n| {
-            rate.frame_start(n).and_then(|t| {
-                if t < b {
-                    rate.frame_start(n + 1)
-                } else {
-                    Some(t)
-                }
-            })
-        }) else {
-            continue;
-        };
-        let pause = |idx: usize| {
-            !checked.contains(&idx)
-                && rows
-                    .get(idx)
-                    .is_some_and(|r| matches!(&r.pieces[..], [Piece::Pause(_)]))
-        };
-        for (left, right) in &mut plan.spans {
-            if *left >= b || *right <= a {
-                continue;
-            }
-            if i > 0 && pause(i - 1) {
-                *left = (*left).max(start);
-            }
-            if pause(i + 1) {
-                *right = (*right).min(end);
-            }
+        if let Some((_, end)) = left
+            && let Some(start) = rate.snap(a, concat_doc::Snap::Floor)
+        {
+            protected.push((end, start));
+        }
+        if let Some((start, _)) = right
+            && let Some(end) = rate.snap(b, concat_doc::Snap::Ceil)
+        {
+            protected.push((end, start));
         }
     }
-    plan.spans.retain(|(a, b)| a < b);
 }
 
 #[cfg(test)]
@@ -676,7 +653,16 @@ mod tests {
         };
         assert!(run(&sound, &said).is_empty());
         sound.levels[50..120].fill(-60);
-        assert_eq!(run(&sound, &said).len(), 1);
+        // The only VAD gap is 300 ms, shorter than the user's threshold.
+        assert!(run(&sound, &said).is_empty());
+        sound.speech = vec![(0., 0.6), (1.12, 2.)];
+        for level in [-40, -50, -60] {
+            sound.levels[50..120].fill(level);
+            let cuts = run(&sound, &said);
+            assert_eq!(cuts.len(), 1);
+            let (a, b) = cuts[0];
+            assert!(a >= 0.6 + 0.12 && b <= 1.12 - 0.12 && a < b);
+        }
         said.exact = true;
         assert!(run(&sound, &said).is_empty());
         said.exact = false;
@@ -717,7 +703,7 @@ mod tests {
             &mut cuts,
         );
         assert_eq!(cuts[0].0, 0.1);
-        assert!((0.5..0.54).contains(&cuts[0].1));
+        assert!((cuts[0].1 - 0.48).abs() < 1e-6);
     }
 
     #[test]
@@ -734,14 +720,14 @@ mod tests {
             ..Default::default()
         };
         let end = |s: &Sound| {
-            let mut cuts = [(0.6, 0.9)];
+            let mut cuts = vec![(0.6, 0.9)];
             trim_padding(s, &said, &Pauses::default(), (0., 2.), &mut cuts);
             cuts[0].1
         };
-        assert!((end(&sound) - 0.88).abs() < 1e-6);
-        // A single click with no sustained rise is not a second speaker.
+        assert!((end(&sound) - 0.8).abs() < 1e-6);
+        // Do not expand into a quiet voice even without a sustained rise.
         sound.levels[98..125].fill(-70);
-        assert!(end(&sound) > 0.94);
+        assert!((end(&sound) - 0.8).abs() < 1e-6);
     }
 
     #[test]
