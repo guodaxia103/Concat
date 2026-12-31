@@ -16,11 +16,16 @@ export struct KpCard {
 export struct KpSection { kind: string, label: string, cards: [KpCard] }
 export struct KpPage { sections: [KpSection] }
 
-export struct KpPoster {code:string,name:string,key:int,cover:image,has-image:bool,categories:[string],native:string,
+export struct KpPoster {poster-index:int,code:string,name:string,key:int,categories:[string],native:string,
     ranks:[int], column:int, top:float, section:int,
 }
 export global KaiPai {
+    pure public function supports(page: int) -> bool {
+        return (page >= 1 && page <= 4) || page == 6 || page == 8 || page == 9;
+    }
     in-out property <[KpPoster]> posters;
+    in-out property <[image]> covers;
+    callback view-covers([KpPoster], float, float);
     in-out property <string> selected-template;
     in-out property <[string]> categories;
     in-out property <[string]> saved;
@@ -35,6 +40,7 @@ export global KaiPai {
     in-out property <bool> busy;
     in-out property <string> error;
     callback sync();
+    callback preview(int, bool);
     callback choose(int, bool);
 }
 
@@ -68,10 +74,10 @@ export component KpStar inherits Rectangle {
     property <bool> marked: KaiPai.starred(KaiPai.saved, root.code);
     border-radius: self.width / 2;
     opacity: root.reveal || root.marked || hit.has-hover ? 1 : 0;
-    background: hit.has-hover ? Theme.field-hover : #0009;
+    background: hit.has-hover ? Theme.field-hover : root.marked ? Theme.panel : Theme.scrim;
     Text {
         text: root.marked ? "★" : "☆";
-        color: root.marked ? #ffe073 : #fff;
+        color: root.marked ? Theme.warn : hit.has-hover ? Theme.fg : Theme.on-scrim;
         font-size: 16px; horizontal-alignment: center; vertical-alignment: center;
     }
     hit := TouchArea { mouse-cursor: pointer; clicked => { KaiPai.mark(root.code); } }
@@ -165,9 +171,17 @@ component Tile inherits Rectangle {
     in property <KpCard> card;
     in property <bool> audio;
     in-out property <int> selected;
+    function request-preview() {
+        if (!root.audio && !root.card.has-image) { KaiPai.preview(root.card.key, root.in-view); }
+    }
+    init => { root.request-preview(); }
+    changed in-view => { root.request-preview(); }
+    changed card => { root.request-preview(); }
     property <bool> open: root.selected == root.card.key;
     property <int> frame;
-    property <bool> playing: root.open && root.card.frames.length > 0;
+    in property <bool> in-view;
+    property <bool> playing: root.open && root.card.has-image && root.card.frames.length > 1
+        && root.in-view;
     property <MotionPose> pose: root.card.frames[root.frame];
     changed open => { root.frame = 0; }
     Timer {
@@ -261,7 +275,23 @@ component Gallery inherits Rectangle {
         }
     }
     changed query => { grid.content-y = 0px; }
-    changed results => { grid.content-y = Math.min(0px,Math.max(grid.height - grid.content-height,grid.content-y)); }
+    // Reconcile once per row, including a row of overscan on both sides.
+    property <image> empty-cover;
+    property <int> first-row: Math.floor(-grid.content-y / Math.max(1px, root.card-h));
+    property <length> viewport: grid.height;
+    function update-covers() {
+        if (root.viewport > 0px && root.card-h > 0px) {
+            KaiPai.view-covers(root.results, (root.first-row - 2) * root.card-h / 1px,
+                ((root.first-row + 2) * root.card-h + root.viewport) / 1px);
+        }
+    }
+    init => { root.update-covers(); }
+    changed first-row => { root.update-covers(); }
+    changed viewport => { root.update-covers(); }
+    changed results => {
+        grid.content-y = Math.min(0px,Math.max(grid.height - grid.content-height,grid.content-y));
+        root.update-covers();
+    }
     VerticalLayout {
         spacing: 9px;
         if !root.saved-only && root.query == "" && KaiPai.categories.length > 1: Rectangle {
@@ -337,10 +367,11 @@ component Gallery inherits Rectangle {
                 height: 1px; width: root.width - 8px;
                 background: Theme.line-strong;
             }
-            for p in root.results: Rectangle {
+            for p in root.results: tile := Rectangle {
                 x: p.column*(root.card-w + 10px);
                 y: p.top * 1px;
                 width: root.card-w; height: root.card-h;
+                property <image> artwork: p.native == "" ? KaiPai.covers[p.poster-index] : root.empty-cover;
                 property <bool> chosen: KaiPai.selected-template == p.code;
                 art := Rectangle {
                     x: 0px; y: 0px; width: parent.width; height: root.poster-h;
@@ -349,13 +380,14 @@ component Gallery inherits Rectangle {
                     Rectangle {
                         x:2px; y:2px; width: parent.width - 4px; height: parent.height - 4px;
                         border-radius:7px; clip:true; background:Theme.well;
-                        if p.has-image: Image {
-                            source:p.cover; width:parent.width;height:parent.height;
+                        if tile.artwork.width > 0: Image {
+                            source:tile.artwork; width:parent.width;height:parent.height;
                             image-fit: cover;
                         }
-                        if !p.has-image: Text {text:p.name; color:Theme.fg; font-size:Theme.fs;horizontal-alignment:center;vertical-alignment:center;}
+                        if tile.artwork.width == 0: Text {text:p.name; color:Theme.fg; font-size:Theme.fs;horizontal-alignment:center;vertical-alignment:center;}
                     }
                     tap := TouchArea {
+                        enabled: !KaiPai.busy || p.native != "";
                         mouse-cursor: pointer;
                         clicked => {
                             KaiPai.selected-template = p.code;
@@ -417,11 +449,18 @@ component KpList inherits Rectangle {
         }
         for group[i] in root.groups: VerticalLayout {
             vertical-stretch: root.section == i ? 1 : 0;
-            if root.section == i: PaneScroll {
+            if root.section == i: group-scroll := PaneScroll {
                 vertical-stretch: 1;
                 VerticalLayout {
                     spacing: 5px;
-                    for card in group.cards: Tile { card: card; selected <=> root.selected; audio: root.page == 8; }
+                    for card in group.cards: Tile {
+                        card: card;
+                        selected <=> root.selected;
+                        audio: root.page == 8;
+                        in-view: group-scroll.height > 0px && group-scroll.width > 0px
+                            && self.y + group-scroll.at < group-scroll.height
+                            && self.y + self.height + group-scroll.at > 0px;
+                    }
                 }
             }
         }

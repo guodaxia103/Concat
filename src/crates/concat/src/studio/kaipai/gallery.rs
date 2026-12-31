@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Poster data stays independent of the (considerably slower) material scan.
+//! Poster metadata and viewport-scoped covers for the material library.
 use super::*;
 use crate::ui::{Editor, KpPoster};
 use concat_host::kaipai::{
@@ -98,45 +98,148 @@ pub(super) fn category_order(tags: &[String]) -> Vec<String> {
     result
 }
 
-pub(super) fn inventory() -> Vec<Row> {
+pub(super) fn inventory() -> Vec<Arc<Row>> {
     let Some(dir) = archive() else { return vec![] };
     let path = dir.join("inventory.json");
-    let mut rows: Vec<Row> = fs::symlink_metadata(&path)
-        .ok()
-        .filter(|m| m.is_file() && m.len() < 2_000_000)
-        .and_then(|_| fs::read(path).ok())
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
-    rows.truncate(512);
-    rows.retain(|r| {
-        r.code.starts_with("SEC")
-            && r.code.len() == 7
-            && r.code[3..].bytes().all(|b| b.is_ascii_digit())
-    });
-    rows
+    match fs::symlink_metadata(&path) {
+        Ok(m) if m.is_file() && m.len() <= 2_000_000 => (),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return vec![],
+        _ => {
+            log::warn!("Unreadable or oversized template inventory");
+            return vec![];
+        }
+    }
+    fs::read(path)
+        .and_then(|b| parse_rows(&b))
+        .unwrap_or_else(|e| {
+            log::warn!("Cannot read template inventory: {e}");
+            vec![]
+        })
 }
 
-fn favorite_path() -> Option<PathBuf> {
-    Some(dirs::data_local_dir()?.join("Concat/kaipai-favorites.json"))
+fn parse_rows(bytes: &[u8]) -> std::io::Result<Vec<Arc<Row>>> {
+    let input: Vec<serde_json::Value> = serde_json::from_slice(bytes)?;
+    let count = input.len();
+    let mut seen = HashSet::new();
+    let rows: Vec<Row> = input
+        .into_iter()
+        .filter_map(|v| serde_json::from_value::<Row>(v).ok())
+        .filter(|r| {
+            concat_host::kaipai::manifest::valid_template_code(&r.code)
+                && seen.insert(r.code.clone())
+        })
+        .collect();
+    if count != rows.len() {
+        log::warn!(
+            "Skipped {} invalid or duplicate template entries",
+            count - rows.len()
+        );
+    }
+    Ok(rows.into_iter().map(Arc::new).collect())
 }
-fn favorites() -> HashSet<String> {
-    favorite_path()
-        .and_then(|p| fs::read(p).ok())
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+
+fn favorites(path: &Path, toggle: Option<&str>) -> std::io::Result<HashSet<String>> {
+    // Serialize the entire read/modify/replace, including across editor processes.
+    let _lock = if toggle.is_some() {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let file = fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_extension("lock"))?;
+        file.lock()?;
+        Some(file)
+    } else {
+        None
+    };
+    let mut ids: HashSet<String> = match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashSet::new(),
+        Err(e) => return Err(e),
+    };
+    if let Some(code) = toggle {
+        if !ids.remove(code) {
+            ids.insert(code.to_owned());
+        }
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        let mut file = fs::File::create_new(&tmp)?;
+        let result = (|| {
+            serde_json::to_writer(&mut file, &ids)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp, path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
+        }
+        result?;
+    }
+    Ok(ids)
 }
-fn image_of(im: &image::RgbaImage) -> Image {
-    Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
-        im.as_raw(),
-        im.width(),
-        im.height(),
-    ))
+
+type FavoriteRequests = Arc<Mutex<std::collections::VecDeque<Option<String>>>>;
+
+// Keep the current request at the front until its result is posted.
+// A burst of clicks shares one worker, in order. Never wait on disk or
+// another editor's file lock while holding the queue or the window thread.
+fn update_saved(app: &App, queue: &FavoriteRequests, code: Option<String>) {
+    {
+        let mut requests = queue.lock().unwrap();
+        requests.push_back(code);
+        if requests.len() > 1 {
+            return;
+        }
+    }
+    let requests = queue.clone();
+    let weak = app.as_weak();
+    let started = std::thread::Builder::new()
+        .name("concat favorites".into())
+        .spawn(move || {
+            let path = dirs::data_local_dir().map(|p| p.join("Concat/kaipai-favorites.json"));
+            loop {
+                let code = requests.lock().unwrap().front_mut().unwrap().take();
+                let result = path
+                    .as_deref()
+                    .ok_or_else(|| std::io::Error::other("missing local data directory"))
+                    .and_then(|path| favorites(path, code.as_deref()));
+                let _ = weak.upgrade_in_event_loop(move |app| publish_saved(&app, result));
+                let mut requests = requests.lock().unwrap();
+                requests.pop_front();
+                if requests.is_empty() {
+                    break;
+                }
+            }
+        });
+    if let Err(e) = started {
+        queue.lock().unwrap().clear();
+        publish_saved(app, Err(e));
+    }
 }
-pub(super) fn load(weak: slint::Weak<App>) {
-    let mut rows = inventory();
+
+fn publish_saved(app: &App, result: std::io::Result<HashSet<String>>) {
+    let ui = app.global::<KaiPai>();
+    match result {
+        Ok(ids) => {
+            if ui.get_error() == "kaipai.favoritesError" {
+                ui.set_error("".into());
+            }
+            ui.set_saved(strings(ids))
+        }
+        Err(e) => {
+            log::warn!("Template favorites: {e}");
+            ui.set_error("kaipai.favoritesError".into());
+        }
+    }
+}
+
+pub(super) const FIRST_LOCAL: i32 = -1000;
+pub(super) fn load(weak: slint::Weak<App>, profiles: Profiles, mut rows: Vec<Arc<Row>>) {
     for &(id, name, _) in &STYLES {
         if !rows.iter().any(|r| r.code == id) {
-            rows.push(Row {
+            rows.push(Arc::new(Row {
                 profile: Profile {
                     code: id.into(),
                     name: name.into(),
@@ -145,7 +248,7 @@ pub(super) fn load(weak: slint::Weak<App>) {
                 categories: vec![],
                 hot_rank: None,
                 category_ranks: Default::default(),
-            });
+            }));
         }
     }
     let root = archive().map(|dir| dir.join("covers"));
@@ -157,7 +260,7 @@ pub(super) fn load(weak: slint::Weak<App>) {
             if !p.canonicalize().ok()?.starts_with(dir.canonicalize().ok()?) {
                 return None;
             }
-            index::picture(&p)
+            p.is_file().then_some(p)
         });
         let style = STYLES.iter().position(|s| s.0 == row.code);
         items.push((row, im, style));
@@ -171,18 +274,22 @@ pub(super) fn load(weak: slint::Weak<App>) {
             s.unwrap_or(STYLES.len()),
         )
     });
+    let covers: Vec<_> = items.iter_mut().map(|(_, path, _)| path.take()).collect();
     let _ = weak.upgrade_in_event_loop(move |app| {
+        let mut catalog = Vec::with_capacity(items.len());
         let ui = app.global::<KaiPai>();
         let mut kinds = Vec::new();
         let posters = items
             .into_iter()
-            .map(|(r, im, s)| {
+            .enumerate()
+            .map(|(i, (r, _, s))| {
                 let tags = categories(&r);
                 for tag in &tags {
                     if !kinds.contains(tag) {
                         kinds.push(tag.clone());
                     }
                 }
+                catalog.push(r.clone());
                 KpPoster {
                     ranks: ModelRc::new(VecModel::from(
                         tags.iter()
@@ -191,22 +298,77 @@ pub(super) fn load(weak: slint::Weak<App>) {
                     )),
                     categories: strings(tags),
                     native: Default::default(),
-                    key: s.map_or_else(
-                        || -1000 - r.code[3..].parse::<i32>().unwrap(),
-                        |n| -2 - n as i32,
-                    ),
-                    name: r.profile.name.into(),
-                    code: r.profile.code.into(),
-                    has_image: im.is_some(),
-                    cover: im.as_ref().map(image_of).unwrap_or_default(),
+                    poster_index: i as i32,
+                    key: s.map_or(FIRST_LOCAL - i as i32, |n| -2 - n as i32),
+                    name: r.name.as_str().into(),
+                    code: r.code.as_str().into(),
                     ..Default::default()
                 }
             })
             .collect::<Vec<_>>();
         let mut labels = category_order(&kinds);
         labels.retain(|s| kinds.contains(s));
+        *profiles.lock().unwrap() = catalog;
+        install_covers(&app, covers);
         ui.set_categories(strings(labels));
         ui.set_posters(ModelRc::new(VecModel::from(posters)));
+    });
+}
+
+// Keep decoded pixels out of the filter and its category duplicates. Dropping
+// a ticket cancels queued work and invalidates late results, including on sync.
+fn install_covers(app: &App, paths: Vec<Option<PathBuf>>) {
+    let ui = app.global::<KaiPai>();
+    ui.set_covers(ModelRc::new(VecModel::from(vec![
+        Image::default();
+        paths.len()
+    ])));
+    let live = std::cell::RefCell::new(std::collections::HashMap::<usize, Arc<()>>::new());
+    let weak = app.as_weak();
+    ui.on_view_covers(move |cards, start, end| {
+        let Some(app) = weak.upgrade() else { return };
+        let model = app.global::<KaiPai>().get_covers();
+        let needed: HashSet<_> = cards
+            .iter()
+            .take_while(|p| p.top < end)
+            .filter(|p| p.top >= start && p.native.is_empty())
+            .map(|p| p.poster_index as usize)
+            .collect();
+        let mut live = live.borrow_mut();
+        live.retain(|i, _| {
+            if needed.contains(i) {
+                return true;
+            }
+            model.set_row_data(*i, Image::default());
+            false
+        });
+        for i in needed {
+            let Some(Some(path)) = paths.get(i) else {
+                continue;
+            };
+            let std::collections::hash_map::Entry::Vacant(slot) = live.entry(i) else {
+                continue;
+            };
+            let ticket = Arc::downgrade(slot.insert(Arc::new(())));
+            let path = path.clone();
+            let weak = weak.clone();
+            concat_host::scheduler().submit(concat_media::Priority::Artwork, move || {
+                if ticket.strong_count() == 0 {
+                    return;
+                }
+                let Some(im) = index::picture(&path) else {
+                    return;
+                };
+                let buffer = pixels(im);
+                let _ = weak.upgrade_in_event_loop(move |app| {
+                    if ticket.upgrade().is_some() {
+                        app.global::<KaiPai>()
+                            .get_covers()
+                            .set_row_data(i, Image::from_rgba8(buffer));
+                    }
+                });
+            });
+        }
     });
 }
 
@@ -214,15 +376,13 @@ pub(super) fn load(weak: slint::Weak<App>) {
 pub(super) fn palette(row: &Profile, assets: &[Asset]) -> Palette {
     let mut palette = Palette::default();
     for id in row
-        .candidate
-        .iter()
-        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
-        .take(4)
+        .material_ids()
+        .collect::<std::collections::BTreeSet<_>>()
     {
-        let Some(asset) = assets.iter().find(|a| {
-            matches!(a.group, "text" | "caption")
-                && a.detail.rsplit(" · ").next() == Some(id.as_str())
-        }) else {
+        let Some(asset) = assets
+            .iter()
+            .find(|a| matches!(a.group, "text" | "caption") && a.package_id.as_deref() == Some(id))
+        else {
             continue;
         };
         let Action::Layers(parts) = &asset.action else {
@@ -230,6 +390,7 @@ pub(super) fn palette(row: &Profile, assets: &[Asset]) -> Palette {
         };
         let Some(part) = parts.first() else { continue };
         if let Some(title) = doc_view::title(&part.item) {
+            palette.material_ids.push(id.to_owned());
             palette.looks.push(title.clone());
             if let Some((family, path)) = &part.font {
                 palette.fonts.push(model::Font {
@@ -297,7 +458,8 @@ pub(super) fn layout(
 
 pub(super) fn connect(app: &App) {
     let ui = app.global::<KaiPai>();
-    ui.set_saved(strings(favorites()));
+    let requests = FavoriteRequests::default();
+    update_saved(app, &requests, None);
     ui.on_starred(|ids, code| ids.iter().any(|id| id == code));
     let weak = app.as_weak();
     ui.on_offsets(|cards, count| {
@@ -362,130 +524,213 @@ pub(super) fn connect(app: &App) {
     let weak = app.as_weak();
     ui.on_mark(move |code| {
         let Some(app) = weak.upgrade() else { return };
-        let ui = app.global::<KaiPai>();
-        let mut ids = favorites();
-        if !ids.remove(code.as_str()) {
-            ids.insert(code.to_string());
-        }
-        if let Some(path) = favorite_path()
-            && let Some(parent) = path.parent()
-            && fs::create_dir_all(parent).is_ok()
-            && let Ok(bytes) = serde_json::to_vec(&ids)
-            && fs::write(&path, bytes).is_ok()
-        {
-            ui.set_saved(strings(ids));
-        } else {
-            log::warn!("Failed to save template favorites");
-        }
+        update_saved(&app, &requests, Some(code.to_string()));
     });
 }
-pub(super) fn pack(studio: &mut Studio, key: i32, assets: &Assets) {
-    let Some(root) = dirs::video_dir() else {
-        return;
-    };
-    studio.flush_commit();
-    let locked = studio
+use std::sync::atomic::{AtomicU64, Ordering};
+
+fn locks(studio: &Studio) -> HashSet<LaneId> {
+    studio
         .document
         .lanes
         .ids()
         .filter(|id| studio.lane_locked(*id))
-        .collect();
-    let now = std::time::Instant::now();
-    let root = root.join("Concat");
-    let result = if (-10999..=-1000).contains(&key) {
-        let code = format!("SEC{:04}", -key - 1000);
-        let Some(row) = inventory().into_iter().find(|p| p.code == code) else {
-            studio.notify(&asset_text("kaipai.packFail"), true);
-            return;
-        };
-        let presets = palette(&row, &assets.lock().unwrap());
-        pack::plan_profile(&studio.document, &root, &row, &presets, &locked)
-    } else {
-        let style = key.checked_neg().and_then(|v| usize::try_from(v - 2).ok());
-        pack::plan(&studio.document, &root, style, &locked)
+        .collect()
+}
+
+// The host also drops work when the project epoch changes. A newer request,
+// sync, active gesture, document edit or lock change invalidates this snapshot.
+fn schedule<T: Send + 'static>(
+    studio: &mut Studio,
+    serial: Arc<AtomicU64>,
+    work: impl FnOnce(&Document<Doc>, &Path, &HashSet<LaneId>) -> T + Send + 'static,
+    then: impl FnOnce(&mut Studio, T) + Send + 'static,
+) {
+    let Some(root) = dirs::video_dir() else {
+        return;
     };
-    match result {
-        Ok(Plan::Select(sequence)) => {
-            if studio.document.view.showing != Some(sequence) {
-                studio.selection.clear();
-                studio.apply(Command::SelectTimeline { sequence });
+    studio.flush_commit();
+    let ticket = serial.load(Ordering::Acquire);
+    let document = studio.document.clone();
+    let locked = locks(studio);
+    let current = serial.clone();
+    spawn_long_in_project(
+        move || {
+            if current.load(Ordering::Acquire) != ticket {
+                return None;
             }
-        }
-        Ok(Plan::Create(draft, exact, missing)) => {
+            let result = work(&document, &root.join("Concat"), &locked);
+            Some((document, locked, result))
+        },
+        move |studio, _, _, planned| {
+            let Some((doc, locked, result)) = planned else {
+                return;
+            };
+            if serial.load(Ordering::Acquire) != ticket {
+                return;
+            }
+            if studio.echo.is_some()
+                || !Document::ptr_eq(&studio.document, &doc)
+                || locks(studio) != locked
+            {
+                studio.notify(&asset_text("kaipai.syncError"), true);
+                return;
+            }
+            then(studio, result);
+        },
+    );
+}
+
+pub(super) fn pack(
+    studio: &mut Studio,
+    key: i32,
+    assets: &Assets,
+    profile: Option<Arc<Row>>,
+    serial: Arc<AtomicU64>,
+) {
+    let presets = profile
+        .as_ref()
+        .map(|p| palette(p, &assets.lock().unwrap().items));
+    let now = std::time::Instant::now();
+    schedule(
+        studio,
+        serial,
+        move |doc, root, locked| {
+            let result = if let (Some(row), Some(presets)) = (profile, presets) {
+                pack::plan_profile(doc, root, &row, &presets, locked)
+            } else if key == -1 {
+                pack::plan(doc, root, None, locked)
+            } else {
+                let index = key
+                    .checked_neg()
+                    .and_then(|v| usize::try_from(v - 2).ok())
+                    .ok_or("kaipai.packFail")?;
+                pack::plan(doc, root, Some(index), locked)
+            };
+            result.map_err(|e| {
+                if e.is::<pack::MissingPresets>() {
+                    "kaipai.presetsMissing"
+                } else {
+                    log::warn!("pack unavailable: {e}");
+                    "kaipai.packFail"
+                }
+            })
+        },
+        move |studio, result| {
+            match result {
+                Ok(Plan::Select(sequence)) => {
+                    if studio.document.view.showing != Some(sequence) {
+                        studio.selection.clear();
+                        studio.apply(Command::SelectTimeline { sequence });
+                    }
+                }
+                Ok(Plan::Create(draft, exact, missing)) => {
+                    let selection = studio.selected_ids();
+                    let Some(session) = studio.session.as_mut() else {
+                        return;
+                    };
+                    session.set_selection(selection);
+                    if let Err(e) = session.commit_timeline(*draft) {
+                        log::warn!("pack commit failed: {e}");
+                        studio.notify(&asset_text("kaipai.packFail"), true);
+                        return;
+                    }
+                    studio.echo = None;
+                    studio.refresh_document();
+                    studio.selection.clear();
+                    studio.after_change();
+                    studio.notify(
+                        &asset_text(if missing > 0 {
+                            "kaipai.partial"
+                        } else if exact {
+                            "kaipai.packed"
+                        } else {
+                            "kaipai.adapted"
+                        }),
+                        false,
+                    );
+                }
+                Ok(Plan::Captions) => {
+                    studio.handle(crate::Msg::Captions(crate::CaptionsMsg::Open));
+                    studio.notify(&asset_text("kaipai.cues"), false);
+                }
+                Err(key) => studio.notify(&asset_text(key), true),
+            }
+            log::debug!("KaiPai planning and timeline switch: {:?}", now.elapsed());
+        },
+    );
+}
+
+pub(super) fn first_look(studio: &mut Studio, asset: &Asset, serial: Arc<AtomicU64>) {
+    let Action::Layers(parts) = &asset.action else {
+        return;
+    };
+    let Some(first) = parts.first().cloned() else {
+        return;
+    };
+    schedule(
+        studio,
+        serial,
+        move |doc, root, locked| {
+            let mut draft =
+                pack::caption_version(doc, root, locked).map_err(|_| "kaipai.needCaptions")?;
+            let command = apply::dress_with(draft.tables(), &first, |lane| locked.contains(&lane))?;
+            concat_doc::commands::apply(&mut draft, &command).map_err(|_| "kaipai.syncError")?;
+            Ok::<_, &'static str>(draft)
+        },
+        |studio, result| {
+            let draft = match result {
+                Ok(draft) => draft,
+                Err(key) => {
+                    studio.notify(&asset_text(key), true);
+                    return;
+                }
+            };
             let selection = studio.selected_ids();
             let Some(session) = studio.session.as_mut() else {
                 return;
             };
             session.set_selection(selection);
-            if let Err(e) = session.commit_timeline(*draft) {
-                log::warn!("pack commit failed: {e}");
-                studio.notify(&asset_text("kaipai.packFail"), true);
+            if session.commit_timeline(draft).is_err() {
+                studio.notify(&asset_text("kaipai.syncError"), true);
                 return;
             }
             studio.echo = None;
             studio.refresh_document();
             studio.selection.clear();
             studio.after_change();
-            studio.notify(
-                &asset_text(if missing > 0 {
-                    "kaipai.partial"
-                } else if exact {
-                    "kaipai.packed"
-                } else {
-                    "kaipai.adapted"
-                }),
-                false,
-            );
-        }
-        Ok(Plan::Captions) => {
-            studio.handle(crate::Msg::Captions(crate::CaptionsMsg::Open));
-            studio.notify(&asset_text("kaipai.cues"), false);
-        }
-        Err(e) if e.is::<pack::MissingPresets>() => {
-            studio.notify(&asset_text("kaipai.presetsMissing"), true);
-        }
-        Err(e) => {
-            log::warn!("pack unavailable: {e}");
-            studio.notify(&asset_text("kaipai.packFail"), true);
-        }
-    }
-    log::debug!("KaiPai planning and timeline switch: {:?}", now.elapsed());
+        },
+    );
 }
 
-pub(super) fn first_look(studio: &mut Studio, asset: &Asset) {
-    let Some(root) = dirs::video_dir() else {
-        return;
-    };
-    let locked = studio
-        .document
-        .lanes
-        .ids()
-        .filter(|id| studio.lane_locked(*id))
-        .collect();
-    let Ok(mut draft) = pack::caption_version(&studio.document, &root.join("Concat"), &locked)
-    else {
-        studio.notify(&asset_text("kaipai.needCaptions"), true);
-        return;
-    };
-    let Ok(command) = apply::dress(draft.tables(), asset, |lane| studio.lane_locked(lane)) else {
-        studio.notify(&asset_text("kaipai.needCaptions"), true);
-        return;
-    };
-    if concat_doc::commands::apply(&mut draft, &command).is_err() {
-        studio.notify(&asset_text("kaipai.syncError"), true);
-        return;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn opaque_ids_survive_bad_rows_and_large_inventories() {
+        let mut rows = vec![serde_json::json!({"code":"SEC/1"}), serde_json::Value::Null];
+        rows.extend((9999..10512).map(|n| serde_json::json!({"code":format!("SEC{n}")})));
+        rows.push(rows[2].clone());
+        let parsed = parse_rows(&serde_json::to_vec(&rows).unwrap()).unwrap();
+        assert_eq!(parsed.len(), 513);
+        assert_eq!(parsed[1].code, "SEC10000");
     }
-    let selection = studio.selected_ids();
-    let Some(session) = studio.session.as_mut() else {
-        return;
-    };
-    session.set_selection(selection);
-    if session.commit_timeline(draft).is_err() {
-        studio.notify(&asset_text("kaipai.syncError"), true);
-        return;
+
+    #[test]
+    fn favorites_merge_concurrent_edits_and_preserve_unreadable_content() {
+        let root = std::env::temp_dir().join(format!("concat-favorites-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("list.json");
+        std::thread::scope(|scope| {
+            for id in ["a", "b"] {
+                let path = &path;
+                scope.spawn(move || favorites(path, Some(id)).unwrap());
+            }
+        });
+        assert_eq!(favorites(&path, None).unwrap().len(), 2);
+        fs::write(&path, "[").unwrap();
+        assert!(favorites(&path, Some("c")).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"[");
+        fs::remove_dir_all(root).unwrap();
     }
-    studio.echo = None;
-    studio.refresh_document();
-    studio.selection.clear();
-    studio.after_change();
 }

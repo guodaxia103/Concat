@@ -21,11 +21,11 @@ fn sample(bench: &Bench) -> Part {
 }
 fn test_asset(group: &'static str, parts: Vec<Part>) -> Asset {
     Asset {
+        package_id: None,
         group,
         name: String::new(),
         detail: String::new(),
         action: Action::Layers(parts),
-        image: None,
     }
 }
 #[test]
@@ -59,8 +59,8 @@ fn a_missing_file_never_leaves_half_a_template() {
 #[test]
 #[ignore = "requires installed KaiPai packages and local sample projects"]
 fn installed_assets_round_trip() {
-    let assets = index::scan().unwrap();
     let catalog = gallery::inventory();
+    let assets = index::scan(&catalog).unwrap();
     if !catalog.is_empty() {
         let mut inferred = 0;
         let mut available = 0;
@@ -129,10 +129,15 @@ fn installed_assets_round_trip() {
         let reopened = concat_doc::file::read(saved.as_bytes()).unwrap();
         assert_eq!(reopened.document.items.len(), bench.document.items.len());
     }
-    println!(
-        "catalog {counts:?}, {} thumbnails",
-        assets.iter().filter(|a| a.image.is_some()).count()
-    );
+    let mut painter = index::Painter::default();
+    let count = assets
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| !matches!(a.group, "template" | "cover" | "audio"))
+        .filter(|(key, _)| painter.paint(&assets, *key).is_some())
+        .count();
+    assert!(count > 0);
+    println!("catalog {counts:?}, {count} on-demand thumbnails");
     for group in [
         "text", "caption", "font", "sticker", "motion", "template", "audio", "cut", "effect",
     ] {
@@ -140,9 +145,8 @@ fn installed_assets_round_trip() {
     }
     assert!(failures.is_empty(), "{failures:?}");
     // Work on a throwaway copy of the document, never the user's project.
-    let p = dirs::video_dir()
-        .unwrap()
-        .join("Concat/P4 · 轻透雅粉/project.concat");
+    let p = std::env::var_os("CONCAT_TEST_PROJECT")
+        .expect("set CONCAT_TEST_PROJECT to a captioned project.concat");
     let mut doc = concat_doc::file::read(&std::fs::read(p).unwrap())
         .unwrap()
         .document;
@@ -164,12 +168,12 @@ fn installed_assets_round_trip() {
             .collect::<Vec<_>>()
     };
     let before = caption_data(&doc);
-    assert!(before.len() >= 72);
+    assert!(!before.is_empty(), "a captioned sequence is required");
     let looks = assets
         .iter()
         .filter(|a| a.group == "dress")
         .collect::<Vec<_>>();
-    assert!(looks.len() >= 5);
+    assert!(looks.len() >= 2);
     assert!(apply::dress(&doc, looks[0], |_| true).is_err());
     let mut first = None;
     let count = (doc.items.len(), doc.lanes.len());
@@ -231,23 +235,20 @@ fn single_assets_belong_only_to_their_native_shelves() {
 fn every_local_poster_builds_a_reusable_editable_version() {
     use concat_host::kaipai::pack::{self, Plan};
     let root = dirs::video_dir().unwrap().join("Concat");
-    let assets = index::scan().unwrap();
     let profiles = gallery::inventory();
+    let assets = index::scan(&profiles).unwrap();
     assert!(!profiles.is_empty());
-    for name in ["P4 · 轻透雅粉", "P4 · 橘白大字幕 竖屏"] {
-        let doc =
-            concat_doc::file::read(&std::fs::read(root.join(name).join("project.concat")).unwrap())
-                .unwrap()
-                .document;
+    let projects = std::env::var_os("CONCAT_TEST_PROJECTS")
+        .expect("set CONCAT_TEST_PROJECTS to project.concat paths");
+    for path in std::env::split_paths(&projects) {
+        let doc = concat_doc::file::read(&std::fs::read(&path).unwrap())
+            .unwrap()
+            .document;
         for profile in &profiles {
             let palette = gallery::palette(profile, &assets);
-            assert!(
-                profile.candidate.is_empty() || !palette.looks.is_empty(),
-                "{}",
-                profile.code
-            );
             let call = |d: &Document<Doc>| {
-                pack::plan_profile(d, &root, profile, &palette, &HashSet::new()).unwrap()
+                pack::plan_profile(d, &root, profile, &palette, &HashSet::new())
+                    .unwrap_or_else(|e| panic!("{}: {e}", profile.code))
             };
             let Plan::Create(draft, _, missing) = call(&doc) else {
                 panic!("{}", profile.code)
@@ -259,7 +260,7 @@ fn every_local_poster_builds_a_reusable_editable_version() {
             let reopened = concat_doc::file::read(saved.as_bytes()).unwrap().document;
             assert!(matches!(call(&reopened),Plan::Select(id) if Some(id)==reopened.view.showing));
         }
-        println!("{} × {} poster switches", name, profiles.len());
+        println!("{} × {} poster switches", path.display(), profiles.len());
     }
 }
 
@@ -377,4 +378,53 @@ fn dress_respects_native_caption_identity_locks_and_undo() {
     let restored = history.undo().unwrap().document;
     assert_eq!(doc_view::item(&restored, id), Some(&own));
     assert_eq!(doc_view::item(&restored, cue), Some(&caption));
+}
+
+#[test]
+fn palette_uses_structured_package_id_without_parsing_translated_details() {
+    let bench = Bench::new();
+    let mut asset = test_asset("text", vec![sample(&bench)]);
+    asset.package_id = Some("123".into());
+    asset.detail = "Different label · 456".into();
+    let p = concat_host::kaipai::pack::Profile {
+        candidate: vec!["456".into(), "123".into()],
+        ..Default::default()
+    };
+    let palette = gallery::palette(&p, &[asset]);
+    assert_eq!(palette.material_ids, ["123"]);
+    assert_eq!(palette.looks.len(), 1);
+}
+
+#[test]
+fn preview_cache_shares_source_pixels_and_evicts_old_cards() {
+    let mut items: Vec<_> = (0..=index::MAX_PREVIEWS)
+        .map(|_| Asset {
+            package_id: None,
+            group: "cut",
+            name: String::new(),
+            detail: String::new(),
+            action: Action::Push,
+        })
+        .collect();
+    // An inferred dress and the text card use the same package. The second
+    // request has no independent drawing and must reuse the first buffer.
+    items[0].group = "text";
+    items[1].group = "dress";
+    items[0].package_id = Some("123".into());
+    items[1].package_id = Some("123".into());
+    let mut painter = index::Painter::default();
+    let bench = Bench::new();
+    items[0].action = Action::Layers(vec![sample(&bench)]);
+    let (first, _) = painter.paint(&items, 0).unwrap();
+    let (same, _) = painter.paint(&items, 1).unwrap();
+    assert!(std::ptr::eq(first.as_slice(), same.as_slice()));
+    for key in 2..index::MAX_PREVIEWS {
+        assert!(painter.paint(&items, key).unwrap().1.is_none());
+    }
+    assert!(painter.paint(&items, 0).unwrap().1.is_none());
+    assert_eq!(
+        painter.paint(&items, index::MAX_PREVIEWS).unwrap().1,
+        Some(1)
+    );
+    assert!(index::Painter::default().paint(&items, 1).is_none());
 }

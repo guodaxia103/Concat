@@ -7,6 +7,8 @@
 
 use std::path::{Path, PathBuf};
 
+mod kaipai;
+
 use concat_host::projects;
 
 use crate::i18n::{t, tf};
@@ -163,6 +165,7 @@ pub struct StartPane {
     /// sheet is about to make: imported into it once it opens, and let go
     /// if the sheet is put down instead.
     pub dropped: Vec<PathBuf>,
+    kaipai: kaipai::Import,
 }
 
 impl Default for StartPane {
@@ -185,6 +188,7 @@ impl Default for StartPane {
             query: String::new(),
             sort: SORT_RECENT,
             dropped: Vec::new(),
+            kaipai: Default::default(),
         }
     }
 }
@@ -329,7 +333,7 @@ impl StartPane {
             StartMsg::FolderChosen(folder) => self.location = folder,
             StartMsg::Create => self.create(studio),
             StartMsg::Open => self.open(),
-            StartMsg::OpenChosen(folder) => Self::open_chosen(&folder, &self.location, studio),
+            StartMsg::OpenChosen(folder) => self.open_chosen(&folder, studio),
             // Anything but a draft says it is not one, rather than that it is
             // no Concat project.
             StartMsg::CapcutChosen(folder) => {
@@ -438,7 +442,7 @@ impl StartPane {
         }) {
             self.dropped.clear();
             self.composing = false;
-            Self::open_chosen(folder, &self.location, studio);
+            self.open_chosen(folder, studio);
             return;
         }
         let media: Vec<PathBuf> = paths.into_iter().filter(|path| path.exists()).collect();
@@ -543,20 +547,15 @@ impl StartPane {
     /// The folder Open was answered with: checked, then opened. A CapCut
     /// draft is made a project of first, under `location` - where a new
     /// project goes - and the draft itself is left as it was (#477).
-    fn open_chosen(folder: &Path, location: &str, studio: &mut Studio) {
+    fn open_chosen(&mut self, folder: &Path, studio: &mut Studio) {
+        let location = &self.location;
         let path = folder.to_string_lossy().into_owned();
         if !projects::is_project(folder) && concat_host::capcut::is_draft(folder) {
             Self::import_capcut(folder, location, studio);
             return;
         }
         if !projects::is_project(folder) && concat_host::kaipai::is_draft(folder) {
-            let result = concat_host::kaipai::prepare(folder)
-                .and_then(|draft| draft.publish(location, None))
-                .and_then(|project| studio.open_project(project));
-            match result {
-                Ok(_) => studio.notify("开拍工程已导入，兼容性详情见 kaipai-import.json", false),
-                Err(error) => studio.notify(&error, true),
-            }
+            self.kaipai.start(folder, location, studio);
             return;
         }
         if !projects::is_project(folder) {

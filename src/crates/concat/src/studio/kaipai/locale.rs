@@ -20,6 +20,10 @@ pub(super) fn translate<'a>(lang: &str, key: &'a str) -> &'a str {
             "No local assets for this page. Sync after downloading in KaiPai.",
             "此页暂无本地素材。在开拍下载后点击同步。",
         ),
+        "kaipai.favoritesError" => (
+            "Cannot update favorites. Check file access or restore the list.",
+            "无法更新收藏，请检查文件权限或恢复收藏列表。",
+        ),
         "kaipai.failed" => (
             "Sync failed. Previous results retained.",
             "同步失败，已保留上次结果。",

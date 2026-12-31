@@ -57,16 +57,7 @@ pub(super) fn picture(path: &Path) -> Option<image::RgbaImage> {
         .ok()?
         .with_guessed_format()
         .ok()?;
-    if reader.format() == Some(image::ImageFormat::WebP) {
-        let frame = media::frame_at(path.to_str()?, 0., None).ok()?;
-        let im =
-            image::RgbaImage::from_raw(frame.width(), frame.height(), frame.pixels().to_vec())?;
-        return Some(
-            image::DynamicImage::ImageRgba8(im)
-                .thumbnail(360, 360)
-                .to_rgba8(),
-        );
-    }
+    // Enforce the same dimensions and allocation limits for WebP, PNG and JPEG.
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(4096);
     limits.max_image_height = Some(4096);
@@ -86,7 +77,7 @@ impl Index {
         let Some(v) = value(&root.join("catalog.json")) else {
             return;
         };
-        for row in v["templates"].as_array().into_iter().flatten().take(500) {
+        for row in v["templates"].as_array().into_iter().flatten() {
             if row["published"] != true {
                 continue;
             }
@@ -132,11 +123,11 @@ impl Index {
         self.assets.insert(
             format!("{key}:{id}"),
             Asset {
+                package_id: Some(id.into()),
                 group: kind,
                 name,
                 detail: format!("{detail} · {id}"),
                 action,
-                image: None,
             },
         );
     }
@@ -243,11 +234,11 @@ impl Index {
             self.assets.insert(
                 format!("dress:{code}"),
                 Asset {
+                    package_id: None,
                     group: "dress",
                     name: name.clone(),
                     detail: format!("{layout} · {variant}"),
                     action: Action::Layers(caption.clone()),
-                    image: None,
                 },
             );
         }
@@ -255,27 +246,27 @@ impl Index {
         self.assets.insert(
             format!("template:{code}"),
             Asset {
+                package_id: None,
                 group: "template",
                 name,
                 detail: format!("{layout} · {variant}"),
                 action: Action::Layers(heading),
-                image: None,
             },
         );
     }
 
-    fn projects(&mut self, root: &Path) {
+    fn projects(&mut self, root: &Path, rows: &[Arc<gallery::Row>]) {
         let mut dirs: Vec<_> = fs::read_dir(root)
             .into_iter()
             .flatten()
             .flatten()
             .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-            .take(500)
             .map(|e| e.path())
             .collect();
         dirs.sort();
         for dir in &dirs {
-            self.catalog(&dir.join("在线模板对照"));
+            self.catalog(dir);
+            self.catalog(&dir.join("在线模板对照")); // Legacy archive layout
         }
         for dir in dirs {
             self.imported(&dir);
@@ -292,25 +283,30 @@ impl Index {
                 .unwrap_or_else(|| s.template.clone());
             let key = format!("dress:{}:{}:{}", s.template, s.layout, s.variant);
             self.assets.entry(key).or_insert_with(|| Asset {
+                package_id: None,
                 group: "dress",
                 name,
                 detail: format!("{} · {}", s.layout, s.variant),
                 action: Action::Layers(sample),
-                image: None,
             });
         }
         // A material observed during a template switch is evidence of a look,
         // never a replacement for a complete timeline or a verified sample.
-        for row in gallery::inventory() {
+        for row in rows {
             let code = &row.code;
             let prefix = format!("dress:{code}:");
-            if self.assets.keys().any(|k| k.starts_with(&prefix)) {
+            if self
+                .assets
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|(key, _)| key.starts_with(&prefix))
+            {
                 continue;
             }
-            if let Some(parts) = row.candidate.iter().find_map(|id| {
+            if let Some((parts, source)) = row.caption_material().and_then(|id| {
                 let asset = self.assets.get(&format!("text:{id}"))?;
                 if let Action::Layers(p) = &asset.action {
-                    Some(p.clone())
+                    Some((p.clone(), id.to_owned()))
                 } else {
                     None
                 }
@@ -318,77 +314,111 @@ impl Index {
                 self.assets.insert(
                     format!("{prefix}inferred"),
                     Asset {
+                        package_id: Some(source),
                         group: "dress",
                         name: row.name.clone(),
                         detail: format!("{} · {code}", asset_text("kaipai.inferred")),
                         action: Action::Layers(parts),
-                        image: None,
                     },
                 );
             }
         }
+        // The gallery owns cover decoding. Keep only the legacy catalogue
+        // metadata here, including entries without an applicable preset.
         for (id, (name, cover)) in &self.covers {
-            let image = cover.as_ref().and_then(|p| picture(p));
-            let prefix = format!("template:{id}:");
-            let mut matched = false;
-            for (_, asset) in self
-                .assets
-                .iter_mut()
-                .filter(|(k, _)| k.starts_with(&prefix))
-            {
-                asset.image = image.clone();
-                matched = true;
-            }
-            if !matched
-                && image.is_some()
-                && !self
-                    .assets
-                    .keys()
-                    .any(|k| k.starts_with(&format!("dress:{id}:")))
+            if cover.is_some()
+                && ["template", "dress"].iter().all(|kind| {
+                    let prefix = format!("{kind}:{id}:");
+                    self.assets
+                        .range(prefix.clone()..)
+                        .next()
+                        .is_none_or(|(key, _)| !key.starts_with(&prefix))
+                })
             {
                 self.assets.insert(
                     format!("cover:{id}"),
                     Asset {
+                        package_id: None,
                         group: "cover",
                         name: name.clone(),
                         detail: format!("{} · {id}", asset_text("kaipai.only")),
                         action: Action::Cover,
-                        image,
                     },
                 );
             }
         }
     }
+}
 
-    fn paint(&mut self) {
-        let mut fonts = concat_text::Fonts::new();
-        let mut loaded = HashSet::new();
-        for asset in self.assets.values_mut() {
-            if asset.image.is_some() {
-                continue;
-            }
-            match &asset.action {
-                Action::Layers(layers) => {
-                    let Some(p) = layers.first() else { continue };
-                    if let Some(title) = doc_view::title(&p.item) {
-                        if let Some((_, path)) = &p.font
-                            && loaded.insert(path.clone())
-                        {
-                            fonts.add_file(Path::new(path));
-                        }
-                        asset.image = library::preview(&fonts, title)
-                            .and_then(|bytes| image::load_from_memory(&bytes).ok())
-                            .map(|im| im.to_rgba8());
-                    } else if let Some(media) = &p.media {
-                        asset.image = picture(Path::new(&media.path));
-                    }
+// A 400x200 RGBA preview is 312.5 KiB. Bound the cache to about 20 MiB
+// per scan, including the images referenced by the card model.
+pub(super) const MAX_PREVIEWS: usize = 64;
+type Pixels = SharedPixelBuffer<Rgba8Pixel>;
+
+#[derive(Default)]
+pub(super) struct Painter {
+    fonts: Option<concat_text::Fonts>,
+    loaded: HashSet<String>,
+    recent: std::collections::VecDeque<(usize, Pixels)>,
+}
+
+impl Painter {
+    pub(super) fn paint(
+        &mut self,
+        assets: &[Asset],
+        key: usize,
+    ) -> Option<(Pixels, Option<usize>)> {
+        let asset = assets.get(key)?;
+        let text_source =
+            |a: &Asset| matches!(a.group, "text" | "caption" | "dress") && a.package_id.is_some();
+        let cached = self
+            .recent
+            .iter()
+            .find(|(id, _)| {
+                *id == key
+                    || (text_source(asset)
+                        && text_source(&assets[*id])
+                        && assets[*id].package_id == asset.package_id)
+            })
+            .map(|(_, pixels)| pixels.clone());
+        let image = cached.or_else(|| self.render(asset))?;
+        self.recent.retain(|(old, _)| *old != key);
+        self.recent.push_back((key, image.clone()));
+        let expired = if self.recent.len() > MAX_PREVIEWS {
+            self.recent.pop_front().map(|(id, _)| id)
+        } else {
+            None
+        };
+        Some((image, expired))
+    }
+
+    fn render(&mut self, asset: &Asset) -> Option<Pixels> {
+        if let Action::Layers(layers) = &asset.action {
+            let p = layers.first()?;
+            if let Some(title) = doc_view::title(&p.item) {
+                let fonts = self.fonts.get_or_insert_with(concat_text::Fonts::new);
+                if let Some((_, path)) = &p.font
+                    && self.loaded.insert(path.clone())
+                {
+                    fonts.add_file(Path::new(path));
                 }
-                _ => {}
+                let frame = library::preview_frame(fonts, title)?;
+                let im = image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba)?;
+                return Some(pixels(if im.width() > 400 || im.height() > 200 {
+                    image::DynamicImage::ImageRgba8(im)
+                        .thumbnail(400, 200)
+                        .to_rgba8()
+                } else {
+                    im
+                }));
             }
-            if matches!(asset.group, "cut" | "effect") && asset.image.is_none() {
-                asset.image = Some(diagram(&asset.action));
+            if let Some(media) = &p.media
+                && let Some(image) = picture(Path::new(&media.path))
+            {
+                return Some(pixels(image));
             }
         }
+        matches!(asset.group, "cut" | "effect").then(|| pixels(diagram(&asset.action)))
     }
 }
 
@@ -441,7 +471,7 @@ fn diagram(action: &Action) -> image::RgbaImage {
     pixels
 }
 
-pub(super) fn scan() -> Result<Vec<Asset>, String> {
+pub(super) fn scan(rows: &[Arc<gallery::Row>]) -> Result<Vec<Asset>, String> {
     let data = library::scan()?;
     let mut index = Index::default();
     if let Some((doc, report)) = data.samples {
@@ -476,11 +506,11 @@ pub(super) fn scan() -> Result<Vec<Asset>, String> {
         index.assets.insert(
             format!("audio:{}", path.display()),
             Asset {
+                package_id: None,
                 group: "audio",
                 name,
                 detail: format!("{} · {id}", asset_text("kaipai.play")),
                 action: Action::Audio(path),
-                image: None,
             },
         );
     }
@@ -493,18 +523,17 @@ pub(super) fn scan() -> Result<Vec<Asset>, String> {
             index.assets.insert(
                 format!("{group}:{id}"),
                 Asset {
+                    package_id: None,
                     group,
                     name: asset_text(&format!("kaipai.{key}")),
                     detail: format!("{} · {id}", asset_text("kaipai.approx")),
                     action,
-                    image: None,
                 },
             );
         }
     }
     if let Some(path) = dirs::video_dir() {
-        index.projects(&path.join("Concat"));
+        index.projects(&path.join("Concat"), rows);
     }
-    index.paint();
     Ok(index.assets.into_values().collect())
 }

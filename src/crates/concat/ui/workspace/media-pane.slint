@@ -4,8 +4,8 @@
 import { IconButton } from "../primitives/panel.slint";
 import { PanelFlickable } from "../primitives/scrollbar.slint";
 import { I18n } from "../i18n.slint";
-import { KpSource, KpShelf, KpStar, TemplateActions, TemplateSearch } from "kaipai.slint";
-import { FetchMark, Focus, Theme, Fmt, Glyph, Icon, Payload, Tip, ThinScrollbar } from "../primitives/primitives.slint";
+import { KaiPai, KpSource, KpShelf, KpStar, TemplateActions, TemplateSearch } from "kaipai.slint";
+import { CardState, FetchMark, Focus, Theme, Fmt, Glyph, Icon, Payload, Tip, ThinScrollbar } from "../primitives/primitives.slint";
 import { Pane, PaneScroll } from "pane.slint";
 import { HairlineSplitter } from "splitter.slint";
 import { PaneKind, PaneSwitcher } from "pane-switcher.slint";
@@ -1230,6 +1230,7 @@ struct CatalogueItemData {
     /// than fixed by the card, because a transition and an audio filter are
     /// both artless and are not the same thing.
     glyph: Glyph,
+    state: CardState,
 }
 
 // A catalogue card: preview tile, label under it, and the apply affordance —
@@ -1391,7 +1392,8 @@ component CatalogueCard inherits Rectangle {
                     height: 20px;
                     border-radius: Theme.r-xs;
                     background: plus.has-hover ? Theme.accent : Theme.scrim;
-                    visible: root.item.enabled && (card.has-hover || plus.has-hover);
+                    visible: root.item.enabled && root.item.state == CardState.here
+                        && (card.has-hover || plus.has-hover);
 
                     plus := TouchArea {
                         mouse-cursor: pointer;
@@ -1405,6 +1407,10 @@ component CatalogueCard inherits Rectangle {
                         size: 11px;
                         tint: plus.has-hover ? Theme.on-accent : Theme.on-scrim;
                     }
+                }
+                FetchMark {
+                    state: root.item.state;
+                    fetch => { Library.fetch(root.item.id); }
                 }
             }
 
@@ -1561,6 +1567,7 @@ export component ShelfGrid inherits Rectangle {
             enabled: true,
             art: entry.art,
             glyph: root.glyph,
+            state: entry.state,
         };
         compact: root.compact;
         payload: root.payload-kind == "" ? ""
@@ -1603,6 +1610,7 @@ component AdjustmentShelf inherits Rectangle {
             enabled: true,
             art: root.art,
             glyph: Glyph.sun,
+            state: CardState.here,
         };
         payload: "filter:concat.adjust:\{root.name}";
         auditions: false;
@@ -1882,11 +1890,15 @@ component Empty inherits VerticalLayout {
 export component MediaPane inherits Rectangle {
     property <bool> kp-active;
     property <bool> kp-favorites;
-    property <bool> kp-supported: (root.tab >= 1 && root.tab <= 4) || root.tab == 6 || root.tab == 8 || root.tab == 9;
+    property <bool> kp-supported: KaiPai.supports(root.tab);
     property <bool> template-searching;
     property <string> template-query;
     changed template-searching => { if (!root.template-searching) { root.template-query = ""; } }
     property <bool> kp-open: root.kp-supported && (root.kp-active || (root.tab == 6 && root.template-query != ""));
+    property <bool> gallery-open: root.kp-open && root.tab == 6;
+    changed gallery-open => {
+        if (!root.gallery-open) { KaiPai.view-covers([], 0, 0); }
+    }
     /// Both navigation styles address the same pages. The id is stable even
     /// when a preset puts a page in a different place.
     in property <bool> task-rail;
@@ -1932,15 +1944,9 @@ export component MediaPane inherits Rectangle {
     in property <MediaFilter> filter: MediaFilter.all;
     /// See Editor.media-jump-token: turn to the Media page.
     in property <int> jump-token;
-    changed jump-token => {
-        root.browse = false;
-        root.tab = 0;
-    }
+    changed jump-token => { root.open-native(0); }
     property <int> quick-cut-request: Transcript.open-request;
-    changed quick-cut-request => {
-        root.browse = false;
-        root.tab = 10;
-    }
+    changed quick-cut-request => { root.open-native(10); }
     /// Captions, on the Captions page; see Editor.captions.
     in property <CaptionsSheetData> captions;
     in property <[string]> caption-models;
@@ -1948,11 +1954,7 @@ export component MediaPane inherits Rectangle {
     /// See Editor.captions-jump-token: turn to the Captions page.
     in property <int> captions-jump-token;
     changed captions-jump-token => {
-        // Desktop commands target the native form even from this tab's KaiPai shelf.
-        root.kp-active = false;
-        root.kp-favorites = false;
-        root.browse = false;
-        root.tab = 9;
+        root.open-native(9);
         root.captions-open = true;
     }
     /// The Captions page is up: Rust lists the clips with sound and the
@@ -2063,6 +2065,20 @@ export component MediaPane inherits Rectangle {
     /// That row was used.
     callback pane-removed();
 
+    // Manual navigation preserves the source. A command targeting a
+    // native shelf must reach it even when that tab is already selected.
+    function choose-page(page: int) {
+        root.browse = false;
+        root.tab = page;
+    }
+    function open-native(page: int) {
+        if (KaiPai.supports(page)) {
+            root.kp-active = false;
+            root.kp-favorites = false;
+            root.template-searching = false;
+        }
+        root.choose-page(page);
+    }
     property <int> tab;
     /// The Audio page is up, or not: a drop of sound files on the window
     /// goes into the library while it is.
@@ -2185,10 +2201,7 @@ export component MediaPane inherits Rectangle {
                     glyph: root.marks[page];
                     label: root.labels[page];
                     current: root.tab == page;
-                    clicked => {
-                        root.browse = false;
-                        root.tab = page;
-                    }
+                    clicked => { root.choose-page(page); }
                     // Imports and caption commands can switch pages without
                     // clicking the rail. Keep their selected row in view.
                     changed current => {
@@ -2329,7 +2342,7 @@ export component MediaPane inherits Rectangle {
                                 glyph: root.marks[page];
                                 label: root.labels[page];
                                 current: root.tab == page;
-                                clicked => { root.tab = page; }
+                                clicked => { root.choose-page(page); }
                             }
                         }
                     }

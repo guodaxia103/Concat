@@ -6,6 +6,23 @@ use concat_doc::commands::made;
 const FAILED: &str = "kaipai.syncError";
 type Result<T> = std::result::Result<T, &'static str>;
 
+fn font_command(doc: &Doc, part: &Part) -> Result<Option<Command>> {
+    let Some((family, path)) = &part.font else {
+        return Ok(None);
+    };
+    let font = model::Font {
+        family: family.clone(),
+        path: path.clone(),
+    };
+    let file = concat_host::kaipai::pack::font_source(&font, &doc.fonts).ok_or("kaipai.missing")?;
+    Ok(
+        (!doc.fonts.iter().any(|f| Path::new(&f.path) == file)).then(|| Command::AddFont {
+            family: family.clone(),
+            path: file.to_string_lossy().into_owned(),
+        }),
+    )
+}
+
 struct Batch {
     doc: Document<Doc>,
     actions: Vec<Command>,
@@ -20,16 +37,8 @@ impl Batch {
     }
 
     fn font(&mut self, part: &Part) -> Result<()> {
-        if let Some((family, path)) = &part.font {
-            if !Path::new(path).is_file() {
-                return Err("kaipai.missing");
-            }
-            if !self.doc.fonts.iter().any(|f| f.family == *family) {
-                self.push(Command::AddFont {
-                    family: family.clone(),
-                    path: path.clone(),
-                })?;
-            }
+        if let Some(command) = font_command(&self.doc, part)? {
+            self.push(command)?;
         }
         Ok(())
     }
@@ -228,19 +237,18 @@ pub(super) fn dress(doc: &Doc, asset: &Asset, locked: impl Fn(LaneId) -> bool) -
     let Action::Layers(parts) = &asset.action else {
         return Err(FAILED);
     };
-    let first = parts.first().ok_or(FAILED)?;
+    dress_with(doc, parts.first().ok_or(FAILED)?, locked)
+}
+
+pub(super) fn dress_with(
+    doc: &Doc,
+    first: &Part,
+    locked: impl Fn(LaneId) -> bool,
+) -> Result<Command> {
     let title = doc_view::title(&first.item).ok_or(FAILED)?;
     let mut commands = vec![];
-    if let Some((family, path)) = &first.font
-        && !doc.fonts.iter().any(|f| f.family == *family)
-    {
-        if !Path::new(path).is_file() {
-            return Err("kaipai.missing");
-        }
-        commands.push(Command::AddFont {
-            family: family.clone(),
-            path: path.clone(),
-        });
+    if let Some(command) = font_command(doc, first)? {
+        commands.push(command);
     }
     let fitted = concat_host::kaipai::pack::fitted_captions(doc, title);
     let mut changed = false;

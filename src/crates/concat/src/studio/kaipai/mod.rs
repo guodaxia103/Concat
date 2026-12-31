@@ -11,6 +11,7 @@ mod apply;
 mod gallery;
 mod index;
 mod locale;
+mod previews;
 use locale::asset_text;
 #[cfg(test)]
 mod tests;
@@ -29,15 +30,20 @@ enum Action {
     Cover,
 }
 struct Asset {
+    package_id: Option<String>,
     group: &'static str,
     name: String,
     detail: String,
     action: Action,
-    image: Option<image::RgbaImage>,
 }
 
-type Assets = Arc<Mutex<Vec<Asset>>>;
-pub(crate) struct Shelf(Assets);
+type Assets = Arc<Mutex<Arc<previews::Catalog>>>;
+type Profiles = Arc<Mutex<Vec<Arc<gallery::Row>>>>;
+pub(crate) struct Shelf(Assets, Profiles, Arc<std::sync::atomic::AtomicU64>);
+
+fn pixels(im: image::RgbaImage) -> SharedPixelBuffer<Rgba8Pixel> {
+    SharedPixelBuffer::clone_from_slice(im.as_raw(), im.width(), im.height())
+}
 
 fn poses(asset: &Asset) -> ModelRc<crate::ui::MotionPose> {
     let Action::Layers(parts) = &asset.action else {
@@ -85,21 +91,14 @@ fn pages(assets: &[Asset]) -> ModelRc<KpPage> {
         for &group in groups {
             let mut cards = vec![];
             for (key, asset) in assets.iter().enumerate().filter(|(_, a)| a.group == group) {
-                let cover = asset.image.as_ref().map(|im| {
-                    Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
-                        im.as_raw(),
-                        im.width(),
-                        im.height(),
-                    ))
-                });
                 cards.push(KpCard {
                     frames: poses(asset),
                     key: key as i32,
                     name: asset.name.as_str().into(),
                     detail: asset.detail.as_str().into(),
                     enabled: !matches!(asset.action, Action::Cover),
-                    has_image: cover.is_some(),
-                    cover: cover.unwrap_or_default(),
+                    has_image: false,
+                    cover: Image::default(),
                 });
             }
             if !cards.is_empty() {
@@ -120,7 +119,11 @@ pub(crate) fn connect(app: &App) -> Shelf {
         .on_translate(|lang, key| locale::translate(lang.as_str(), key.as_str()).into());
     gallery::connect(app);
     let assets = Assets::default();
-    let store = assets.clone();
+    previews::connect(app, assets.clone());
+    let shelf = Shelf(assets.clone(), Profiles::default(), Arc::default());
+    let profiles = shelf.1.clone();
+    let serial = shelf.2.clone();
+    let store = assets;
     let weak = app.as_weak();
     app.global::<KaiPai>().on_sync(move || {
         let Some(app) = weak.upgrade() else { return };
@@ -128,14 +131,20 @@ pub(crate) fn connect(app: &App) -> Shelf {
         if ui.get_busy() {
             return;
         }
+        serial.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let profiles = profiles.clone();
         ui.set_busy(true);
         ui.set_error("".into());
         let weak = weak.clone();
         let store = store.clone();
         std::thread::spawn(move || {
-            gallery::load(weak.clone());
-            let result =
-                std::panic::catch_unwind(index::scan).unwrap_or_else(|_| Err("scan failed".into()));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let rows = gallery::inventory();
+                let items = index::scan(&rows)?;
+                gallery::load(weak.clone(), profiles, rows);
+                Ok::<_, String>(items)
+            }))
+            .unwrap_or_else(|_| Err("scan failed".into()));
             let _ = weak.upgrade_in_event_loop(move |app| {
                 let ui = app.global::<KaiPai>();
                 ui.set_busy(false);
@@ -144,22 +153,19 @@ pub(crate) fn connect(app: &App) -> Shelf {
                         log::warn!("KaiPai library: {e}");
                         ui.set_error("kaipai.failed".into());
                     }
-                    Ok(mut items) => {
+                    Ok(items) => {
                         if items.is_empty() {
                             ui.set_error("kaipai.emptySync".into());
                         }
                         let model = pages(&items);
-                        for item in &mut items {
-                            item.image = None;
-                        }
-                        *store.lock().unwrap() = items;
+                        *store.lock().unwrap() = Arc::new(previews::Catalog::new(items));
                         ui.set_pages(model);
                     }
                 }
             });
         });
     });
-    Shelf(assets)
+    shelf
 }
 
 impl Shelf {
@@ -167,12 +173,16 @@ impl Shelf {
         if studio.session.is_none() {
             return;
         }
+        self.2.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         if key < 0 {
-            gallery::pack(studio, key, &self.0);
+            let profile = usize::try_from(gallery::FIRST_LOCAL - key)
+                .ok()
+                .and_then(|i| self.1.lock().unwrap().get(i).cloned());
+            gallery::pack(studio, key, &self.0, profile, self.2.clone());
             return;
         }
-        let assets = self.0.lock().unwrap();
-        let Some(asset) = assets.get(key as usize) else {
+        let assets = self.0.lock().unwrap().clone();
+        let Some(asset) = assets.items.get(key as usize) else {
             return;
         };
         if let Action::Audio(path) = &asset.action {
@@ -199,7 +209,7 @@ impl Shelf {
                 Ok(cmd) => {
                     studio.apply(cmd);
                 }
-                Err("kaipai.needCaptions") => gallery::first_look(studio, asset),
+                Err("kaipai.needCaptions") => gallery::first_look(studio, asset, self.2.clone()),
                 Err(e) => studio.notify(&asset_text(e), true),
             }
             return;
