@@ -204,6 +204,7 @@ fn text_style_field(field: ClipField) -> bool {
     matches!(
         field,
         ClipField::Scale
+            | ClipField::Rotation
             | ClipField::OffsetX
             | ClipField::OffsetY
             | ClipField::FontSize
@@ -649,41 +650,56 @@ pub(crate) fn set_words(text: &mut Title, words: String, caret: Option<usize>) {
     text.runs = crate::presets::tidy_runs(runs, &words);
     if !text.words.is_empty() {
         // A transcript times individual characters, including those in a
-        // Latin word. Keep the exact time and emphasis of untouched letters.
-        // Only the changed span shares the timing of what it replaced.
+        // Latin word. Use the replaced span or a free gap first. At a
+        // touching boundary, share just one neighbour's positive interval.
         text.words = if text.words.iter().all(|w| w.to == w.from + 1) {
             let before = text.words.partition_point(|w| (w.from as usize) < head);
             let after = text.words.partition_point(|w| (w.from as usize) < cut_end);
             let (left, right) = (&text.words[..before], &text.words[after..]);
             let changed = &text.words[before..after];
-            let start = changed
+            let mut start = changed
                 .first()
                 .map_or_else(|| left.last().map_or(0.0, |w| w.end), |w| w.start);
-            let end = changed
+            let mut end = changed
                 .last()
                 .map(|w| w.end)
                 .or_else(|| right.first().map(|w| w.start))
                 .unwrap_or(start)
                 .max(start);
             let mut times = left.to_vec();
-            let at = |i: usize| start + (end - start) * i as f64 / typed.max(1) as f64;
+            let count = new[head..typed_end]
+                .iter()
+                .filter(|c| !c.is_whitespace())
+                .count();
+            let mut shift_right = false;
+            if start == end && count > 0 {
+                if let Some(last) = times.last_mut().filter(|w| w.start < start) {
+                    last.end = last.start + (start - last.start) / (count + 1) as f64;
+                    start = last.end;
+                } else if let Some(next) = right.first().filter(|w| w.end > end) {
+                    end = next.end - (next.end - end) / (count + 1) as f64;
+                    shift_right = true;
+                }
+            }
+            let at = |i: usize| start + (end - start) * i as f64 / count.max(1) as f64;
             for (i, ch) in new[head..typed_end].iter().enumerate() {
                 if !ch.is_whitespace() {
                     let from = (head + i) as u32;
                     times.push(model::TimedWord {
                         from,
                         to: from + 1,
-                        start: at(i),
-                        end: at(i + 1),
+                        start: at(times.len() - before),
+                        end: at(times.len() - before + 1),
                         keyword: false,
                     });
                 }
             }
-            times.extend(right.iter().map(|w| {
+            times.extend(right.iter().enumerate().map(|(i, w)| {
                 let from = (w.from as usize - cut_end + typed_end) as u32;
                 model::TimedWord {
                     from,
                     to: from + 1,
+                    start: if i == 0 && shift_right { end } else { w.start },
                     ..*w
                 }
             }));
@@ -917,6 +933,9 @@ mod tests {
         let all = placing::caption_targets(doc, &chosen, true).unwrap();
         assert_eq!(all, [chosen, short.to_string()]);
 
+        // Rotation shares the caption scope and writes a key at each
+        // cue's own content time if that cue is animated.
+        assert!(text_style_field(ClipField::Rotation));
         let mut picked = model::Motion::default();
         set_motion(&mut picked, ClipField::MotionIn, 0.0);
         set_motion(&mut picked, ClipField::MotionInSeconds, 0.8);
@@ -926,6 +945,16 @@ mod tests {
             let before = doc_view::item(doc, item).unwrap();
             let mut after = before.clone();
             apply_caption_motion(&mut after, ClipField::MotionInSeconds, &picked);
+            if item == long {
+                doc_view::set_key(
+                    &mut after.picture.rotation.keys,
+                    doc_view::tick(0.0),
+                    0.0,
+                    model::Ease::LINEAR,
+                );
+            }
+            let at = doc_view::content_at(&after, doc_view::tick(1.5));
+            set_field(&mut after, Kind::Text, ClipField::Rotation, 12.0, at, &[]);
             commands.extend(clip_edit_commands(item, before, &after, false));
         }
         let batch = Command::Batch { commands };
@@ -945,6 +974,16 @@ mod tests {
             assert_eq!(after.start, before.start);
             assert_eq!(after.len, before.len);
             assert_eq!(after.content, before.content);
+            assert_eq!(
+                shown(after, KeyProperty::Rotation, doc_view::tick(0.5)),
+                12.0
+            );
+            if id == long {
+                assert_eq!(
+                    shown(after, KeyProperty::Rotation, doc_view::tick(0.0)),
+                    0.0
+                );
+            }
             assert_eq!(
                 after.picture.motion.enter.as_ref().unwrap().len,
                 doc_view::len(duration)
@@ -999,6 +1038,35 @@ mod tests {
         assert_eq!(text.words[1].from, 1);
         assert_eq!(text.words[1].start, 3.0);
         assert!(text.words[1].keyword);
+    }
+
+    #[test]
+    fn insertions_without_a_gap_share_time_and_preserve_emphasis() {
+        for replacement in ["新甲乙", "甲新乙", "甲乙新", "甲新 字乙"] {
+            let mut title = titled("甲乙", &[]);
+            title.words = (0..2)
+                .map(|from| model::TimedWord {
+                    from,
+                    to: from + 1,
+                    start: f64::from(from) / 2.0,
+                    end: f64::from(from + 1) / 2.0,
+                    keyword: true,
+                })
+                .collect();
+            set_words(&mut title, replacement.into(), None);
+            assert_eq!(
+                title.words.len(),
+                replacement.replace(' ', "").chars().count()
+            );
+            assert!(
+                title
+                    .words
+                    .iter()
+                    .all(|w| w.start >= 0.0 && w.start < w.end && w.end <= 1.0)
+            );
+            assert!(title.words.windows(2).all(|w| w[0].end <= w[1].start));
+            assert_eq!(title.words.iter().filter(|w| w.keyword).count(), 2);
+        }
     }
 
     #[test]

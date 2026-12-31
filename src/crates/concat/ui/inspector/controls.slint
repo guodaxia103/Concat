@@ -485,11 +485,12 @@ export component Param inherits VerticalLayout {
     /// Ride the Rail — for the one setting a section is named after, not
     /// for a list of knobs.
     in property <bool> rail: false;
-    // Compact alternative for short, non-keyed labels. Leave the number
-    // field available when there is no room for a usable drag target.
+    // Keep at least 48px of track beside the 68px field and 12px gap.
+    // Wrap longer labels and keyed rows onto the existing two-line control.
     in property <bool> inline-rail;
     property <bool> fits-rail: root.inline-rail && !root.rail && !root.keyable
-        && root.width - 2 * Theme.pad >= Math.max(60px, caption.preferred-width + 8px) + 154px;
+        && root.width - 2 * Theme.pad >= Math.max(60px, caption.preferred-width + 8px) + 128px;
+    property <bool> stacked: root.rail || (root.inline-rail && !root.fits-rail);
     /// The value's unit, worn by the number field's trailing segment in
     /// place of the formatted readout: the number is then said once.
     in property <string> unit;
@@ -567,8 +568,8 @@ export component Param inherits VerticalLayout {
             vertical-alignment: center;
         }
 
-        if !root.rail: Rectangle { width: root.fits-rail ? 12px : 8px; }
-        if !root.rail: NumberField {
+        if !root.stacked: Rectangle { width: root.fits-rail ? 12px : 8px; }
+        if !root.stacked: NumberField {
             width: root.unit == "" ? 64px : root.fits-rail ? 68px : 84px;
             value <=> root.value;
             minimum: root.minimum;
@@ -619,7 +620,7 @@ export component Param inherits VerticalLayout {
         }
     }
 
-    if root.rail: HorizontalLayout {
+    if root.stacked: HorizontalLayout {
         spacing: 8px;
 
         Rail {

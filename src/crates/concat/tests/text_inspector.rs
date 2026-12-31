@@ -14,6 +14,8 @@ slint::slint! {
     #[edition = "1.19"]
     import { ClipField } from "../ui/timeline/model.slint";
     import { ConfigPane } from "../ui/workspace/config-pane.slint";
+    import { PaneHeader } from "../ui/workspace/pane.slint";
+    import { Theme } from "../ui/theme/theme.slint";
     import { Look } from "../ui/inspector/look-panel.slint";
     import { FontSearch } from "../ui/inspector/font-picker.slint";
     import { I18n } from "../ui/i18n.slint";
@@ -23,6 +25,7 @@ slint::slint! {
         callback size(float);
         in property <int> canvas-height: 1920;
         in property <string> content: "剪辑一条";
+        in property <bool> reference;
         ConfigPane {
             width: parent.width;
             height: parent.height;
@@ -32,6 +35,11 @@ slint::slint! {
             clip-set(field, value) => {
                 if (field == ClipField.font-size) { root.size(value); }
             }
+        }
+        if root.reference: PaneHeader {
+            background: Theme.panel;
+            title: I18n.t("common.text");
+            y: 0px;
         }
     }
 }
@@ -111,6 +119,20 @@ fn caption_inspector_switches_pages_and_applies_a_font_without_changing_the_word
         }
         draw();
     };
+    // Compare the title area with Preview's header using the same label.
+    // Exclude the rounded corners and the pane switcher.
+    let inspector = draw();
+    ui.set_reference(true);
+    let reference = draw();
+    for row in 8..44 {
+        let title = (294 * row + 10)..(294 * row + 100);
+        assert_eq!(
+            inspector[title.clone()],
+            reference[title],
+            "title row {row}"
+        );
+    }
+    ui.set_reference(false);
     draw();
     assert!(
         !opened.get(),
@@ -184,4 +206,13 @@ fn caption_inspector_switches_pages_and_applies_a_font_without_changing_the_word
     assert_eq!(scope.get(), Some(false), "motion also supports lane scope");
     click(90., 71.);
     assert_eq!(ui.get_content(), "剪辑一条");
+    // The compact desktop inspector must keep a draggable rail, too.
+    window.set_size(PhysicalSize::new(246, 660));
+    clock.set(clock.get() + 1000);
+    draw();
+    click(84., 174.);
+    let low = pixels();
+    clock.set(clock.get() + 1000);
+    click(139., 174.);
+    assert!(pixels() > low, "compact rail did not move");
 }

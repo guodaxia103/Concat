@@ -500,28 +500,27 @@ pub(super) fn lane_look_after(
     ids: &[String],
     look: &model::CaptionLook,
 ) -> Option<model::CaptionLook> {
-    let captions: Vec<(String, &Item)> = doc_view::on_lane(echo, lane)
-        .filter(|(_, item)| echo.is_caption(item))
-        .map(|(id, item)| (id.to_string(), item))
+    let selected: HashSet<_> = ids
+        .iter()
+        .filter_map(|s| doc_view::parse::<model::ItemId>(s))
         .collect();
-    if !captions.iter().all(|(id, _)| ids.contains(id)) {
-        return None;
-    }
-    let (_, first) = captions.first()?;
+    let mut captions = doc_view::on_lane(echo, lane)
+        .filter(|(_, item)| echo.is_caption(item))
+        .peekable();
+    let (_, first) = *captions.peek()?;
     let style = doc_view::title(first)?;
     let worn = model::CaptionLook::of(style, look.offset_y);
-    let alike = captions.iter().all(|(_, caption)| {
-        doc_view::title(caption)
-            .is_some_and(|title| model::CaptionLook::of(title, look.offset_y) == worn)
-    });
-    if !alike {
-        return None;
-    }
     let height = &first.picture.offset_y;
-    let together = captions.iter().all(|(_, caption)| {
+    let mut together = true;
+    for (id, caption) in captions {
+        if !selected.contains(&id)
+            || model::CaptionLook::of(doc_view::title(caption)?, look.offset_y) != worn
+        {
+            return None;
+        }
         let own = &caption.picture.offset_y;
-        own.keys.is_empty() && own.value == height.value
-    });
+        together &= own.keys.is_empty() && own.value == height.value;
+    }
     let next = model::CaptionLook::of(
         style,
         if together {

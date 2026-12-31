@@ -37,6 +37,8 @@ export component Pane inherits Rectangle {
 // PanelHeader uses.
 export component PaneHeader inherits Rectangle {
     in property <string> title;
+    // A tab strip replaces the title and fills the space before the actions.
+    in property <bool> tabbed: false;
 
     // 52px, which is the library pane's tab strip — the tallest of the three
     // top bars, because that one has a row of chips in it and the other two
@@ -55,11 +57,11 @@ export component PaneHeader inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: Theme.pad;
+        padding-left: root.tabbed ? 8px : Theme.pad;
         padding-right: 8px;
         spacing: 8px;
 
-        Text {
+        if !root.tabbed: Text {
             text: root.title;
             color: Theme.fg;
             font-size: Theme.fs-lg;
@@ -67,10 +69,10 @@ export component PaneHeader inherits Rectangle {
             vertical-alignment: center;
         }
 
-        Rectangle { horizontal-stretch: 1; }
+        if !root.tabbed: Rectangle { horizontal-stretch: 1; }
 
         HorizontalLayout {
-            spacing: 2px;
+            spacing: root.tabbed ? 8px : 2px;
             @children
         }
     }
@@ -105,7 +107,7 @@ export component PaneScroll inherits Rectangle {
 
     /// A click on none of the controls: the pane itself, or a name on it.
     callback clicked();
-    property <length> at: Math.max(-root.overflow, Math.min(0px, root.offset));
+    out property <length> at: Math.max(-root.overflow, Math.min(0px, root.offset));
     changed overflow => { root.offset = root.at; }
 
     clip: true;
