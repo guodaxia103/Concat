@@ -89,7 +89,7 @@ pub fn is_draft(path: &Path) -> bool {
 }
 
 fn snapshot(path: &Path) -> Result<(Vec<u8>, String), String> {
-    const LIMIT: u64 = 64 * 1024 * 1024;
+    const LIMIT: u64 = kaipai::MAX_DRAFT_BYTES as u64;
     let mut bytes = Vec::new();
     let mut file = fs::File::open(path).map_err(io)?;
     let before = file.metadata().map_err(io)?;
@@ -279,28 +279,23 @@ pub fn prepare(folder: &Path) -> Result<Prepared, String> {
     let root: Value =
         serde_json::from_slice(&bytes).map_err(|e| format!("Invalid KaiPai draft: {e}"))?;
     let mut files = Vec::new();
-    let mut rejected = false;
-    let mut plan = kaipai::plan_with_resources(
+    let mut plan = kaipai::plan_checked(
         &root,
         |s| {
             if !local(s) {
-                rejected = true;
-                return None;
+                return Err("Unsupported or non-local KaiPai media path".into());
             }
             let media = Path::new(s)
                 .is_file()
                 .then(|| crate::media::probe(s).ok())
                 .flatten();
             files.push(json!({"name":Path::new(s).file_name().and_then(|n|n.to_str()),"online":media.is_some()}));
-            media.map(|m| m.to_new_media())
+            Ok(media.map(|m| m.to_new_media()))
         },
         fonts::resolve,
         visuals::resolve,
         &mut resources::Local::default(),
     )?;
-    if rejected {
-        return Err("Unsupported or non-local KaiPai media path".into());
-    }
     plan.report["files"] = json!(files);
     plan.report["sha256"] = json!(digest);
     plan.report["template"] = root["timeline"]["formulaModel"]["identifier"].clone();

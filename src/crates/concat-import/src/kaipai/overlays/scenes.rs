@@ -57,7 +57,7 @@ pub(super) fn read(
     doc: &mut Document<Model>,
     entries: &mut Vec<Placement>,
     audit: &mut Audit,
-    asset: &mut impl FnMut(u64, &str) -> Option<Media>,
+    asset: &mut impl FnMut(u64, &str) -> Result<Option<Media>, String>,
     local: &mut dyn Resources,
 ) -> Result<(), String> {
     let aspect = frame.width.get() as f64 / frame.height.get() as f64;
@@ -68,7 +68,7 @@ pub(super) fn read(
         {
             continue;
         }
-        let rec = audit.record(s, "scenes", "not-rendered");
+        let rec = audit.record(s, "scenes", "not-rendered")?;
         audit.records[rec]["material"] = s["sceneId"].clone();
         if s["clipEnabled"] == false {
             audit.records[rec]["status"] = json!("disabled");
@@ -76,6 +76,7 @@ pub(super) fn read(
         }
         if int(&s["sceneId"]) == Some(604049527) {
             let (start, end) = span(s)?;
+            audit.budget.item()?;
             let mut look = Look {
                 label: Some("底部压暗".into()),
                 ..Default::default()
@@ -117,6 +118,7 @@ pub(super) fn read(
             }
         };
         let (start, end) = span(s)?;
+        audit.budget.item()?;
         let (source_aspect, scale, dx, dy) = entries
             .iter()
             .find(|p| p.group == Group::Video && p.start <= start && start < p.end)
@@ -147,7 +149,7 @@ pub(super) fn read(
                 "ar/res/template/arp/h/h_00000.png"
             };
             if !cache.contains_key(path) {
-                let id = asset(604000528, path)
+                let id = asset(604000528, path)?
                     .filter(|m| m.kind == MediaKind::Image)
                     .map(|m| still(doc, m))
                     .transpose()?;
@@ -174,6 +176,7 @@ pub(super) fn read(
                 (start < p.start && p.start <= end && end - p.start <= half)
                     .then_some((p.start - start, half))
             }) {
+                audit.budget.keys(2)?;
                 look.picture.opacity.keys = vec![
                     Key::linear(Tick::new(ms((at - half).max(0))?), 1.),
                     Key::linear(Tick::new(ms(at)?), 0.),
@@ -205,6 +208,7 @@ pub(super) fn read(
             look.picture.opacity.value = opacity;
             let ramp = (end - start).min(450) / 3;
             if ramp > 0 {
+                audit.budget.keys(4)?;
                 look.picture.opacity.keys = vec![
                     Key::linear(Tick::ZERO, 0.),
                     Key::linear(Tick::new(ms(ramp)?), opacity),
@@ -220,6 +224,7 @@ pub(super) fn read(
             if !soft
                 && let Some(p) = matched
                 && let Content::Media(cut) = &p.content
+                && audit.online.contains(&cut.media)
                 && let Some(file) = doc.media.get(cut.media)
                 && file.kind == MediaKind::Video
                 && file.size.is_some()
@@ -240,6 +245,7 @@ pub(super) fn read(
                         if dt >= 0 && dt < end - start && x.is_finite() && y.is_finite() {
                             let at = Tick::new(ms(dt)?);
                             if mask.track.last().is_none_or(|k| k.0 < at) {
+                                audit.budget.keys(2)?;
                                 mask.track
                                     .push((at, x.clamp(0., 1.) - 0.5, y.clamp(0., 1.) - 0.5));
                             }

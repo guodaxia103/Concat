@@ -165,8 +165,17 @@ fn filter_mix_transition_falls_back_to_an_editable_hard_cut() {
     v["timeline"]["medias"][0]["transition"] =
         json!({"subCategoryIDString":"603000300","eatDuration":1000});
     let result = plan(&v, |_| None).unwrap();
-    assert!(result.document.items.iter().all(|(_, i)| i.cut_in.is_none()));
-    assert_eq!(result.report["objects"][0]["transition"]["fallback"], "hard-cut");
+    assert!(
+        result
+            .document
+            .items
+            .iter()
+            .all(|(_, i)| i.cut_in.is_none())
+    );
+    assert_eq!(
+        result.report["objects"][0]["transition"]["fallback"],
+        "hard-cut"
+    );
 }
 
 #[test]
@@ -459,21 +468,199 @@ fn split_zoom_and_non_overlapping_shake_preserve_cut_and_camera() {
     v["timeline"]["medias"][0]["transition"] =
         json!({"subCategoryIDString":"603093539","eatDuration":0});
     v["timeline"]["scenes"] = json!([{"sceneId":"604000562","startTime":6373,"endTime":8373}]);
-    let result = plan(&v, |_| None).unwrap();
+    let result = limited(&v, Budget::default()).unwrap();
     let cut = &result.report["objects"][0]["transition"];
     assert_eq!(
         (cut["outMs"].as_i64(), cut["inMs"].as_i64()),
         (Some(125), Some(167))
     );
-    for (_, i) in result.document.items.iter() {
-        let keys = &i.picture.scale.keys;
-        assert!(i.cut_in.is_none());
-        assert_eq!(i.effects.len(), 1);
-        let at_cut = if i.start == Tick::ZERO {
-            keys.last()
+    let encoded = concat_doc::file::write(&result.document);
+    let reopened = concat_doc::file::read(encoded.as_bytes()).unwrap().document;
+    assert_eq!(concat_doc::file::write(&reopened), encoded);
+    let mut keys = 0;
+    for (_, item) in reopened.items.iter() {
+        let start = item.start.get() / ms(1).unwrap();
+        let end = item.end().unwrap().get() / ms(1).unwrap();
+        assert_source_window(item, start, end);
+        keys += item.picture.scale.keys.len();
+        if end <= 7248 || start >= 7540 {
+            assert!(item.effects.is_empty());
+            continue;
+        }
+        assert!(matches!((start, end), (7248, 7373) | (7373, 7540)));
+        let blur = item.effects[0].known().unwrap();
+        assert_eq!(blur.package, "concat.gaussian-blur");
+        let radius = &blur.params["radius"].keys;
+        keys += radius.len();
+        assert!(radius.iter().all(|k| (1.0..=50.0).contains(&k.value)));
+        let at = if start == 7373 {
+            item.offset
         } else {
-            keys.first()
+            item.window_end().unwrap()
         };
-        assert_eq!(at_cut.unwrap().value, 1.125);
+        assert!(radius.iter().any(|k| k.at == at && k.value == 50.));
+        let scale = &item.picture.scale.keys;
+        assert!(scale.iter().any(|k| k.at == at && k.value == 1.125));
     }
+    assert_eq!(reopened.items.len(), 4);
+    let run = |items, keys| {
+        limited(
+            &v,
+            Budget {
+                items,
+                keys,
+                ..Default::default()
+            },
+        )
+    };
+    assert!(run(4, keys).is_ok());
+    assert!(run(3, keys).is_err());
+    assert!(run(4, keys - 1).is_err());
+}
+
+fn assert_source_window(item: &Item, start: i64, end: i64) {
+    let Content::Media(cut) = &item.content else {
+        panic!("expected media")
+    };
+    let at = |tick| cut.time.source_of(tick).unwrap().get();
+    assert_eq!(at(item.offset), ms(start).unwrap());
+    assert_eq!(at(item.window_end().unwrap()), ms(end).unwrap());
+}
+
+#[test]
+fn refused_and_offline_media_never_reach_the_tracker() {
+    struct NoTracking;
+    impl Resources for NoTracking {
+        fn track(&mut self, _: &Media, _: i64, _: i64) -> Vec<(i64, f64, f64)> {
+            panic!("unprobed media reached the tracker")
+        }
+    }
+    let mut v = fixture();
+    v["timeline"]["medias"][0]["resource"]["dimensions"] = json!({"width":1920,"height":1080});
+    v["timeline"]["scenes"] = json!([{"sceneId":604000627,"startTime":100,"endTime":300}]);
+    let run = |result: Result<Option<Media>, String>| {
+        plan_checked(
+            &v,
+            |_| result.clone(),
+            |_| None,
+            |_, _| None,
+            &mut NoTracking,
+        )
+    };
+    assert_eq!(run(Err("denied".into())).err().as_deref(), Some("denied"));
+    let offline = run(Ok(None)).unwrap();
+    let file = offline.document.media.iter().next().unwrap().1;
+    assert_eq!(file.path, "movie.mp4");
+    assert!(file.size.is_some());
+    assert_eq!(offline.report["objects"][2]["status"], "native-aperture");
+}
+
+fn limited(v: &Value, budget: Budget) -> Result<Plan, String> {
+    plan_with_budget(v, |_| Ok(None), |_| None, |_, _| None, &mut (), budget)
+}
+
+#[test]
+fn foreground_charges_each_intersection_and_report_before_expanding() {
+    let mut v = fixture();
+    let mut clip = v["timeline"]["medias"][0].clone();
+    clip["itemId"] = json!("copy");
+    clip["resource"]["dimensions"] = json!({"width":1920,"height":1080});
+    v["timeline"]["medias"] = json!([clip, clip, clip]);
+    let title = |start| {
+        json!({"type":1,"startTime":start,"endTime":start+50,
+        "isBehindHuman":true,"bubbleFormula":{"textPieceFormulas":[{"text":"test"}]}})
+    };
+    v["timeline"]["bubbles"] = json!([title(0), title(100), title(200), title(300)]);
+    // 3 videos + 4 titles + 12 clones, two report links each plus four text rows.
+    let run = |items, reports, copied_id_bytes| {
+        let budget = Budget {
+            items,
+            reports,
+            copied_id_bytes,
+            ..Default::default()
+        };
+        limited(&v, budget)
+    };
+    assert_eq!(run(19, 42, 48).unwrap().document.items.len(), 19);
+    assert!(run(18, 42, 48).is_err());
+    assert!(run(19, 41, 48).is_err());
+    assert!(run(19, 42, 47).is_err());
+}
+
+#[test]
+fn explicit_rates_and_offsets_are_checked_before_native_mapping() {
+    for (key, offset) in [
+        ("musics", "musicStartTime"),
+        ("medias", "mediaClipStartTimeMs"),
+    ] {
+        let mut v = fixture();
+        v["timeline"]["medias"] = json!([]);
+        v["timeline"][key] = json!([{"itemId":"test-source","startTime":0,"endTime":2000,
+            "resource":{"assetPath":"movie.mp4","durationMs":60000},
+            "musicFileName":"music.wav","originalDuration":60000, (offset):5000}]);
+        for (value, end) in [(0.0625, 5125), (0.5, 6000), (2., 9000), (16., 37000)] {
+            v["timeline"][key][0]["speed"] = json!({"value":value});
+            let p = plan(&v, |_| None).unwrap();
+            let item = p.document.items.iter().next().unwrap().1;
+            assert_source_window(item, 5000, end);
+        }
+        let invalid = |draft: &Value| {
+            let err = plan(draft, |_| None).err().unwrap();
+            assert!(err.contains("test-source"), "{err}");
+        };
+        for value in [-1., 0., 0.06249, 16.00001, 20.] {
+            v["timeline"][key][0]["speed"] = json!({"value":value});
+            invalid(&v);
+        }
+        for bad in [
+            json!({"value":"NaN"}),
+            json!({"value":null}),
+            json!({"curveSpeedValues":[1,"bad"]}),
+        ] {
+            v["timeline"][key][0]["speed"] = bad;
+            invalid(&v);
+        }
+        v["timeline"][key][0]["speed"] = json!({"value":"1"});
+        v["timeline"][key][0][offset] = json!("broken");
+        invalid(&v);
+    }
+}
+
+#[test]
+fn consecutive_shakes_keep_adjacent_pushes_sound_and_one_caption() {
+    let mut v = fixture();
+    let mut clips = Vec::new();
+    for (n, id) in [603000001, 603093539, 603093539, 603000001, 0]
+        .into_iter()
+        .enumerate()
+    {
+        clips.push(json!({"itemId":n,"startTime":1000*n,"endTime":1000*(n+1),
+            "resource":{"assetPath":"movie.mp4","durationMs":60000},
+            "mediaClipStartTimeMs":5000,"speed":{"value":2},"volume":{"originVolume":0.75},
+            "transition":{"subCategoryIDString":id,"eatDuration":100}}));
+    }
+    v["timeline"]["medias"] = Value::Array(clips);
+    v["timeline"]["bubbles"] = json!([{"type":9,"itemId":"caption","startTime":1800,"endTime":3200,
+        "bubbleFormula":{"textPieceFormulas":[{"text":"still one caption"}]}}]);
+    let p = plan(&v, |_| None).unwrap();
+    let objects = &p.report["objects"];
+    assert_eq!(objects[2]["items"].as_array().unwrap().len(), 3);
+    assert_eq!(objects[5]["source"], "caption");
+    assert_eq!(objects[5]["items"].as_array().unwrap().len(), 1);
+    let mut pushes = Vec::new();
+    for (_, i) in p.document.items.iter() {
+        if !matches!(i.content, Content::Media(_)) {
+            continue;
+        }
+        let at = i.start.get() / ms(1).unwrap();
+        if let Some(push) = &i.cut_in {
+            assert_eq!(push.effect.package, "concat.push");
+            pushes.push(at);
+        }
+        assert!(!i.sound.muted && i.sound.volume.value == 0.75);
+        let source = 5000 + 2 * (at % 1000);
+        assert_source_window(i, source, source + 2 * i.len.get() / ms(1).unwrap());
+    }
+    pushes.sort_unstable();
+    assert_eq!(pushes, [1000, 4000]);
 }

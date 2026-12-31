@@ -134,7 +134,7 @@ pub(super) fn read(
             _ => "title",
         };
         if !visible(b) {
-            audit.record(b, role, "disabled");
+            audit.record(b, role, "disabled")?;
             continue;
         }
         if kind == 4
@@ -144,7 +144,7 @@ pub(super) fn read(
                     .filter_map(Value::as_str)
                     .any(|id| children.contains(id)))
         {
-            audit.record(b, role, "parent-only");
+            audit.record(b, role, "parent-only")?;
             continue;
         }
         let parts: Vec<_> = pieces(b)?
@@ -158,13 +158,13 @@ pub(super) fn read(
             if kind == 2 {
                 continue;
             }
-            audit.record(b, role, "not-rendered");
+            audit.record(b, role, "not-rendered")?;
             audit.warn("Textless bubble not rendered");
             continue;
         }
         let (start, end) = span(b)?;
         let z = &b["bubbleFormula"];
-        let rec = audit.record(b, role, "editable-static");
+        let rec = audit.record(b, role, "editable-static")?;
         audit.records[rec]["material"] = b["materialID"].clone();
         audit.records[rec]["formula"] = b["subtitleFormula"]["formulaID"].clone();
         audit.records[rec]["behindHuman"] = json!(b["isBehindHuman"] == true);
@@ -178,9 +178,8 @@ pub(super) fn read(
             .unwrap_or_default();
         audit.records[rec]["packageLines"] = json!(lines.len());
         for (row, (idx, p)) in parts.iter().enumerate() {
-            if out.len() >= 100_000 {
-                return Err("Too many KaiPai pieces".into());
-            }
+            audit.budget.item()?;
+            audit.budget.report()?; // The piece's layout and motion summary.
             let text = p["text"].as_str().unwrap_or_default();
             let sf = &b["subtitleFormula"];
             let sentence = if sf["splitSentence"].is_object() {

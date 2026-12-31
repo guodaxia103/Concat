@@ -8,16 +8,14 @@ pub(super) fn read(
     doc: &mut Document<Model>,
     entries: &mut Vec<Placement>,
     audit: &mut Audit,
-    asset: &mut impl FnMut(u64, &str) -> Option<Media>,
+    asset: &mut impl FnMut(u64, &str) -> Result<Option<Media>, String>,
 ) -> Result<(), String> {
     let aspect = frame.width.get() as f64 / frame.height.get() as f64;
     let mut cache = BTreeMap::new();
     let mut layers = Vec::new();
     for p in entries.iter().filter(|p| p.group == Group::Video) {
         let Some(id) = p.look.canvas else { continue };
-        let source =
-            json!({"startTime":p.start,"endTime":p.end,"itemId":audit.records[p.record]["source"]});
-        let rec = audit.record(&source, "canvas", "not-rendered");
+        let rec = audit.derived(p.record, p.start, p.end, "canvas", "not-rendered")?;
         audit.records[rec]["material"] = json!(id);
         if let std::collections::btree_map::Entry::Vacant(slot) = cache.entry(id) {
             if doc.media.len() >= 4096 {
@@ -27,15 +25,20 @@ pub(super) fn read(
             if aspect < 1. {
                 paths.swap(0, 1);
             }
-            let media = paths.iter().find_map(|path| {
-                asset(id, path).filter(|m| m.kind == MediaKind::Image && m.size.is_some())
-            });
+            let mut media = None;
+            for path in paths {
+                media = asset(id, path)?.filter(|m| m.kind == MediaKind::Image && m.size.is_some());
+                if media.is_some() {
+                    break;
+                }
+            }
             slot.insert(media.map(|m| still(doc, m)).transpose()?);
         }
         let Some(media) = cache[&id] else {
             audit.warn("Missing local canvas texture");
             continue;
         };
+        audit.budget.item()?;
         let size = doc
             .media
             .get(media)
@@ -77,7 +80,7 @@ pub(super) fn motion(
             continue;
         }
         let (a, b) = span(s)?;
-        let rec = audit.record(s, "scenes", "not-rendered");
+        let rec = audit.record(s, "scenes", "not-rendered")?;
         audit.records[rec]["material"] = s["sceneId"].clone();
         audit.records[rec]["effectID"] = s["effectID"].clone();
         audit.records[rec]["actionRange"] = s["actionRange"].clone();
@@ -87,27 +90,31 @@ pub(super) fn motion(
         return Ok(());
     }
     moves.sort_unstable();
-    let mut count = 0;
-    for p in entries
+    let mut videos: Vec<_> = entries
         .iter_mut()
         .filter(|p| matches!(p.group, Group::Video | Group::Foreground))
-    {
+        .collect();
+    videos.sort_by_key(|p| p.start);
+    let mut live = Vec::new();
+    let mut next = 0;
+    for p in videos {
+        // Advance only to the start. A later video can end earlier than this
+        // one, so scan the remaining prefix up to this video's end separately.
+        while next < moves.len() && moves[next].0 <= p.start {
+            live.push(moves[next]);
+            next += 1;
+        }
+        live.retain(|m| m.1 > p.start);
         let pic = &mut p.look.picture;
         let mut scale = BTreeMap::new();
         let mut offset = BTreeMap::new();
-        for &(a, b, rec, package) in &moves {
+        for &(a, b, rec, package) in live
+            .iter()
+            .chain(moves[next..].iter().take_while(|m| m.0 < p.end))
+        {
+            Budget::take(&mut audit.budget.camera_windows, 1, "camera windows")?;
             let small = package == Some(604083079);
             let zoom = package == Some(604000562);
-            if a >= p.end {
-                break;
-            }
-            if b <= p.start {
-                continue;
-            }
-            count += 1;
-            if count > 100000 {
-                return Err("Too many camera windows".into());
-            }
             let start = a.max(p.start);
             let end = b.min(p.end);
             let len = b - a;
@@ -148,6 +155,9 @@ pub(super) fn motion(
                     shrink(phase)
                 };
                 let at = ms(time - p.start)?;
+                let added = usize::from(!scale.contains_key(&at))
+                    + usize::from(small && !offset.contains_key(&at));
+                audit.budget.keys(added)?;
                 scale.insert(
                     at,
                     pic.scale.value
@@ -165,6 +175,7 @@ pub(super) fn motion(
                 }
             }
             if p.group == Group::Video {
+                audit.budget.report()?;
                 let r = &mut audit.records[rec];
                 r["status"] = json!(if small {
                     "picture-window"

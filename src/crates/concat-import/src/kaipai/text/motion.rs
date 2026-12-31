@@ -5,11 +5,17 @@
 use super::*;
 use concat_doc::model::{Animated, Ease, Key, Picture, WordLooks, WordMotion, WordMotionKind};
 
-fn key(channel: &mut Animated<f64>, time: i64, value: f64) -> Result<(), String> {
+fn key(
+    budget: &mut Budget,
+    channel: &mut Animated<f64>,
+    time: i64,
+    value: f64,
+) -> Result<(), String> {
     let at = Tick::new(ms(time)?);
     if channel.keys.last().is_some_and(|k| k.at >= at) {
         return Ok(());
     }
+    budget.keys(1)?;
     channel.keys.push(Key {
         at,
         value,
@@ -23,9 +29,14 @@ fn key(channel: &mut Animated<f64>, time: i64, value: f64) -> Result<(), String>
     Ok(())
 }
 
-fn enter(channel: &mut Animated<f64>, duration: i64, from: f64) -> Result<(), String> {
-    key(channel, 0, from)?;
-    key(channel, duration, channel.value)
+fn enter(
+    budget: &mut Budget,
+    channel: &mut Animated<f64>,
+    duration: i64,
+    from: f64,
+) -> Result<(), String> {
+    key(budget, channel, 0, from)?;
+    key(budget, channel, duration, channel.value)
 }
 
 fn stage<'a>(b: &'a Value, p: &'a Value, name: &str) -> Option<(&'a Value, i64)> {
@@ -100,17 +111,17 @@ pub(super) fn apply(
             let effect = match id {
                 610000016 | 610006519 | 610016503 | 610045832 => {
                     let start = pic.offset_y.value + 0.046;
-                    enter(&mut pic.offset_y, d, start)?;
-                    enter(&mut pic.opacity, d, 0.)?;
+                    enter(&mut audit.budget, &mut pic.offset_y, d, start)?;
+                    enter(&mut audit.budget, &mut pic.opacity, d, 0.)?;
                     if id == 610045832 {
-                        enter(&mut pic.scale, d, 0.8)?;
+                        enter(&mut audit.budget, &mut pic.scale, d, 0.8)?;
                     }
                     "rise-approx"
                 }
                 610000001 | 610000004 | 610090873 => {
                     let s = if id == 610000004 { 1.65 } else { 0.72 };
-                    enter(&mut pic.scale, d, s)?;
-                    enter(&mut pic.opacity, d, 0.)?;
+                    enter(&mut audit.budget, &mut pic.scale, d, s)?;
+                    enter(&mut audit.budget, &mut pic.opacity, d, 0.)?;
                     "zoom"
                 }
                 610056465 | 610000017 | 610065522 => {
@@ -122,26 +133,26 @@ pub(super) fn apply(
                         (3 * d / 4, -0.002),
                         (d, 0.),
                     ] {
-                        key(&mut pic.offset_y, at, y + v)?;
+                        key(&mut audit.budget, &mut pic.offset_y, at, y + v)?;
                     }
                     "shake"
                 }
                 610076118 => {
                     let x = pic.offset_x.value;
-                    enter(&mut pic.offset_x, d, x + 0.052)?;
-                    enter(&mut pic.opacity, d, 0.)?;
+                    enter(&mut audit.budget, &mut pic.offset_x, d, x + 0.052)?;
+                    enter(&mut audit.budget, &mut pic.opacity, d, 0.)?;
                     "slide-left"
                 }
                 610064519 => {
-                    key(&mut pic.scale, 0, 0.52)?;
-                    key(&mut pic.scale, d * 2 / 3, 1.09)?;
-                    key(&mut pic.scale, d, 1.)?;
-                    enter(&mut pic.opacity, (d / 3).max(1), 0.)?;
+                    key(&mut audit.budget, &mut pic.scale, 0, 0.52)?;
+                    key(&mut audit.budget, &mut pic.scale, d * 2 / 3, 1.09)?;
+                    key(&mut audit.budget, &mut pic.scale, d, 1.)?;
+                    enter(&mut audit.budget, &mut pic.opacity, (d / 3).max(1), 0.)?;
                     "pop"
                 }
                 610053550 => {
-                    enter(&mut pic.scale, d, 0.66)?;
-                    enter(&mut pic.opacity, d, 0.)?;
+                    enter(&mut audit.budget, &mut pic.scale, d, 0.66)?;
+                    enter(&mut audit.budget, &mut pic.opacity, d, 0.)?;
                     "fold-approx"
                 }
                 610000022 | 610043523 | 610000010 | 610041387 | 610017353 | 610059016
@@ -159,15 +170,15 @@ pub(super) fn apply(
                     // truth for the following words.
                     if id == 610000010 || id == 610059016 {
                         let settle = d.min(220).max(1);
-                        enter(&mut pic.opacity, settle, 0.)?;
+                        enter(&mut audit.budget, &mut pic.opacity, settle, 0.)?;
                     }
                     if id == 610000010 {
                         split_glyph_words(title);
                     }
                     animated_words(title, kind, d, id != 610017353);
                     if id == 610059016 {
-                        key(&mut pic.scale, 0, 0.985)?;
-                        key(&mut pic.scale, d.min(260), 1.0)?;
+                        key(&mut audit.budget, &mut pic.scale, 0, 0.985)?;
+                        key(&mut audit.budget, &mut pic.scale, d.min(260), 1.0)?;
                         "particle-spoken-words"
                     } else if id == 610000010 {
                         "typewriter-spoken-words"
@@ -177,7 +188,7 @@ pub(super) fn apply(
                 }
                 610000003 | 610000024 | 610000022 | 610043523 | 610000010 | 610041387
                 | 610017353 => {
-                    enter(&mut pic.opacity, d, 0.)?;
+                    enter(&mut audit.budget, &mut pic.opacity, d, 0.)?;
                     "fade"
                 }
                 _ => {
@@ -197,6 +208,7 @@ pub(super) fn apply(
                     .color = Some(c);
             }
             if effect != "unsupported" {
+                audit.budget.report()?;
                 stages.push(json!({"stage":"in","id":id,"durationMs":d,"effect":effect}));
             }
         } else {
@@ -207,8 +219,9 @@ pub(super) fn apply(
         let d = int(&a["duration"]).unwrap_or(0).min(len - opening);
         if d > 0 && matches!(id, 610112496 | 610000003 | 610000024) {
             let opacity = pic.opacity.value;
-            key(&mut pic.opacity, len - d, opacity)?;
-            key(&mut pic.opacity, len, 0.)?;
+            key(&mut audit.budget, &mut pic.opacity, len - d, opacity)?;
+            key(&mut audit.budget, &mut pic.opacity, len, 0.)?;
+            audit.budget.report()?;
             stages.push(json!({"stage":"out","id":id,"durationMs":d,"effect":"fade"}));
         } else {
             audit.warn("Unmapped or overlapping caption ending animation");

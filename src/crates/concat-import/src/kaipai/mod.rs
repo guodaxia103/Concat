@@ -18,6 +18,10 @@ use concat_doc::{Document, Origin, Rate, Tick, TickDur, TickLen};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Maximum draft snapshot size. Repeated source IDs in generated records
+/// may copy at most one additional snapshot's worth of string data.
+pub const MAX_DRAFT_BYTES: usize = 64 * 1024 * 1024;
+
 /// A checked, independent project. No file has been written yet.
 pub struct Plan {
     /// Suggested project name, before collision handling.
@@ -62,16 +66,82 @@ fn span(v: &Value) -> Result<(i64, i64), String> {
     Ok((a, b))
 }
 
+// Shared by all input arrays and generated layers, including report children.
+struct Budget {
+    items: usize,
+    reports: usize,
+    keys: usize,
+    camera_windows: usize,
+    copied_id_bytes: usize,
+}
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            items: 100_000,
+            reports: 400_000,
+            keys: 1_000_000,
+            camera_windows: 100_000,
+            copied_id_bytes: MAX_DRAFT_BYTES,
+        }
+    }
+}
+impl Budget {
+    fn take(left: &mut usize, n: usize, what: &str) -> Result<(), String> {
+        *left = left
+            .checked_sub(n)
+            .ok_or_else(|| format!("Too many KaiPai {what}"))?;
+        Ok(())
+    }
+    fn report(&mut self) -> Result<(), String> {
+        Self::take(&mut self.reports, 1, "report entries")
+    }
+    fn item(&mut self) -> Result<(), String> {
+        Self::take(&mut self.items, 1, "items")?;
+        self.report() // Reserve the item link written by populate.
+    }
+    fn keys(&mut self, n: usize) -> Result<(), String> {
+        Self::take(&mut self.keys, n, "keyframes")
+    }
+}
+
 #[derive(Default)]
 struct Audit {
     warnings: BTreeSet<String>,
     records: Vec<Value>,
+    online: BTreeSet<MediaId>,
+    budget: Budget,
 }
 impl Audit {
     fn warn(&mut self, message: &str) {
         self.warnings.insert(message.to_owned());
     }
-    fn record(&mut self, v: &Value, kind: &str, action: &str) -> usize {
+    fn derived(
+        &mut self,
+        parent: usize,
+        start: i64,
+        end: i64,
+        kind: &str,
+        status: &str,
+    ) -> Result<usize, String> {
+        self.budget.report()?;
+        let source = &self.records[parent]["source"];
+        match source {
+            Value::Null | Value::Number(_) => {}
+            Value::String(id) => Budget::take(
+                &mut self.budget.copied_id_bytes,
+                id.len(),
+                "copied ID bytes",
+            )?,
+            _ => return Err("Invalid KaiPai itemId".into()),
+        }
+        let index = self.records.len();
+        self.records.push(json!({
+            "kind":kind, "source":source, "startMs":start, "endMs":end, "status":status, "items":[]
+        }));
+        Ok(index)
+    }
+    fn record(&mut self, v: &Value, kind: &str, action: &str) -> Result<usize, String> {
+        self.budget.report()?;
         let index = self.records.len();
         let mut record = json!({
             "kind":kind,
@@ -97,7 +167,7 @@ impl Audit {
             }
         }
         self.records.push(record);
-        index
+        Ok(index)
     }
 }
 
@@ -142,6 +212,9 @@ struct Look {
     aperture: Option<overlays::Aperture>,
     canvas: Option<u64>,
     blur: bool,
+    // Content time survives a native split at a shake window boundary.
+    offset_ms: i64,
+    shake_window: (i64, i64),
     shake: Option<concat_doc::model::Param>,
     label: Option<String>,
 }
@@ -179,7 +252,7 @@ fn populate(
             ends.push(0);
         }
         ends[slot] = p.end;
-        planned.push((slot, p));
+        overlays::split_shake(slot, p, &mut planned, &mut audit.budget)?;
     }
     let existing = doc.lanes.index().of(seq).count();
     for _ in existing..ends.len() {
@@ -208,6 +281,7 @@ fn populate(
         let start = Tick::new(ms(p.start)?);
         let len = TickLen::new(ms(p.end - p.start)?).ok_or("Empty item")?;
         let mut item = Item::new(lanes[slot], start, len, p.content);
+        item.offset = Tick::new(ms(p.look.offset_ms)?);
         item.name = match &item.content {
             Content::Media(c) => doc.media.get(c.media).ok_or("Unknown media")?.name.clone(),
             Content::Title(t) => t.content.lines().next().unwrap_or_default().to_string(),
@@ -368,9 +442,32 @@ impl Resources for () {}
 pub fn plan_with_resources(
     root: &Value,
     mut probe: impl FnMut(&str) -> Option<Media>,
+    font: impl FnMut(&str) -> Option<(String, String)>,
+    asset: impl FnMut(u64, &str) -> Option<String>,
+    local: &mut dyn Resources,
+) -> Result<Plan, String> {
+    plan_checked(root, |path| Ok(probe(path)), font, asset, local)
+}
+
+/// Convert a draft with a fallible resolver. Refused paths abort immediately.
+/// Only successfully probed videos can reach the optional tracker.
+pub fn plan_checked(
+    root: &Value,
+    probe: impl FnMut(&str) -> Result<Option<Media>, String>,
+    font: impl FnMut(&str) -> Option<(String, String)>,
+    asset: impl FnMut(u64, &str) -> Option<String>,
+    local: &mut dyn Resources,
+) -> Result<Plan, String> {
+    plan_with_budget(root, probe, font, asset, local, Budget::default())
+}
+
+fn plan_with_budget(
+    root: &Value,
+    mut probe: impl FnMut(&str) -> Result<Option<Media>, String>,
     mut font: impl FnMut(&str) -> Option<(String, String)>,
     mut asset: impl FnMut(u64, &str) -> Option<String>,
     local: &mut dyn Resources,
+    budget: Budget,
 ) -> Result<Plan, String> {
     let DraftV2 {
         timeline: t,
@@ -378,7 +475,10 @@ pub fn plan_with_resources(
         name,
         mut frame,
     } = DraftV2::read(root)?;
-    let mut audit = Audit::default();
+    let mut audit = Audit {
+        budget,
+        ..Default::default()
+    };
     let mut doc = Document::<Model>::new();
     let seq: SequenceId = command(&mut doc, Command::AddTimeline)?
         .and_then(|id| id.typed())
@@ -409,7 +509,10 @@ pub fn plan_with_resources(
         &mut doc,
         &mut entries,
         &mut audit,
-        &mut |id, path| probe(&asset(id, path)?),
+        &mut |id, path| match asset(id, path) {
+            Some(file) => probe(&file),
+            None => Ok(None),
+        },
         local,
     )?;
     for key in [
@@ -420,7 +523,7 @@ pub fn plan_with_resources(
         "replaceMusics",
     ] {
         for v in list(t, key)? {
-            let id = audit.record(v, key, "not-rendered");
+            let id = audit.record(v, key, "not-rendered")?;
             audit.records[id]["material"] = json!(v.get("sceneId").or(v.get("materialID")));
             audit.warn(&format!("Not rendered: {key}"));
         }

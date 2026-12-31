@@ -11,7 +11,7 @@ struct Bin<F> {
     library: BTreeMap<String, MediaId>,
 }
 
-impl<F: FnMut(&str) -> Option<Media>> Bin<F> {
+impl<F: FnMut(&str) -> Result<Option<Media>, String>> Bin<F> {
     fn register(
         &mut self,
         doc: &mut Document<Model>,
@@ -31,7 +31,9 @@ impl<F: FnMut(&str) -> Option<Media>> Bin<F> {
             return Err("Too many media references".into());
         }
         let name = key.rsplit('/').next().unwrap_or_default().to_string();
-        let media = if let Some(media) = (self.probe)(path) {
+        let resolved = (self.probe)(path)?;
+        let online = resolved.is_some();
+        let media = if let Some(media) = resolved {
             media
         } else {
             audit.warn(&format!("Offline media: {name}"));
@@ -57,23 +59,62 @@ impl<F: FnMut(&str) -> Option<Media>> Bin<F> {
         let id = command(doc, Command::AddMedia { media })?
             .and_then(|id| id.typed())
             .ok_or("No media ID")?;
+        if online {
+            audit.online.insert(id);
+        }
         self.paths.insert(key, id);
         Ok(id)
     }
 }
 
+fn invalid(v: &Value, field: &str) -> String {
+    format!(
+        "Invalid {field} for KaiPai item {} at {} ms",
+        v["itemId"], v["startTime"]
+    )
+}
+
+fn offset(v: &Value, parent: &Value, key: &str) -> Result<i64, String> {
+    let Some(value) = parent.get(key) else {
+        return Ok(0);
+    };
+    int(value)
+        .filter(|n| ms(*n).is_ok())
+        .ok_or_else(|| invalid(v, key))
+}
+
 fn speed(v: &Value) -> Result<Speed, String> {
-    let s = &v["speed"];
-    let x = num(&s["value"], 1.);
-    if v["edit"]["isReversed"] == true
-        || v["isFreezeFrame"] == true
-        || list(s, "curveSpeedValues")?
-            .iter()
-            .any(|k| (num(k, 1.) - 1.).abs() > 1e-6)
-    {
-        return Err("Retimed curves, freeze or reverse require source-time calibration".into());
+    use concat_doc::model::{FASTEST, SLOWEST};
+    if v["edit"]["isReversed"] == true || v["isFreezeFrame"] == true {
+        return Err(invalid(v, "reverse or freeze"));
     }
-    commands::speed_from_decimal(x).ok_or_else(|| "Unsupported playback speed".into())
+    let Some(s) = v.get("speed") else {
+        return Ok(Speed::NORMAL);
+    };
+    if !s.is_object() {
+        return Err(invalid(v, "speed"));
+    }
+    if let Some(curve) = s.get("curveSpeedValues") {
+        let points = curve
+            .as_array()
+            .filter(|p| p.len() <= 100_000)
+            .ok_or_else(|| invalid(v, "speed.curveSpeedValues"))?;
+        for (i, k) in points.iter().enumerate() {
+            if num(k, f64::NAN) != 1.0 {
+                return Err(invalid(v, &format!("speed.curveSpeedValues[{i}]")));
+            }
+        }
+    }
+    let Some(value) = s.get("value") else {
+        return Ok(Speed::NORMAL);
+    };
+    // The editor's command intentionally clamps manual input. Reject unsupported
+    // draft values before passing them to the same native rational conversion.
+    let x = num(value, f64::NAN);
+    if !(SLOWEST.display()..=FASTEST.display()).contains(&x) {
+        return Err(invalid(v, "speed.value"));
+    }
+    commands::speed_from_decimal(x).ok_or_else(|| invalid(v, "speed.value"))
 }
 
 fn cut(media: MediaId, source: i64, speed: Speed) -> Result<Content, String> {
@@ -126,7 +167,7 @@ pub(super) fn read(
     materials: &[Value],
     doc: &mut Document<Model>,
     frame: &mut Frame,
-    probe: impl FnMut(&str) -> Option<Media>,
+    probe: impl FnMut(&str) -> Result<Option<Media>, String>,
     entries: &mut Vec<Placement>,
     audit: &mut Audit,
 ) -> Result<(), String> {
@@ -163,7 +204,7 @@ pub(super) fn read(
     let mut fps = None;
     for c in clips {
         if c["clipEnabled"] == false || c["isTimelineGap"] == true {
-            audit.record(c, "video", "disabled-or-gap");
+            audit.record(c, "video", "disabled-or-gap")?;
             continue;
         }
         let (start, end) = span(c)?;
@@ -182,15 +223,17 @@ pub(super) fn read(
         };
         let file = doc.media.get(media).ok_or("Missing media")?;
         fps = fps.or(file.rate);
-        let selected = int(&resource["selectedTimeRange"]["startMs"]).unwrap_or(0);
-        let clip_in = int(&c["mediaClipStartTimeMs"]).unwrap_or(0);
-        let inset = int(&c["startTimeInsetMs"]).unwrap_or(0);
-        if inset != 0
-            || (selected != 0 && clip_in != 0 && selected != clip_in)
-            || selected < 0
-            || clip_in < 0
+        if resource
+            .get("selectedTimeRange")
+            .is_some_and(|range| !range.is_object())
         {
-            return Err(format!("Conflicting source offsets at {start} ms"));
+            return Err(invalid(c, "selectedTimeRange"));
+        }
+        let selected = offset(c, &resource["selectedTimeRange"], "startMs")?;
+        let clip_in = offset(c, c, "mediaClipStartTimeMs")?;
+        let inset = offset(c, c, "startTimeInsetMs")?;
+        if inset != 0 || (selected != 0 && clip_in != 0 && selected != clip_in) {
+            return Err(invalid(c, "conflicting source offsets"));
         }
         let source = if continuous {
             start
@@ -205,6 +248,7 @@ pub(super) fn read(
         {
             audit.warn("Zero source offset after a cut. Check for a repeated take.");
         }
+        audit.budget.item()?;
         let edit = &c["edit"];
         let mut look = Look::default();
         let p = &mut look.picture;
@@ -242,7 +286,7 @@ pub(super) fn read(
         }
         look.sound.volume.value = num(&c["volume"]["originVolume"], 1.).max(0.);
         look.sound.muted = c["isSplitAudio"] == true || c["volume"]["isMute"] == true;
-        let rec = audit.record(c, "video", "native");
+        let rec = audit.record(c, "video", "native")?;
         audit.records[rec]["media"] = json!(media.to_string());
         audit.records[rec]["sourceInMs"] = json!(source);
         audit.records[rec]["inferred"] = json!(continuous && start > 0);
@@ -275,7 +319,7 @@ pub(super) fn read(
     frame.rate = fps.unwrap_or(Rate::FPS_30);
     for c in list(t, "musics")? {
         if c["clipEnabled"] == false {
-            audit.record(c, "audio", "disabled");
+            audit.record(c, "audio", "disabled")?;
             continue;
         }
         let (start, mut end) = span(c)?;
@@ -285,10 +329,10 @@ pub(super) fn read(
             .or_else(|| c["originalFileName"].as_str())
             .ok_or("Unlinked audio")?;
         let media = bin.register(doc, path, MediaKind::Audio, c, audit)?;
-        let rec = audit.record(c, "audio", "native");
+        let rec = audit.record(c, "audio", "native")?;
         audit.records[rec]["media"] = json!(media.to_string());
         let mut at = start;
-        let mut source = int(&c["musicStartTime"]).unwrap_or(0);
+        let mut source = offset(c, c, "musicStartTime")?;
         let looping = c["isLoop"] == true;
         let mut period = int(&c["originalDuration"]);
         if looping && let Some(length) = doc.media.get(media).and_then(|m| m.length) {
@@ -321,12 +365,10 @@ pub(super) fn read(
             }
         }
         if looping && rate != Speed::NORMAL {
-            return Err("Variable speed loop is unsupported".into());
+            return Err(invalid(c, "loop speed"));
         }
         while at < end {
-            if entries.len() >= 100_000 {
-                return Err("Too many audio repetitions".into());
-            }
+            audit.budget.item()?;
             let length = if looping {
                 let available = period
                     .and_then(|n| n.checked_sub(source))

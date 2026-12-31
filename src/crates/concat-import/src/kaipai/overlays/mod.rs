@@ -8,6 +8,7 @@ mod canvas;
 mod scenes;
 mod shake;
 pub(super) use scenes::Aperture;
+pub(super) use shake::split_shake;
 
 pub(super) fn read(
     t: &Value,
@@ -15,7 +16,7 @@ pub(super) fn read(
     doc: &mut Document<Model>,
     entries: &mut Vec<Placement>,
     audit: &mut Audit,
-    asset: &mut impl FnMut(u64, &str) -> Option<Media>,
+    asset: &mut impl FnMut(u64, &str) -> Result<Option<Media>, String>,
     local: &mut dyn Resources,
 ) -> Result<(), String> {
     transitions(entries, audit)?;
@@ -96,29 +97,39 @@ fn foreground(
             windows.push((a, b))
         }
     }
+    let mut videos: Vec<_> = entries
+        .iter()
+        .filter_map(|p| {
+            if p.group != Group::Video {
+                return None;
+            }
+            let Content::Media(cut) = &p.content else {
+                return None;
+            };
+            let file = doc.media.get(cut.media)?;
+            let TimeMap::Linear { src_in, speed } = cut.time else {
+                return None;
+            };
+            (file.kind == MediaKind::Video && file.size.is_some() && speed == Speed::NORMAL)
+                .then_some((p, cut, src_in))
+        })
+        .collect();
+    videos.sort_by_key(|(p, _, _)| p.start);
+    let mut videos = videos.into_iter().peekable();
+    let mut live = Vec::new();
     let mut clones = Vec::new();
+    // Windows are disjoint. Each source enters and leaves once. All other
+    // visits correspond to actual clones charged to the plan.
     for (from, to) in windows {
         let mut covered = 0;
-        for p in entries
-            .iter()
-            .filter(|p| p.group == Group::Video && p.start < to && from < p.end)
-        {
-            let Content::Media(cut) = &p.content else {
-                continue;
-            };
-            let Some(file) = doc.media.get(cut.media) else {
-                continue;
-            };
-            if file.kind != MediaKind::Video || file.size.is_none() {
-                continue;
-            }
-            let TimeMap::Linear { src_in, speed } = cut.time else {
-                continue;
-            };
-            if speed != Speed::NORMAL {
-                continue;
-            }
+        while videos.peek().is_some_and(|(p, _, _)| p.start < to) {
+            live.push(videos.next().unwrap());
+        }
+        live.retain(|(p, _, _)| p.end > from);
+        for &(p, cut, src_in) in &live {
+            audit.budget.item()?;
             let (start, end) = (p.start.max(from), p.end.min(to));
+            let record = audit.derived(p.record, start, end, "foreground", "person-cutout")?;
             let mut cut = cut.clone();
             let at = src_in
                 .get()
@@ -126,7 +137,7 @@ fn foreground(
                 .ok_or("Cutout source overflow")?;
             cut.time = TimeMap::Linear {
                 src_in: Tick::new(at),
-                speed,
+                speed: Speed::NORMAL,
             };
             let mut look = Look {
                 picture: p.look.picture.clone(),
@@ -141,10 +152,6 @@ fn foreground(
                 strokes: Vec::new(),
             });
             look.sound.muted = true;
-            let source = json!({
-               "itemId":audit.records[p.record]["source"],"startTime":start,"endTime":end
-            });
-            let record = audit.record(&source, "foreground", "person-cutout");
             audit.records[record]["sourceInMs"] = json!(at / ms(1)?);
             clones.push(Placement {
                 record,
@@ -155,7 +162,7 @@ fn foreground(
                 content: Content::Media(cut),
                 look,
             });
-            covered += end - start;
+            covered = (covered + end - start).min(to - from);
         }
         if covered < to - from {
             audit.warn("Some behind-person text lacks a matching normal-speed video");
@@ -179,7 +186,7 @@ fn stickers(
     doc: &mut Document<Model>,
     entries: &mut Vec<Placement>,
     audit: &mut Audit,
-    asset: &mut impl FnMut(u64, &str) -> Option<Media>,
+    asset: &mut impl FnMut(u64, &str) -> Result<Option<Media>, String>,
 ) -> Result<(), String> {
     const RAYS: u64 = 606010088160;
     let mut frames = None;
@@ -193,7 +200,7 @@ fn stickers(
         }) {
             continue;
         }
-        let rec = audit.record(b, "sticker", "not-rendered");
+        let rec = audit.record(b, "sticker", "not-rendered")?;
         audit.records[rec]["material"] = b["materialID"].clone();
         if int(&b["materialID"]) != Some(RAYS as i64) {
             audit.warn("Unsupported sticker");
@@ -201,8 +208,8 @@ fn stickers(
         }
         let (start, end) = span(b)?;
         if frames.is_none() {
-            let a = asset(RAYS, "ar/res/arp/160/160_00000.png");
-            let b = asset(RAYS, "ar/res/arp/160/160_00006.png");
+            let a = asset(RAYS, "ar/res/arp/160/160_00000.png")?;
+            let b = asset(RAYS, "ar/res/arp/160/160_00006.png")?;
             frames = Some(match (a, b) {
                 (Some(a), Some(b)) if a.kind == MediaKind::Image && b.kind == MediaKind::Image => {
                     Some([still(doc, a)?, still(doc, b)?])
@@ -219,9 +226,7 @@ fn stickers(
         .clamp(0.001, 10.);
         audit.records[rec]["status"] = json!("animated-sequence");
         for (n, at) in (start..end).step_by(250).enumerate() {
-            if entries.len() >= 100_000 {
-                return Err("Too many sticker windows".into());
-            }
+            audit.budget.item()?;
             let mut look = Look {
                 label: Some("贴纸 · 光芒".into()),
                 ..Default::default()
@@ -256,11 +261,11 @@ fn text_accents(
     doc: &mut Document<Model>,
     entries: &mut Vec<Placement>,
     audit: &mut Audit,
-    asset: &mut impl FnMut(u64, &str) -> Option<Media>,
+    asset: &mut impl FnMut(u64, &str) -> Result<Option<Media>, String>,
 ) -> Result<(), String> {
     const PACKAGE: u64 = 605126314;
     const UNDERLINE: &str = "ar/res/arp/mcpResource-22/seqFrame_00023.png";
-    let Some(media) = asset(PACKAGE, UNDERLINE) else {
+    let Some(media) = asset(PACKAGE, UNDERLINE)? else {
         return Ok(());
     };
     if media.kind != MediaKind::Image || media.size.is_none() {
@@ -290,7 +295,8 @@ fn text_accents(
         }
         let (start, end) = span(b)?;
         let z = &b["bubbleFormula"];
-        let rec = audit.record(b, "text-accent", "editable-image");
+        audit.budget.item()?;
+        let rec = audit.record(b, "text-accent", "editable-image")?;
         audit.records[rec]["material"] = json!(PACKAGE);
         audit.records[rec]["asset"] = json!(UNDERLINE);
         let mut look = Look {
