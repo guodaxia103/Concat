@@ -1309,6 +1309,7 @@
   "transcript.join": "מיזוג עם הבאה",
   "transcript.lastRemoval": "חיתוך אחרון",
   "transcript.lengthWarning": "אזהרת אורך",
+  "transcript.listenFirst": "האזנה",
   "transcript.localTerms": "בדיקה מקומית עם מונחים מותאמים לבחירתך. לעיון בלבד.",
   "transcript.longLines": "מעל המגבלה: {0}",
   "transcript.longerThan": "ארוכות מ־",

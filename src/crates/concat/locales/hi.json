@@ -1309,6 +1309,7 @@
   "transcript.join": "अगली से जोड़ें",
   "transcript.lastRemoval": "पिछला कट",
   "transcript.lengthWarning": "लंबाई की चेतावनी",
+  "transcript.listenFirst": "सुनें",
   "transcript.localTerms": "अपने शब्दों के साथ स्थानीय जाँच। केवल समीक्षा के लिए।",
   "transcript.longLines": "सीमा से अधिक: {0}",
   "transcript.longerThan": "इससे लंबे",

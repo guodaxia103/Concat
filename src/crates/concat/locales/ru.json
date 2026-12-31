@@ -1309,6 +1309,7 @@
   "transcript.join": "Объединить со следующей",
   "transcript.lastRemoval": "Последняя обрезка",
   "transcript.lengthWarning": "Лимит знаков",
+  "transcript.listenFirst": "Слушать",
   "transcript.localTerms": "Локальная проверка слов, включая свои. Только для просмотра.",
   "transcript.longLines": "Длинных строк: {0}",
   "transcript.longerThan": "Длиннее",

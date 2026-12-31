@@ -1309,6 +1309,7 @@
   "transcript.join": "與下句合併",
   "transcript.lastRemoval": "上次精簡",
   "transcript.lengthWarning": "字數超限提示",
+  "transcript.listenFirst": "待聽",
   "transcript.localTerms": "在本機檢查詞彙，可加入自訂詞彙。結果僅供參考。",
   "transcript.longLines": "{0} 句",
   "transcript.longerThan": "長於",

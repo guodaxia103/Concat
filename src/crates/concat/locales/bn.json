@@ -1309,6 +1309,7 @@
   "transcript.join": "পরেরটির সঙ্গে জুড়ুন",
   "transcript.lastRemoval": "শেষ কাট",
   "transcript.lengthWarning": "দৈর্ঘ্যের সতর্কতা",
+  "transcript.listenFirst": "শুনুন",
   "transcript.localTerms": "নিজের শব্দ যোগ করে স্থানীয়ভাবে পরীক্ষা। শুধু পর্যালোচনার জন্য।",
   "transcript.longLines": "সীমা ছাড়িয়েছে: {0}",
   "transcript.longerThan": "এর চেয়ে দীর্ঘ",

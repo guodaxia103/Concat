@@ -1309,6 +1309,7 @@
   "transcript.join": "دمج مع التالي",
   "transcript.lastRemoval": "آخر قص",
   "transcript.lengthWarning": "تنبيه الطول",
+  "transcript.listenFirst": "استمع",
   "transcript.localTerms": "فحص محلي مع إمكانية إضافة مصطلحات. للمراجعة فقط.",
   "transcript.longLines": "أسطر طويلة: {0}",
   "transcript.longerThan": "أطول من",

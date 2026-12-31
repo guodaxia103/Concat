@@ -1309,6 +1309,7 @@
   "transcript.join": "Об’єднати з наступним",
   "transcript.lastRemoval": "Останнє обрізання",
   "transcript.lengthWarning": "Ліміт знаків",
+  "transcript.listenFirst": "Слухати",
   "transcript.localTerms": "Локальна перевірка з власними словами за бажанням. Лише для перегляду.",
   "transcript.longLines": "Задовгих рядків: {0}",
   "transcript.longerThan": "Довші за",

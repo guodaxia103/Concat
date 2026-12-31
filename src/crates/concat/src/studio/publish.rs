@@ -119,6 +119,9 @@ impl Studio {
                     removed: false,
                     source_index: 0,
                     suggestion: match row.suggestion() {
+                        _ if pane.needs_listening(row) => {
+                            crate::i18n::t("transcript.listenFirst").into()
+                        }
                         Some(concat_footage::fillers::Kind::Repeat) => {
                             crate::i18n::t("transcript.repeats").into()
                         }

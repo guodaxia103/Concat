@@ -1309,6 +1309,7 @@
   "transcript.join": "ادغام با سطر بعد",
   "transcript.lastRemoval": "آخرین برش",
   "transcript.lengthWarning": "هشدار طول",
+  "transcript.listenFirst": "گوش کنید",
   "transcript.localTerms": "بررسی محلی با امکان افزودن واژه‌های دلخواه. فقط برای بازبینی.",
   "transcript.longLines": "بیش از حد: {0}",
   "transcript.longerThan": "بلندتر از",

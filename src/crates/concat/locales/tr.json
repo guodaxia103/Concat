@@ -1309,6 +1309,7 @@
   "transcript.join": "Sonrakiyle birleştir",
   "transcript.lastRemoval": "Son kesim",
   "transcript.lengthWarning": "Uzunluk uyarısı",
+  "transcript.listenFirst": "Dinle",
   "transcript.localTerms": "İsteğe bağlı özel terimlerle yerel denetim. Yalnızca inceleme içindir.",
   "transcript.longLines": "Sınırı aşan: {0}",
   "transcript.longerThan": "Şundan uzun",

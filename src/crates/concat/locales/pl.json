@@ -1309,6 +1309,7 @@
   "transcript.join": "Połącz z następnym",
   "transcript.lastRemoval": "Ostatnie cięcie",
   "transcript.lengthWarning": "Limit znaków",
+  "transcript.listenFirst": "Odsłuch",
   "transcript.localTerms": "Lokalne sprawdzanie z opcjonalną listą słów. Tylko do weryfikacji.",
   "transcript.longLines": "Za długie: {0}",
   "transcript.longerThan": "Dłuższe niż",

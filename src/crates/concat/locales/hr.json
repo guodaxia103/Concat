@@ -1309,6 +1309,7 @@
   "transcript.join": "Spoji sa sljedećim",
   "transcript.lastRemoval": "Zadnji rez",
   "transcript.lengthWarning": "Upozorenje o duljini",
+  "transcript.listenFirst": "Poslušaj",
   "transcript.localTerms": "Lokalna provjera s neobaveznim vlastitim izrazima. Samo za pregled.",
   "transcript.longLines": "Predugi redci: {0}",
   "transcript.longerThan": "Dulje od",

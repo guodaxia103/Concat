@@ -1309,6 +1309,7 @@
   "transcript.join": "รวมกับบรรทัดถัดไป",
   "transcript.lastRemoval": "การตัดล่าสุด",
   "transcript.lengthWarning": "เตือนความยาว",
+  "transcript.listenFirst": "ฟังก่อน",
   "transcript.localTerms": "ตรวจในเครื่องโดยเลือกเพิ่มคำเองได้ ใช้ตรวจทานเท่านั้น",
   "transcript.longLines": "เกินขีดจำกัด: {0}",
   "transcript.longerThan": "นานกว่า",

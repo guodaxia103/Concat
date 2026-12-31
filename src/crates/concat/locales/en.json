@@ -1309,6 +1309,7 @@
   "transcript.join": "Join next",
   "transcript.lastRemoval": "Last cut",
   "transcript.lengthWarning": "Length warning",
+  "transcript.listenFirst": "Check",
   "transcript.localTerms": "Local phrase check with optional custom terms. For review only.",
   "transcript.longLines": "Over limit: {0}",
   "transcript.longerThan": "Longer than",

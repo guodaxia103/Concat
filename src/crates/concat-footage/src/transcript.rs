@@ -22,6 +22,17 @@ use crate::pauses::Pauses;
 use crate::sound::Sound;
 use crate::words::Said;
 
+/// A candidate in source seconds. Masked voices must be reviewed individually.
+#[derive(Clone, Copy, Debug)]
+pub struct BackgroundGap {
+    /// Start of the protected trim window in source seconds.
+    pub start: f64,
+    /// Exclusive end in source seconds.
+    pub end: f64,
+    /// Omit from automatic edits until the user explicitly selects this gap.
+    pub review: bool,
+}
+
 /// What is known of one sound stream of a file.
 #[derive(Clone, Debug)]
 pub struct Known {
@@ -32,7 +43,7 @@ pub struct Known {
     /// The fillers among that.
     pub fillers: Arc<[Filler]>,
     /// Verified gaps under continuous background sound, in source seconds.
-    pub background_gaps: Arc<[(f64, f64)]>,
+    pub background_gaps: Arc<[BackgroundGap]>,
 }
 
 /// A file's sound stream: what facts are known of.

@@ -1309,6 +1309,7 @@
   "transcript.join": "次の行と結合",
   "transcript.lastRemoval": "前回のカット",
   "transcript.lengthWarning": "文字数の警告",
+  "transcript.listenFirst": "要確認",
   "transcript.localTerms": "任意の単語を追加して端末上で確認できます。参考用です。",
   "transcript.longLines": "超過：{0} 行",
   "transcript.longerThan": "これより長い",

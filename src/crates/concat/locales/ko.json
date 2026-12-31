@@ -1309,6 +1309,7 @@
   "transcript.join": "다음 줄과 합치기",
   "transcript.lastRemoval": "마지막 컷",
   "transcript.lengthWarning": "글자 수 경고",
+  "transcript.listenFirst": "확인",
   "transcript.localTerms": "사용자 단어를 추가해 기기에서 검사합니다. 참고용입니다.",
   "transcript.longLines": "제한 초과: {0}",
   "transcript.longerThan": "이보다 긴",

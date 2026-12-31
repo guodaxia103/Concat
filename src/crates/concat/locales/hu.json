@@ -1309,6 +1309,7 @@
   "transcript.join": "Összevonás a következővel",
   "transcript.lastRemoval": "Utolsó vágás",
   "transcript.lengthWarning": "Hosszjelzés",
+  "transcript.listenFirst": "Lejátszás",
   "transcript.localTerms": "Helyi ellenőrzés saját kifejezésekkel is. Csak tájékoztató jellegű.",
   "transcript.longLines": "Túl hosszú: {0}",
   "transcript.longerThan": "Hosszabb, mint",

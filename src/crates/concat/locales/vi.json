@@ -1309,6 +1309,7 @@
   "transcript.join": "Nối dòng sau",
   "transcript.lastRemoval": "Lần cắt cuối",
   "transcript.lengthWarning": "Cảnh báo độ dài",
+  "transcript.listenFirst": "Nghe thử",
   "transcript.localTerms": "Kiểm tra cục bộ với từ tùy chỉnh nếu cần. Chỉ để tham khảo.",
   "transcript.longLines": "Vượt giới hạn: {0}",
   "transcript.longerThan": "Dài hơn",

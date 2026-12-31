@@ -6,12 +6,21 @@
 use realfft::RealFftPlanner;
 use std::f32::consts::TAU;
 
-/// Accept only two narrow classes of background at 16 kHz mono. Ambiguous
-/// mixtures, including most music, should be left in the recording.
-pub fn steady_background(samples: &[f32]) -> bool {
+/// Only steady backgrounds are eligible for automatic trimming. A low
+/// rumble can conceal another voice even when the detector reports silence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Background {
+    /// Stationary background compatible with a pause.
+    Steady,
+    /// Noise may mask another speaker. Require an explicit selection.
+    Review,
+}
+
+/// Analyse a preselected gap, 16 kHz mono. No decision on ambiguous audio.
+pub fn background_kind(samples: &[f32]) -> Option<Background> {
     const N: usize = 1024;
     if samples.len() < 4800 || !samples.iter().all(|v| v.is_finite()) {
-        return false;
+        return None;
     }
     let mut planner = RealFftPlanner::<f32>::new();
     let fft = planner.plan_fft_forward(N);
@@ -29,6 +38,11 @@ pub fn steady_background(samples: &[f32]) -> bool {
     let mut previous = None;
     let mut power = vec![0.; bins.len()];
     let mut diffuse = true;
+    let mut masked = true;
+    let mut gust = true;
+    let mut low_frames = 0;
+    let mut bass = 0;
+    let mut energy = 0.;
     let (mut mean, mut variance) = (0., 0.);
     // 64 ms Hann windows, 20 ms hop. Each bin spans 15.625 Hz.
     for frame in samples.windows(N).step_by(320) {
@@ -39,7 +53,7 @@ pub fn steady_background(samples: &[f32]) -> bool {
             .process_with_scratch(&mut input, &mut bins, &mut scratch)
             .is_err()
         {
-            return false;
+            return None;
         }
         for (v, bin) in power.iter_mut().zip(&bins) {
             *v = bin.norm_sqr();
@@ -48,7 +62,7 @@ pub fn steady_background(samples: &[f32]) -> bool {
         let peak = |range: std::ops::Range<usize>| power[range].iter().copied().fold(0., f32::max);
         let total = sum(0..power.len());
         if total < 1e-5 || !total.is_finite() {
-            return false;
+            return None;
         }
         count += 1;
         // A sustained, low musical tail with almost no energy at 5.5–7.5 kHz.
@@ -76,28 +90,107 @@ pub fn steady_background(samples: &[f32]) -> bool {
         let delta = balance - mean;
         mean += delta / count as f32;
         variance += delta * (balance - mean);
-        if diffuse {
-            // Autocorrelation in the voice band catches quiet voiced vowels
-            // even when their energy is masked by low-frequency noise.
+        energy += total;
+        bass += usize::from(sum(1..24) > total * 0.3);
+        masked &= high > 1e-4 && peak(40..128) < 0.28 * sum(40..128);
+        // A gust can have very little treble. Require weak but measurable
+        // broadband residuals in *every* frame. A burst of mid-band speech
+        // rules out the gap even when the overall noise level never changes.
+        low_frames += usize::from(sum(1..24) > 0.65 * total);
+        gust &= (1e-7..1e-4).contains(&high)
+            && sum(1..24) > 0.4 * total
+            && (0.0001..0.04).contains(&(sum(40..256) / total));
+        // Ordinary correlation can be high for wind alone. Recheck with
+        // pre-emphasis, but never use this weaker test to authorize a cut.
+        let mut periodicity = |emphasize: bool| -> Option<f32> {
+            let band = if emphasize { 8..256 } else { 8..160 };
             for (i, bin) in bins.iter_mut().enumerate() {
-                *bin = if (8..160).contains(&i) { power[i] } else { 0. }.into();
+                let weight = if emphasize { (i * i) as f32 } else { 1. };
+                *bin = if band.contains(&i) {
+                    power[i] * weight
+                } else {
+                    0.
+                }
+                .into();
             }
-            if inverse
+            inverse
                 .process_with_scratch(&mut bins, &mut input, &mut inverse_scratch)
-                .is_err()
-            {
-                return false;
-            }
+                .ok()?;
             // Lags of 50..200 samples correspond to pitches of 80..320 Hz.
-            diffuse &= input[50..200].iter().all(|&r| r < 0.46 * input[0]);
+            if input[0] <= 0. || !input[0].is_finite() {
+                return None;
+            }
+            Some(input[50..200].iter().copied().fold(0., f32::max) / input[0])
+        };
+        diffuse = diffuse && periodicity(false)? < 0.46;
+        if masked || gust {
+            let strength = periodicity(true)?;
+            masked &= strength < 0.34;
+            gust &= strength < 0.46;
         }
     }
-    (diffuse && variance < 1.4_f32.powi(2) * count as f32) || (dark * 3 >= count * 2 && tonal >= 6)
+    if gust && low_frames * 5 >= count * 4 {
+        return Some(Background::Review);
+    }
+    if dark * 3 >= count * 2 && tonal >= 6 {
+        return Some(Background::Steady);
+    }
+    if variance >= 1.4_f32.powi(2) * count as f32 || !variance.is_finite() {
+        return None;
+    }
+    // Parseval for a one-sided spectrum and a Hann window (mean square 3/8).
+    // High noise floors with substantial bass can bury very quiet speech.
+    let loud = energy > count as f32 * (N * N) as f32 * (3. / 16.) * 0.001;
+    if bass * 2 >= count && (loud || !diffuse) {
+        return masked.then_some(Background::Review);
+    }
+    diffuse.then_some(Background::Steady)
+}
+
+/// Whether the gap passes the background check without individual review.
+pub fn steady_background(samples: &[f32]) -> bool {
+    background_kind(samples) == Some(Background::Steady)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gust_can_only_prompt_review_and_a_midband_voice_vetoes_it() {
+        // Two low-pass stages with a changing gain to simulate wind.
+        let (mut seed, mut lp, mut slow) = (734u32, 0., 0.);
+        let mut gust: Vec<f32> = (0..9600)
+            .map(|i| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                lp += 0.07 * (seed as f32 / u32::MAX as f32 - 0.5 - lp);
+                slow += 0.07 * (lp - slow);
+                slow * (1. + 0.4 * (i as f32 / 1800.).sin())
+            })
+            .collect();
+        assert_eq!(background_kind(&gust), Some(Background::Review));
+        for (i, v) in gust[3200..6400].iter_mut().enumerate() {
+            *v += 0.012 * (TAU * 950. * i as f32 / 16000.).sin();
+        }
+        assert_eq!(background_kind(&gust), None);
+    }
+
+    #[test]
+    fn rumble_alone_cannot_authorize_a_cut() {
+        let mut seed = 888u32;
+        let noise: Vec<_> = (0..10000)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                seed as f32 / u32::MAX as f32 - 0.5
+            })
+            .collect();
+        let rumble: Vec<_> = noise
+            .windows(46)
+            .map(|w| w.iter().sum::<f32>() / 46.)
+            .collect();
+        assert_ne!(background_kind(&rumble), Some(Background::Steady));
+        assert_eq!(background_kind(&[f32::NAN; 4800]), None);
+    }
 
     #[test]
     fn tonal_tail_rejects_bright_attacks_and_band_limited_input() {

@@ -355,7 +355,7 @@ component TranscriptRow inherits Rectangle {
         font-size: 11px;
         vertical-alignment: center;
     }
-    property <bool> suggested: !root.marking && root.line.suggestion != "";
+    property <bool> suggested: !root.pause && !root.marking && root.line.suggestion != "";
     badge := Rectangle {
         x: stamp.x + stamp.width + 6px;
         visible: root.suggested;
@@ -473,18 +473,19 @@ component TranscriptRow inherits Rectangle {
     if root.pause: Rectangle {
         x: sentence.x;
         height: 20px;
-        width: 32px;
+        width: Math.clamp(pause-label.preferred-width + 10px, 32px, 62px);
         border-radius: 4px;
-        background: #2a4576;
-        Text {
-            text: I18n.t("transcript.silence");
+        background: root.line.suggestion != "" ? #775021 : #2a4576;
+        pause-label := Text {
+            text: root.line.suggestion != "" ? root.line.suggestion : I18n.t("transcript.silence");
+            overflow: elide;
             color: white;
             font-size: 10px;
             horizontal-alignment: center;
             vertical-alignment: center;
         }
         Rectangle {
-            x: 40px;
+            x: parent.width + 8px;
             width: Math.clamp(root.width - sentence.x - self.x - root.trailing, 0px, 64px);
             height: 1px;
             background: root.checked ? Manuscript.active : Manuscript.muted;
@@ -1505,7 +1506,7 @@ export component TranscriptPage inherits Rectangle {
                             width: parent.width - self.x - 14px;
                             spacing: 9px;
                             Text {
-                                text: I18n.t("transcript.silence") + "  " + entry.words[0].text;
+                                text: (entry.suggestion != "" ? entry.suggestion : I18n.t("transcript.silence")) + "  " + entry.words[0].text;
                                 color: Manuscript.muted; font-size: 11px; vertical-alignment: center;
                             }
                             Rectangle {

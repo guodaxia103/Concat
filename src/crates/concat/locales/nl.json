@@ -1309,6 +1309,7 @@
   "transcript.join": "Samenvoegen met volgende",
   "transcript.lastRemoval": "Laatste knip",
   "transcript.lengthWarning": "Lengtewaarschuwing",
+  "transcript.listenFirst": "Luister",
   "transcript.localTerms": "Lokale controle met optionele eigen termen. Alleen ter beoordeling.",
   "transcript.longLines": "Te lang: {0}",
   "transcript.longerThan": "Langer dan",

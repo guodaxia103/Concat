@@ -1309,6 +1309,7 @@
   "transcript.join": "Gabung ke berikutnya",
   "transcript.lastRemoval": "Potongan terakhir",
   "transcript.lengthWarning": "Batas panjang",
+  "transcript.listenFirst": "Dengar",
   "transcript.localTerms": "Pemeriksaan lokal dengan istilah khusus opsional. Hanya untuk ditinjau.",
   "transcript.longLines": "Melebihi batas: {0}",
   "transcript.longerThan": "Lebih lama dari",

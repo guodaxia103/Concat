@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The installed model and transcription cache identity.
 pub use crate::SENSEVOICE_ID as ID;
-pub use background::steady_background;
+pub use background::{Background, background_kind, steady_background};
 const RATE: usize = 16000;
 
 /// Languages covered by the pinned export, including automatic detection.

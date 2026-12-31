@@ -504,7 +504,7 @@ impl TranscriptPane {
                 self.lay(studio);
             }
             TranscriptMsg::CutPauses => {
-                let plan = self.pauses.take();
+                let plan = self.pauses.clone();
                 self.make(plan, studio);
             }
             TranscriptMsg::KindToggled(kind) => {
@@ -1426,16 +1426,26 @@ impl TranscriptPane {
         }
     }
 
+    /// Review-only gaps are displayed alongside pauses but deliberately
+    /// absent from the automatic cut plan, including after select-all.
+    pub(crate) fn needs_listening(&self, row: &Row) -> bool {
+        matches!(row.pieces.as_slice(), [Piece::Pause(span)]
+            if self.pauses.as_ref().is_some_and(|plan| plan.spans.binary_search(span).is_err()))
+    }
+
     fn invalid_indices(&self) -> BTreeSet<usize> {
         self.rows
             .iter()
             .enumerate()
-            .filter_map(|(i, row)| row.invalid().then_some(i))
+            .filter_map(|(i, row)| (row.invalid() && !self.needs_listening(row)).then_some(i))
             .collect()
     }
 
     pub fn invalid_count(&self) -> usize {
-        self.rows.iter().filter(|r| r.invalid()).count()
+        self.rows
+            .iter()
+            .filter(|r| r.invalid() && !self.needs_listening(r))
+            .count()
     }
 
     pub fn selected_invalid_count(&self) -> usize {
@@ -1445,6 +1455,7 @@ impl TranscriptPane {
             .enumerate()
             .filter(|&(i, r)| {
                 r.invalid()
+                    && !self.needs_listening(r)
                     && (self.checked.contains(&i)
                         || range.is_some_and(|(a, b)| a <= (i, 0) && b >= (i, r.pieces.len() - 1)))
             })
@@ -1847,8 +1858,15 @@ fn review_rows(
 ) -> (Vec<Line>, Plan, Vec<Row>) {
     let mut lines = transcript::lines(doc, sequence, facts);
     invalid::visible_repeats(&mut lines);
-    let pauses = talking_pauses(doc, sequence, facts, settings, hints, sensevoice);
-    let mut rows = sentences::lay(&lines, &pauses.spans, hints, simplify);
+    let (pauses, mut review) = talking_pauses(doc, sequence, facts, settings, hints, sensevoice);
+    let visible = if review.is_empty() {
+        &pauses.spans
+    } else {
+        review.extend_from_slice(&pauses.spans);
+        review.sort_unstable();
+        &review
+    };
+    let mut rows = sentences::lay(&lines, visible, hints, simplify);
     if simplify {
         alignment::proofread(doc, facts, &mut rows, hints);
     }
@@ -1870,8 +1888,9 @@ fn talking_pauses(
     settings: &Pauses,
     hints: &[sentences::Hint],
     sensevoice: bool,
-) -> Plan {
+) -> (Plan, Vec<(Tick, Tick)>) {
     use concat_footage::edits::{Cuts, plan};
+    let mut manual = Vec::new();
     let cuts: Vec<_> = transcript::clips(doc, sequence)
         .into_iter()
         .filter_map(|(clip, source)| {
@@ -1885,6 +1904,7 @@ fn talking_pauses(
             {
                 return None;
             }
+            let mut review = Vec::new();
             let mut source = settings.find(sound, from, to);
             // Near a threshold require a second signal. CTC blanks alone can
             // also occur inside speech. Always retain the acoustic safety pads.
@@ -1956,7 +1976,7 @@ fn talking_pauses(
                     timing::sentence_breaths(sound, said, settings, (from, to), &mut source);
                 }
                 if sensevoice {
-                    background::add(
+                    review = background::add(
                         &known.background_gaps,
                         said,
                         settings,
@@ -1965,10 +1985,21 @@ fn talking_pauses(
                     );
                 }
             }
+            // Include every clip, even those without a candidate, so speech
+            // on a parallel track vetoes a review cut exactly as in auto mode.
+            manual.push(Cuts {
+                clip,
+                source: review,
+            });
             Some(Cuts { clip, source })
         })
         .collect();
-    plan(doc, &cuts)
+    let review = if manual.iter().any(|c| !c.source.is_empty()) {
+        plan(doc, &manual).spans
+    } else {
+        Vec::new()
+    };
+    (plan(doc, &cuts), review)
 }
 
 /// The letters and digits of a text, small: what a search goes by.
@@ -2092,6 +2123,30 @@ mod tests {
         invalid::keep_last_attempt(&mut rows);
         assert!(rows[0].invalid() && rows[1].invalid() && rows[2].invalid());
         assert!(!rows[3].invalid());
+    }
+
+    #[test]
+    fn a_masked_gap_is_seekable_but_never_in_automatic_selection() {
+        let mut pane = TranscriptPane {
+            rows: rows(),
+            ..Default::default()
+        };
+        let Piece::Pause(trusted) = pane.rows[0].pieces[0] else {
+            panic!()
+        };
+        pane.pauses = Some(Plan {
+            clips: vec![],
+            spans: vec![trusted],
+        });
+        assert!(pane.needs_listening(&pane.rows[2]));
+        assert!(!pane.needs_listening(&pane.rows[0]));
+        assert_eq!(pane.invalid_indices(), BTreeSet::from([0]));
+        assert_eq!(pane.invalid_count(), 1);
+        pane.toggle_row(2);
+        assert!(pane.checked.contains(&2));
+        assert_eq!(pane.selected_invalid_count(), 0);
+        pane.toggle_row(2);
+        assert!(pane.checked.is_empty());
     }
 
     #[test]

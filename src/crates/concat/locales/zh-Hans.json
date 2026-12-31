@@ -1309,6 +1309,7 @@
   "transcript.join": "合并字幕",
   "transcript.lastRemoval": "上次精简",
   "transcript.lengthWarning": "字数超限",
+  "transcript.listenFirst": "待听",
   "transcript.localTerms": "本地词库仅供参考，可在下方补充词语。",
   "transcript.longLines": "{0} 句",
   "transcript.longerThan": "长于",

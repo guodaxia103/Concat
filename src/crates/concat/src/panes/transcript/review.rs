@@ -673,7 +673,11 @@ impl TranscriptPane {
             let text = if let [Piece::Pause((a, b))] = row.pieces.as_slice() {
                 format!(
                     "{} {:.1}s",
-                    t("transcript.silence"),
+                    if self.needs_listening(row) {
+                        t("transcript.listenFirst")
+                    } else {
+                        t("transcript.silence")
+                    },
                     self.pause_length(*a, *b)
                 )
             } else {
