@@ -8,42 +8,45 @@ use slint::{ComponentHandle, LogicalPosition, PhysicalSize, Rgb8Pixel};
 use std::cell::Cell;
 use std::rc::Rc;
 
-slint::slint! {
-    #[edition = "1.19"]
-    import { PanelFlickable, FlickScrollbar, ThinHScrollbar } from "../ui/primitives/scrollbar.slint";
-    export component ScrollFixture inherits Window {
-        background: #15171a;
-        in-out property <length> scroll-y;
-        in-out property <length> scroll-x;
-        in property <length> extent: 400px;
-        PanelFlickable {
-            x: 0; y: 0;
-            width: 110px; height: 100px;
-            content-height: root.extent;
-            content-width: self.width;
-            content-y <=> root.scroll-y;
-            notch(delta) => { return bar.discrete(delta); }
-            // A card should still allow the wheel to reach the scroller.
-            TouchArea { clicked => {} }
-        }
-        bar := FlickScrollbar {
-            x: parent.width - self.width;
-            y: 0;
-            height: 100px;
-            content: root.extent;
-            content-y <=> root.scroll-y;
-        }
-        ThinHScrollbar {
-            x: 0;
-            y: parent.height - self.height;
-            width: 100px;
-            content: root.extent;
-            viewport: self.width;
-            offset: root.scroll-x;
-            scrolled(to) => { root.scroll-x = to; }
+mod fixture {
+    slint::slint! {
+        #[edition = "1.19"]
+        import { PanelFlickable, FlickScrollbar, ThinHScrollbar } from "../ui/primitives/scrollbar.slint";
+        export component ScrollFixture inherits Window {
+            background: #15171a;
+            in-out property <length> scroll-y;
+            in-out property <length> scroll-x;
+            in property <length> extent: 400px;
+            PanelFlickable {
+                x: 0; y: 0;
+                width: 110px; height: 100px;
+                content-height: root.extent;
+                content-width: self.width;
+                content-y <=> root.scroll-y;
+                notch(delta) => { return bar.discrete(delta); }
+                // A card should still allow the wheel to reach the scroller.
+                TouchArea { clicked => {} }
+            }
+            bar := FlickScrollbar {
+                x: parent.width - self.width;
+                y: 0;
+                height: 100px;
+                content: root.extent;
+                content-y <=> root.scroll-y;
+            }
+            ThinHScrollbar {
+                x: 0;
+                y: parent.height - self.height;
+                width: 100px;
+                content: root.extent;
+                viewport: self.width;
+                offset: root.scroll-x;
+                scrolled(to) => { root.scroll-x = to; }
+            }
         }
     }
 }
+use fixture::*;
 
 struct Headless(Rc<MinimalSoftwareWindow>, Rc<Cell<u64>>);
 

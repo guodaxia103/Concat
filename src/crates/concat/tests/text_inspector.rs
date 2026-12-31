@@ -10,39 +10,42 @@ use slint::{ComponentHandle, LogicalPosition, PhysicalSize, Rgb8Pixel};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-slint::slint! {
-    #[edition = "1.19"]
-    import { ClipField } from "../ui/timeline/model.slint";
-    import { ConfigPane } from "../ui/workspace/config-pane.slint";
-    import { PaneHeader } from "../ui/workspace/pane.slint";
-    import { Theme } from "../ui/theme/theme.slint";
-    import { Look } from "../ui/inspector/look-panel.slint";
-    import { FontSearch } from "../ui/inspector/font-picker.slint";
-    import { I18n } from "../ui/i18n.slint";
-    export { Look, FontSearch, I18n }
-    export component Desktop inherits Window {
-        callback font(string);
-        callback size(float);
-        in property <int> canvas-height: 1920;
-        in property <string> content: "剪辑一条";
-        in property <bool> reference;
-        ConfigPane {
-            width: parent.width;
-            height: parent.height;
-            selected: {present: true, kind: text, id: "caption", content: root.content,
-                frame-width: 1080, frame-height: root.canvas-height, font-family: "Arial", font-size: 80.0 / root.canvas-height, scale: 1, text-opacity: 1, line-height: 1.2, fill: #fff};
-            clip-set-text(field, value) => { root.font(value); }
-            clip-set(field, value) => {
-                if (field == ClipField.font-size) { root.size(value); }
+mod fixture {
+    slint::slint! {
+        #[edition = "1.19"]
+        import { ClipField } from "../ui/timeline/model.slint";
+        import { ConfigPane } from "../ui/workspace/config-pane.slint";
+        import { PaneHeader } from "../ui/workspace/pane.slint";
+        import { Theme } from "../ui/theme/theme.slint";
+        import { Look } from "../ui/inspector/look-panel.slint";
+        import { FontSearch } from "../ui/inspector/font-picker.slint";
+        import { I18n } from "../ui/i18n.slint";
+        export { Look, FontSearch, I18n }
+        export component Desktop inherits Window {
+            callback font(string);
+            callback size(float);
+            in property <int> canvas-height: 1920;
+            in property <string> content: "剪辑一条";
+            in property <bool> reference;
+            ConfigPane {
+                width: parent.width;
+                height: parent.height;
+                selected: {present: true, kind: text, id: "caption", content: root.content,
+                    frame-width: 1080, frame-height: root.canvas-height, font-family: "Arial", font-size: 80.0 / root.canvas-height, scale: 1, text-opacity: 1, line-height: 1.2, fill: #fff};
+                clip-set-text(field, value) => { root.font(value); }
+                clip-set(field, value) => {
+                    if (field == ClipField.font-size) { root.size(value); }
+                }
             }
-        }
-        if root.reference: PaneHeader {
-            background: Theme.panel;
-            title: I18n.t("common.text");
-            y: 0px;
+            if root.reference: PaneHeader {
+                background: Theme.panel;
+                title: I18n.t("common.text");
+                y: 0px;
+            }
         }
     }
 }
+use fixture::*;
 
 struct Headless(Rc<MinimalSoftwareWindow>, Rc<Cell<u64>>);
 

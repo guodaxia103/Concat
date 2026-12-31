@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
 
-//! Exercise the real desktop toolbar, with a narrow pane and a window-sized overlay.
+//! Exercise desktop quick cut through row gestures and the toolbar.
+//! The legacy batch split overlay is mounted directly for component coverage only.
 #![recursion_limit = "1024"]
 
 use slint::platform::software_renderer::MinimalSoftwareWindow;
@@ -10,27 +11,30 @@ use slint::{ComponentHandle, LogicalPosition, PhysicalSize, Rgb8Pixel};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-slint::slint! {
-    #[edition = "1.19"]
-    import { TranscriptPage, Transcript, TranscriptLineData, TranscriptWordData, TranscriptStage }
-        from "../ui/workspace/transcript-page.slint";
-    import { TranscriptTools } from "../ui/workspace/transcript-tools.slint";
-    import { DropRecognition } from "../ui/workspace/drop-recognition.slint";
-    import { I18n } from "../ui/i18n.slint";
-    import { Theme } from "../ui/theme/theme.slint";
-    export { Transcript, TranscriptLineData, TranscriptWordData, TranscriptStage, I18n, Theme }
-    export component Desktop inherits Window {
-        in property <length> pane-width: 332px;
-        in property <bool> show-page: true;
-        if root.show-page: TranscriptPage { x: 0; y: 0; width: root.pane-width; height: parent.height; task-rail: true; }
-        if Transcript.popup >= 0: TranscriptTools {
-            x: 0; y: 0; width: parent.width; height: parent.height;
-        }
-        if Transcript.recognizing-drop: DropRecognition {
-            width: parent.width; height: parent.height; title-height: 32px;
+mod fixture {
+    slint::slint! {
+        #[edition = "1.19"]
+        import { TranscriptPage, Transcript, TranscriptLineData, TranscriptWordData, TranscriptStage }
+            from "../ui/workspace/transcript-page.slint";
+        import { TranscriptTools } from "../ui/workspace/transcript-tools.slint";
+        import { DropRecognition } from "../ui/workspace/drop-recognition.slint";
+        import { I18n } from "../ui/i18n.slint";
+        import { Theme } from "../ui/theme/theme.slint";
+        export { Transcript, TranscriptLineData, TranscriptWordData, TranscriptStage, I18n, Theme }
+        export component Desktop inherits Window {
+            in property <length> pane-width: 332px;
+            in property <bool> show-page: true;
+            if root.show-page: TranscriptPage { x: 0; y: 0; width: root.pane-width; height: parent.height; task-rail: true; }
+            if Transcript.popup >= 0: TranscriptTools {
+                x: 0; y: 0; width: parent.width; height: parent.height;
+            }
+            if Transcript.recognizing-drop: DropRecognition {
+                width: parent.width; height: parent.height; title-height: 32px;
+            }
         }
     }
 }
+use fixture::*;
 
 struct Headless(Rc<MinimalSoftwareWindow>, Rc<Cell<u64>>);
 
@@ -86,6 +90,7 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
     let position = caret.clone();
     page.on_toolbar_action(move |action, line, offset, text| {
         if action == 23 {
+            assert_eq!(line, 0);
             assert_eq!(text, "字幕测试");
             position.set(offset);
         }
@@ -141,6 +146,8 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
     draw();
     click(125., 125.);
     press(slint::platform::Key::Return.into());
+    assert_eq!(actions.borrow().as_slice(), &[23]);
+    assert_eq!(page.get_popup(), -1, "Enter splits in place");
     assert!(matches!(caret.get(), 3 | 6 | 9), "caret {}", caret.get());
     let hover = |y| {
         ui.window().dispatch_event(WindowEvent::PointerMoved {
@@ -163,6 +170,7 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
     hover(151.);
     click(162., 161.);
     assert_eq!(actions.borrow().as_slice(), &[23, 5]);
+    assert_eq!(page.get_popup(), -1, "the seam joins in place");
     // The hover trash action targets one row, not the batch at the bottom.
     hover(125.);
     click(302., 125.);
@@ -405,13 +413,22 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
     click(78., 21.);
     assert_eq!(page.get_popup(), -1);
     assert!(actions.borrow().is_empty());
+    // Publish review history as the host does, then use the actual Undo button.
+    page.set_can_undo_review(true);
+    draw();
+    click(300., 21.);
+    assert_eq!(actions.borrow().as_slice(), &[6]);
+    assert_eq!(page.get_popup(), -1);
+    page.set_can_undo_review(false);
+    draw();
     click(286., 21.);
     assert_eq!(page.get_popup(), 7);
     press(slint::platform::Key::Escape.into());
     assert_eq!(page.get_popup(), -1);
+    assert_eq!(actions.borrow().as_slice(), &[6], "no batch split action");
+    actions.borrow_mut().clear();
 
-    // Exercise the underlying batch preview separately from the toolbar.
-    page.invoke_toolbar_action(15, 0, 0, Default::default());
+    // Component-only fixture. Count only actions emitted by the overlay.
     page.set_popup(4);
     draw();
     click(430., 71.);
@@ -430,7 +447,8 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
     click(574., 535.);
     click(637., 31.);
     assert_eq!(page.get_popup(), -1);
-    assert_eq!(actions.borrow().as_slice(), &[15, 14, 18, 16, 17]);
+    assert_eq!(actions.borrow().as_slice(), &[14, 18, 16, 17]);
+    page.set_split_pending(false);
     click(22., 22.);
     page.set_lines(original);
     // The two primary actions and sensitive word check use the left pane.

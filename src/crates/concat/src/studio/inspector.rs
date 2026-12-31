@@ -929,7 +929,7 @@ mod tests {
         let translation = doc_view::on_lane(doc, other).next().unwrap().0;
         let chosen = long.to_string();
         let single = placing::caption_targets(doc, &chosen, false).unwrap();
-        assert_eq!(single, [chosen.clone()]);
+        assert_eq!(single, std::slice::from_ref(&chosen));
         let all = placing::caption_targets(doc, &chosen, true).unwrap();
         assert_eq!(all, [chosen, short.to_string()]);
 

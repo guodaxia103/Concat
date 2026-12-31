@@ -10,21 +10,24 @@ use slint::{ComponentHandle, LogicalPosition, PhysicalSize, Rgb8Pixel};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-slint::slint! {
-    #[edition = "1.19"]
-    import { MediaCard, MediaKind } from "../ui/workspace/media-pane.slint";
-    import { Lanes } from "../ui/timeline/lanes.slint";
-    import { Payload } from "../ui/util.slint";
-    export { Payload }
-    export component Desktop inherits Window {
-        callback place(string, float, length);
-        MediaCard { x: 14px; y: 18px; width: 115px; height: 92px;
-                    item: {id: 8, name: "clip", kind: MediaKind.video}; }
-        Lanes { x: 190px; y: 150px; width: 430px; height: 230px;
-                scroll-left: 2; track-scroll: 20px;
-                dropped(name, at, row) => { root.place(name, at, row); } }
+mod fixture {
+    slint::slint! {
+        #[edition = "1.19"]
+        import { MediaCard, MediaKind } from "../ui/workspace/media-pane.slint";
+        import { Lanes } from "../ui/timeline/lanes.slint";
+        import { Payload } from "../ui/util.slint";
+        export { Payload }
+        export component Desktop inherits Window {
+            callback place(string, float, length);
+            MediaCard { x: 14px; y: 18px; width: 115px; height: 92px;
+                        item: {id: 8, name: "clip", kind: MediaKind.video}; }
+            Lanes { x: 190px; y: 150px; width: 430px; height: 230px;
+                    scroll-left: 2; track-scroll: 20px;
+                    dropped(name, at, row) => { root.place(name, at, row); } }
+        }
     }
 }
+use fixture::*;
 
 struct Headless(Rc<MinimalSoftwareWindow>);
 
