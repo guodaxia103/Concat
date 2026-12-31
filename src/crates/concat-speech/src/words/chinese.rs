@@ -5,6 +5,25 @@
 //! selection and animation even where the layout must not split a compound.
 use concat_doc::model::word_spans;
 
+/// Use Chinese grammar only for a Chinese run. In auto mode, kana and
+/// Hangul outweigh Han characters shared with those writing systems.
+pub fn applies(language: Option<&str>, chars: impl Iterator<Item = char>) -> bool {
+    if !matches!(language, None | Some("" | "auto")) {
+        return matches!(language, Some("zh" | "yue"));
+    }
+    let mut han = false;
+    for c in chars {
+        match c {
+            '一'..='鿿' => han = true,
+            'ぁ'..='ヿ' | 'ｦ'..='ﾟ' | '가'..='힣' | 'ㄱ'..='ㆎ' | 'ᄀ'..='ᇿ' => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    han
+}
+
 /// Does this token consist of a hesitation sound?
 pub fn hesitation(text: &str) -> bool {
     matches!(
@@ -13,13 +32,13 @@ pub fn hesitation(text: &str) -> bool {
     )
 }
 
-fn single(text: &str) -> bool {
-    let mut chars = text.chars();
-    matches!(chars.next(), Some('一'..='鿿')) && chars.next().is_none()
-}
-
 /// A true entry marks a bad place for a line break after the corresponding token.
 pub fn protected<'a>(tokens: impl Iterator<Item = &'a str>) -> Vec<bool> {
+    word_boundaries(tokens, true)
+}
+
+/// Protect ICU word interiors and optionally Chinese grammatical units.
+pub fn word_boundaries<'a>(tokens: impl Iterator<Item = &'a str>, chinese: bool) -> Vec<bool> {
     let parts: Vec<_> = tokens.collect();
     let mut protected = vec![false; parts.len()];
     if !parts
@@ -34,51 +53,33 @@ pub fn protected<'a>(tokens: impl Iterator<Item = &'a str>) -> Vec<bool> {
     let mut byte = 0;
     for (i, pair) in parts.windows(2).enumerate() {
         let (left, right) = (pair[0], pair[1]);
-        pos += left.chars().count() as u32;
         byte += left.len();
-        let tail = &text[byte..];
+        pos += left.chars().count() as u32;
+        let at = spans.partition_point(|s| s.2 <= pos);
+        protected[i] = spans.get(at).is_some_and(|s| s.1 < pos && pos < s.2);
+        if !chinese {
+            continue;
+        }
         // CTC emits a character at a time, sometimes with trailing punctuation.
         // Keep a quantity with its unit, including Arabic numerals.
         if left.ends_with([
             '一', '二', '两', '三', '四', '五', '六', '七', '八', '九', '十',
         ]) || left.ends_with(|c: char| c.is_ascii_digit())
         {
-            protected[i] = right.starts_with([
+            protected[i] |= right.starts_with([
                 '个', '条', '步', '次', '种', '点', '段', '分', '秒', '天', '年', '月', '页', '件',
                 '元', '%', '％',
             ]);
         }
-        if !single(left) || !matches!(right.chars().next(), Some('一'..='鿿')) {
-            continue;
-        }
-        let at = spans.partition_point(|s| s.2 <= pos);
-        protected[i] |= spans.get(at).is_some_and(|s| s.1 < pos && pos < s.2)
-            || matches!(
-                (left, right.chars().next()),
-                ("剪", Some('辑' | '切'))
-                    | ("字", Some('幕'))
-                    | ("视", Some('频'))
-                    | ("口", Some('播'))
-                    | ("转", Some('场'))
-                    | ("特", Some('效'))
-                    | ("时", Some('间'))
-            )
-            || left == "第"
-            || (left == "一" && right.starts_with(['起', '键', '下']))
+        let tail = &text[byte..];
+        protected[i] |= left.ends_with('第')
             || ["一下", "中的", "里的", "上的", "的话"]
                 .iter()
                 .any(|s| tail.starts_with(s))
+            || (left.ends_with('一') && right.starts_with('下'))
             || right.starts_with(['的', '了', '吗', '吧', '呢', '呀', '着', '过']);
     }
     protected
-}
-
-/// Prefer clause breaks and audible pauses over an arbitrary character count.
-pub(super) fn clause(left: &str, right: &str, delta: f64) -> bool {
-    !hesitation(right)
-        && (left.ends_with(['，', '；', '：'])
-            || (single(left) && delta >= 0.49)
-            || (hesitation(left) && delta >= 0.4))
 }
 
 #[cfg(test)]
@@ -86,10 +87,8 @@ mod tests {
     use super::*;
     #[test]
     fn protects_compounds_without_merging_character_times() {
-        let cuts = protected(["一", "起", "剪", "辑", "一", "条"].into_iter());
-        assert!(cuts[0] && cuts[2] && cuts[4]);
-        assert!(!clause("天", "嗯", 0.6));
-        assert!(clause("嗯", "今", 1.1));
+        let cuts = protected(["公", "园", "里", "两", "条"].into_iter());
+        assert!(cuts[0] && cuts[3]);
     }
 
     #[test]

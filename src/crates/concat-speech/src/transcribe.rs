@@ -1003,8 +1003,25 @@ impl Transcriber {
 
     /// Per-model state, for the settings panel.
     pub fn status(dirs: &AppDirs) -> Result<TranscriberStatus, String> {
+        Self::list_models(dirs, true).map(|(status, _)| status)
+    }
+
+    /// List models without reading weights on the UI thread. The flag asks
+    /// the caller to run `status` on a worker before marking a model ready.
+    pub fn cached_status(dirs: &AppDirs) -> Result<(TranscriberStatus, bool), String> {
+        Self::list_models(dirs, false)
+    }
+
+    fn list_models(dirs: &AppDirs, _verify: bool) -> Result<(TranscriberStatus, bool), String> {
         let dir = models_dir(dirs)?;
-        Ok(TranscriberStatus {
+        #[cfg(feature = "sensevoice")]
+        let (extra, pending) = {
+            let (model, pending) = crate::sensevoice::status(dirs, _verify);
+            (Some(model), pending)
+        };
+        #[cfg(not(feature = "sensevoice"))]
+        let (extra, pending) = (None::<ModelStatus>, false);
+        let status = TranscriberStatus {
             models_dir: dir.to_string_lossy().into_owned(),
             models: KNOWN_MODELS
                 .iter()
@@ -1017,15 +1034,10 @@ impl Transcriber {
                     downloaded: dir.join(format!("ggml-{}.bin", model.id)).is_file(),
                 })
                 .chain(fast_model_status(dirs))
-                .chain({
-                    #[cfg(feature = "sensevoice")]
-                    let extra = Some(crate::sensevoice::status(dirs));
-                    #[cfg(not(feature = "sensevoice"))]
-                    let extra: Option<ModelStatus> = None;
-                    extra
-                })
+                .chain(extra)
                 .collect(),
-        })
+        };
+        Ok((status, pending))
     }
 
     /// Streams one model from Concat's mirror into the models folder. Blocks
@@ -1043,7 +1055,7 @@ impl Transcriber {
         let job = self.downloads.begin("model download")?;
         #[cfg(feature = "sensevoice")]
         if id == crate::sensevoice::ID {
-            return crate::sensevoice::download(dirs, job.cancel_flag(), &mut progress);
+            return crate::sensevoice::download(dirs, None, job.cancel_flag(), &mut progress);
         }
         #[cfg(feature = "parakeet")]
         if id == crate::parakeet::ID {
@@ -1077,15 +1089,33 @@ impl Transcriber {
         Ok(())
     }
 
+    /// Install only the supplied component. An offline install must not
+    /// trigger a network request for a different component.
+    #[cfg(feature = "sensevoice")]
+    pub fn install_sensevoice_part(
+        &self,
+        dirs: &AppDirs,
+        file: &str,
+        mut progress: impl FnMut(DownloadProgress),
+    ) -> Result<(), Halt> {
+        let job = self.downloads.begin("model download")?;
+        crate::sensevoice::download(dirs, Some(file), job.cancel_flag(), &mut progress)
+    }
+
     /// What model `id` is called as a file, and every address a download
     /// of it tries, in order: for a person whose network lets their
     /// browser through and not Concat, who can fetch the first in the
     /// browser and hand the file to [`concat_host::models::supply`] under
     /// that name. `None` for a model Concat does not know.
     pub fn model_sources(id: &str) -> Option<(String, Vec<String>)> {
+        Self::model_sources_for(None, id)
+    }
+
+    /// For multipart models, offer the next missing or damaged component.
+    pub fn model_sources_for(_dirs: Option<&AppDirs>, id: &str) -> Option<(String, Vec<String>)> {
         #[cfg(feature = "sensevoice")]
         if id == crate::sensevoice::ID {
-            return Some(crate::sensevoice::sources());
+            return crate::sensevoice::sources(_dirs);
         }
         #[cfg(feature = "parakeet")]
         if id == crate::parakeet::ID {
@@ -1171,13 +1201,20 @@ impl Transcriber {
                 return Err("invalid transcription window".into());
             }
             progress(JobStage::Reading);
-            let samples = read_16k(
+            let decoder = open_16k(
                 &request.path,
                 request.source_start,
                 Some(request.window),
                 request.audio_stream,
             )?;
-            return crate::sensevoice::transcribe(dirs, &samples, language, &cancel, &mut progress);
+            return crate::sensevoice::transcribe(
+                dirs,
+                decoder,
+                request.window,
+                language,
+                &cancel,
+                &mut progress,
+            );
         }
 
         // The fast model chosen hears its own languages and hands the rest
@@ -1494,7 +1531,18 @@ pub(crate) fn read_16k(
     window: Option<f64>,
     stream: Option<u32>,
 ) -> Result<Vec<f32>, String> {
-    let mut decoder = AudioDecoder::open(
+    open_16k(path, start, window, stream)?
+        .collect_f32()
+        .map_err(|error| error.to_string())
+}
+
+fn open_16k(
+    path: &str,
+    start: f64,
+    window: Option<f64>,
+    stream: Option<u32>,
+) -> Result<AudioDecoder, String> {
+    AudioDecoder::open(
         path,
         &AudioOptions {
             start: Some(start),
@@ -1507,8 +1555,7 @@ pub(crate) fn read_16k(
             stretch: None,
         },
     )
-    .map_err(|error| error.to_string())?;
-    decoder.collect_f32().map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())
 }
 
 /// Loads whisper model `id` into `loaded` unless it is there already, on

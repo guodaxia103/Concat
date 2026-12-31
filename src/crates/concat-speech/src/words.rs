@@ -159,11 +159,7 @@ pub fn captions(words: &[Word], layout: Layout) -> Vec<Segment> {
     for (index, word) in words.iter().enumerate() {
         phrase.push(word);
         let next = words.get(index + 1);
-        let pause = next.is_some_and(|next| {
-            let gap = next.start - word.end;
-            (gap >= PAUSE && (gap >= 0.75 || !chinese::hesitation(&next.text)))
-                || chinese::clause(&word.text, &next.text, next.start - word.start)
-        });
+        let pause = next.is_some_and(|next| next.start - word.end >= PAUSE);
         if next.is_none() || pause || ends_sentence(word.text.trim()) {
             lay(&phrase, layout, &mut out);
             phrase.clear();
@@ -282,7 +278,7 @@ fn lay(phrase: &[&Word], layout: Layout, out: &mut Vec<Segment>) {
     }
     let room = Room::of(layout);
     let widths = Widths::of(phrase);
-    let protected = chinese::protected(phrase.iter().map(|w| w.text.as_str()));
+    let protected = chinese::word_boundaries(phrase.iter().map(|w| w.text.as_str()), false);
     // best[j]: the fewest screens and least cost for the first j words,
     // and where the last of them starts. Of two as good, the one whose
     // last screen starts later: the earlier ones fuller.

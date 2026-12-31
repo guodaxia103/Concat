@@ -42,6 +42,9 @@ pub mod words;
 
 /// SenseVoice cache key, also used by readers of stored transcripts.
 pub const SENSEVOICE_ID: &str = "sensevoice-small-int8";
+/// Bump recognition for export, vocabulary, features or CTC changes and
+/// timing for word calibration. The installed artifact ID stays stable.
+pub const SENSEVOICE_REVISION: &str = ".recognition2.timing1";
 
 use concat_core::Halt;
 pub use transcribe::Transcriber;

@@ -28,7 +28,9 @@ pub(super) fn extract(pcm: &[f32], mean: &[f32], scale: &[f32]) -> Result<Vec<f3
     }
     let window: [f32; FRAME] =
         std::array::from_fn(|i| 0.54 - 0.46 * (TAU * i as f32 / (FRAME - 1) as f32).cos());
-    let fft = RealFftPlanner::<f32>::new().plan_fft_forward(FFT);
+    static PLAN: std::sync::LazyLock<std::sync::Arc<dyn realfft::RealToComplex<f32>>> =
+        std::sync::LazyLock::new(|| RealFftPlanner::new().plan_fft_forward(FFT));
+    let fft = &*PLAN;
     let mut input = fft.make_input_vec();
     let mut spectrum = fft.make_output_vec();
     let mut scratch = fft.make_scratch_vec();

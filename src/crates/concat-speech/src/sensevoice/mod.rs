@@ -6,12 +6,14 @@
 mod background;
 mod features;
 mod model;
+mod noise;
+pub use noise::suppress_floor_for_vad;
 mod timing;
 
 use crate::{
     JobStage,
     transcribe::Segment,
-    words::{Layout, captions},
+    words::{Layout, Word, captions},
 };
 use concat_core::Halt;
 use concat_host::AppDirs;
@@ -24,7 +26,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The installed model and transcription cache identity.
 pub use crate::SENSEVOICE_ID as ID;
-pub use background::{Background, background_kind, steady_background};
+pub use background::{
+    Background, background_kind, masked_pause_for_review, stable_speech_bands, steady_background,
+};
 const RATE: usize = 16000;
 
 /// Languages covered by the pinned export, including automatic detection.
@@ -75,9 +79,12 @@ fn decode(logits: &[f32], vocab: &[String]) -> Vec<Emission> {
     out
 }
 
+const MAX: usize = 72 * RATE;
+const CONTEXT: usize = RATE * 3 / 5;
+
 fn window(pcm: &[f32]) -> usize {
     // Bound attention and logits memory. Prefer a quiet 40 ms seam.
-    let max = 72 * RATE;
+    let max = MAX;
     if pcm.len() <= max {
         return pcm.len();
     }
@@ -92,22 +99,46 @@ fn window(pcm: &[f32]) -> usize {
         .unwrap_or(max)
 }
 
+// Each window owns the words centred in its half-open core. Context on
+// both sides lets the model hear crossing syllables. Reconcile a repeated
+// emission only when the two timings refer to the same sound.
+fn append(words: &mut Vec<Word>, decoded: Vec<Word>, start: f64, end: f64) {
+    for word in decoded {
+        let middle = (word.start + word.end) * 0.5;
+        if middle < start || middle >= end {
+            continue;
+        }
+        if let Some(last) = words.last_mut() {
+            let overlap = last.end.min(word.end) - last.start.max(word.start);
+            if last.text == word.text
+                && overlap > 0.5 * (last.end - last.start).min(word.end - word.start)
+            {
+                last.end = last.end.max(word.end);
+                continue;
+            }
+            if word.start <= last.start {
+                continue;
+            }
+            last.end = last.end.min(word.start);
+        }
+        words.push(word);
+    }
+}
+
 pub(crate) fn transcribe(
     dirs: &AppDirs,
-    pcm: &[f32],
+    mut decoder: concat_media::samples::AudioDecoder,
+    duration: f64,
     language: Option<&str>,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(JobStage),
 ) -> Result<Vec<Segment>, Halt> {
-    if pcm.is_empty() {
-        return Err("nothing to transcribe: the clip has no audio".into());
-    }
     if cancel.load(Ordering::Relaxed) {
         return Err(Halt::Cancelled);
     }
     let lang = language_id(language).ok_or("SenseVoiceSmall: choose Whisper for this language")?;
     let dir = model::folder(dirs);
-    if !status(dirs).downloaded {
+    if !status(dirs, true).0.downloaded {
         return Err("SenseVoiceSmall is not installed. See Settings > Transcriber.".into());
     }
     let text = std::fs::read_to_string(dir.join("tokens.txt")).map_err(|e| e.to_string())?;
@@ -126,10 +157,13 @@ pub(crate) fn transcribe(
         Options::cpu(concat_infer::threads().min(4)),
         &mut || progress(JobStage::Loading),
     )?;
-    let mut net = shared
-        .lock()
-        .map_err(|_| "SenseVoice session unavailable".to_owned())?;
+    let session = || {
+        shared
+            .lock()
+            .map_err(|_| "SenseVoice session unavailable".to_owned())
+    };
     let (mean, scale) = {
+        let net = session()?;
         let meta = net.session().metadata().map_err(|e| e.to_string())?;
         let read = |k: &str| {
             meta.custom(k)
@@ -145,20 +179,44 @@ pub(crate) fn transcribe(
         (read("neg_mean")?, read("inv_stddev")?)
     };
     let mut words = Vec::new();
+    let mut pcm = Vec::with_capacity(MAX + 2 * CONTEXT);
     let mut at = 0;
-    while pcm.len() - at >= 400 {
+    let mut base = 0;
+    let mut eof = false;
+    let seconds = |n: usize| n as f64 / RATE as f64;
+    let share = |n| (seconds(n) / duration).min(1.) as f32;
+    loop {
+        while !eof && pcm.len() <= MAX + CONTEXT {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Halt::Cancelled);
+            }
+            match decoder.next_f32().map_err(|e| e.to_string())? {
+                Some(chunk) => pcm.extend(chunk),
+                None => eof = true,
+            }
+        }
         if cancel.load(Ordering::Relaxed) {
             return Err(Halt::Cancelled);
         }
-        let end = at + window(&pcm[at..]);
-        let audio = &pcm[at..end];
+        if pcm.is_empty() && at == 0 {
+            return Err("nothing to transcribe: the clip has no audio".into());
+        }
+        if pcm.len() < 400 {
+            break;
+        }
+        let cut = if eof { pcm.len() } else { window(&pcm) };
+        let audio = &pcm[..(cut + CONTEXT).min(pcm.len())];
         progress(JobStage::Working {
-            done: at as f32 / pcm.len() as f32,
-            next: end as f32 / pcm.len() as f32,
+            done: share(at),
+            next: share(base + cut),
         });
         if audio.iter().any(|x| x.abs() > 1e-5) {
             let x = features::extract(audio, &mean, &scale)?;
             let n = x.len() / features::WIDTH;
+            let mut net = session()?;
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Halt::Cancelled);
+            }
             let emitted = net.run(|session| {
                 let fail = |e: ort::Error| format!("SenseVoice: {e}");
                 let input =
@@ -177,14 +235,31 @@ pub(crate) fn transcribe(
                 if shape.len() != 3 || shape[2] != vocab.len() as i64 {
                     return Err("invalid SenseVoice logits".into());
                 }
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(Vec::new());
+                }
                 Ok(decode(data, &vocab))
             })?;
             if cancel.load(Ordering::Relaxed) {
                 return Err(Halt::Cancelled);
             }
-            words.extend(timing::words(emitted, audio, at as f64 / RATE as f64));
+            drop(net);
+            append(
+                &mut words,
+                timing::words(emitted, audio, seconds(base)),
+                seconds(at),
+                seconds(base + cut),
+            );
         }
-        at = end;
+        if eof {
+            break;
+        }
+        at = base + cut;
+        pcm.drain(..cut - CONTEXT);
+        base = at - CONTEXT;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Halt::Cancelled);
     }
     Ok(captions(&words, Layout::default()))
 }
@@ -209,6 +284,21 @@ mod tests {
         let words = decode(&logits, &["".into(), "嗯".into()]);
         assert_eq!(words.len(), 2);
         assert_eq!(words[1].time, 0.18);
+    }
+    #[test]
+    fn overlapping_windows_preserve_real_repetitions_without_duplicate_emissions() {
+        let token = |start| Word {
+            start,
+            end: start + 0.2,
+            text: "go".into(),
+            confidence: 0.9,
+            keyword: false,
+        };
+        let mut words = Vec::new();
+        append(&mut words, vec![token(0.88), token(1.1)], 0., 1.);
+        append(&mut words, vec![token(0.92), token(1.1)], 1., 2.);
+        assert_eq!(words.len(), 2);
+        assert!(words[0].end <= words[1].start);
     }
     #[test]
     fn long_recordings_split_at_quiet_audio() {

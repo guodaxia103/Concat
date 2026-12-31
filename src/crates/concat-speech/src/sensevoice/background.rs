@@ -5,6 +5,7 @@
 //! Neither a CTC blank nor a negative VAD result rules out a quieter speaker.
 use realfft::RealFftPlanner;
 use std::f32::consts::TAU;
+use std::sync::{Arc, LazyLock};
 
 /// Only steady backgrounds are eligible for automatic trimming. A low
 /// rumble can conceal another voice even when the detector reports silence.
@@ -18,19 +19,46 @@ pub enum Background {
 
 /// Analyse a preselected gap, 16 kHz mono. No decision on ambiguous audio.
 pub fn background_kind(samples: &[f32]) -> Option<Background> {
+    classify(samples, Probe::Core)
+}
+
+/// With no usable VAD boundary, only offer a masked gap for manual listening.
+/// Require a stationary speech-band floor in addition to the normal checks.
+pub fn masked_pause_for_review(samples: &[f32]) -> bool {
+    classify(samples, Probe::Masked) == Some(Background::Review)
+}
+
+/// Only for an already classified review gap. Wider edges can contain a
+/// gust or the preceding vowel. Check for *new* energy inside, without
+/// requiring the edges themselves to match the core noise spectrum.
+pub fn stable_speech_bands(samples: &[f32]) -> bool {
+    classify(samples, Probe::Edges).is_some()
+}
+
+enum Probe {
+    Core,
+    Masked,
+    Edges,
+}
+
+fn classify(samples: &[f32], probe: Probe) -> Option<Background> {
+    let check_bursts = !matches!(probe, Probe::Core);
     const N: usize = 1024;
     if samples.len() < 4800 || !samples.iter().all(|v| v.is_finite()) {
         return None;
     }
-    let mut planner = RealFftPlanner::<f32>::new();
-    let fft = planner.plan_fft_forward(N);
-    let inverse = planner.plan_fft_inverse(N);
+    static FFT: LazyLock<Arc<dyn realfft::RealToComplex<f32>>> =
+        LazyLock::new(|| RealFftPlanner::new().plan_fft_forward(N));
+    static INVERSE: LazyLock<Arc<dyn realfft::ComplexToReal<f32>>> =
+        LazyLock::new(|| RealFftPlanner::new().plan_fft_inverse(N));
+    let (fft, inverse) = (&*FFT, &*INVERSE);
     let mut inverse_scratch = inverse.make_scratch_vec();
     let mut input = fft.make_input_vec();
     let mut bins = fft.make_output_vec();
     let mut scratch = fft.make_scratch_vec();
     let window: [f32; N] =
         std::array::from_fn(|i| 0.5 - 0.5 * (TAU * i as f32 / (N - 1) as f32).cos());
+    let mut speech_bands = Vec::new();
     let mut count = 0;
     let mut dark = 0;
     let mut tonal = 0;
@@ -43,8 +71,10 @@ pub fn background_kind(samples: &[f32]) -> Option<Background> {
     let mut low_frames = 0;
     let mut bass = 0;
     let mut energy = 0.;
-    let mut mid_min = f32::INFINITY;
-    let mut mid_max = 0_f32;
+    // Relative band energy, independent of gain. Include consonants outside
+    // the midrange even under a stationary dominant bass note.
+    let mut bands = Vec::new();
+    let (mut mid_min, mut mid_max) = (f32::INFINITY, 0_f32);
     let (mut mean, mut variance) = (0., 0.);
     // 64 ms Hann windows, 20 ms hop. Each bin spans 15.625 Hz.
     for frame in samples.windows(N).step_by(320) {
@@ -65,6 +95,14 @@ pub fn background_kind(samples: &[f32]) -> Option<Background> {
         let total = sum(0..power.len());
         if total < 1e-5 || !total.is_finite() {
             return None;
+        }
+        if check_bursts {
+            // 375..3875 Hz in 62.5 Hz bands. Quiet syllables can raise only
+            // a few bands while the broadband level stays almost unchanged.
+            speech_bands.push(std::array::from_fn(|i| sum(24 + 4 * i..28 + 4 * i)));
+        }
+        if matches!(probe, Probe::Edges) {
+            continue;
         }
         count += 1;
         // A sustained, low musical tail with almost no energy at 5.5–7.5 kHz.
@@ -91,6 +129,10 @@ pub fn background_kind(samples: &[f32]) -> Option<Background> {
         let mid = sum(40..180);
         mid_min = mid_min.min(mid / total);
         mid_max = mid_max.max(mid / total);
+        bands.push(std::array::from_fn::<_, 56, _>(|i| {
+            let start = 24 + i * 8;
+            sum(start..start + 8) / total
+        }));
         let balance = 10. * (mid / sum(200..400)).log10();
         let delta = balance - mean;
         mean += delta / count as f32;
@@ -134,17 +176,35 @@ pub fn background_kind(samples: &[f32]) -> Option<Background> {
             gust &= strength < 0.46;
         }
     }
+    if check_bursts && !stable_bands(&speech_bands) {
+        return None;
+    }
+    if matches!(probe, Probe::Edges) {
+        return Some(Background::Review);
+    }
     if gust && low_frames * 5 >= count * 4 {
         return Some(Background::Review);
     }
-    if dark * 3 >= count * 2 && tonal >= 6 {
-        // A stable bass note can dominate even through a brief interjection.
-        // A 9 dB rise in the 625–2812 Hz share overrides the majority vote.
-        // Ignore leakage below the same residual floor as the dark-frame test.
-        if mid_max >= 8. * mid_min.max(1.6e-6) {
-            return Some(Background::Review);
+    let tonal_tail = dark * 3 >= count * 2 && tonal >= 6;
+    if tonal_tail && mid_max >= 8. * mid_min.max(1.6e-6) {
+        return Some(Background::Review);
+    }
+    if tonal_tail || diffuse {
+        // A 9 dB attack over the lower quartile in any 125 Hz band vetoes
+        // automatic trimming. Two consecutive frames reject isolated spikes.
+        let mut levels = Vec::with_capacity(count);
+        for i in 0..56 {
+            levels.clear();
+            levels.extend(bands.iter().map(|frame| frame[i]));
+            let peak = levels.windows(2).map(|w| w[0].min(w[1])).fold(0., f32::max);
+            let bed = *levels.select_nth_unstable_by(count / 4, f32::total_cmp).1;
+            if peak >= 8. * bed.max(1.6e-6) {
+                return Some(Background::Review);
+            }
         }
-        return Some(Background::Steady);
+        if tonal_tail {
+            return Some(Background::Steady);
+        }
     }
     if variance >= 1.4_f32.powi(2) * count as f32 || !variance.is_finite() {
         return None;
@@ -156,6 +216,34 @@ pub fn background_kind(samples: &[f32]) -> Option<Background> {
         return masked.then_some(Background::Review);
     }
     diffuse.then_some(Background::Steady)
+}
+
+// Pool four consecutive windows (124 ms). Compare the interior to the
+// median of both edges. A sustained 9 dB rise in any band vetoes the gap.
+fn stable_bands(bands: &[[f32; 56]]) -> bool {
+    const EDGE: usize = 5;
+    let pooled: Vec<[f32; 56]> = bands
+        .windows(4)
+        .map(|frames| std::array::from_fn(|i| frames.iter().map(|frame| frame[i]).sum()))
+        .collect();
+    if pooled.len() <= 2 * EDGE {
+        return false;
+    }
+    (0..56).all(|band| {
+        let mut edges: [f32; 2 * EDGE] = std::array::from_fn(|i| {
+            let index = if i < EDGE {
+                i
+            } else {
+                pooled.len() - 2 * EDGE + i
+            };
+            pooled[index][band]
+        });
+        let floor = *edges.select_nth_unstable_by(EDGE, f32::total_cmp).1;
+        floor > 0.
+            && pooled[EDGE..pooled.len() - EDGE]
+                .iter()
+                .all(|frame| frame[band] < 8. * floor)
+    })
 }
 
 /// Whether the gap passes the background check without individual review.
@@ -227,11 +315,14 @@ mod tests {
             })
             .collect();
         assert!(steady_background(&tone));
-        for (offset, length, level) in [(0, 960, 0.004), (8000, 2400, 0.008), (14400, 4800, 0.012)]
-        {
+        for (offset, length, level, hz) in [
+            (0, 960, 0.004, 950.),
+            (8000, 2400, 0.008, 3500.),
+            (14400, 4800, 0.012, 950.),
+        ] {
             let mut samples = tone.clone();
             for (i, sample) in samples[offset..offset + length].iter_mut().enumerate() {
-                *sample += level * (TAU * 950. * i as f32 / 16000.).sin();
+                *sample += level * (TAU * hz * i as f32 / 16000.).sin();
             }
             assert_eq!(background_kind(&samples), Some(Background::Review));
         }
