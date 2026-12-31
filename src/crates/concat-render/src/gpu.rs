@@ -3302,6 +3302,18 @@ impl WgpuCompositor {
     /// it again from the frame cache, which is quick.
     pub fn shrink_pool(&mut self, share: f64) {
         let keep = (self.pool_budget as f64 * share.clamp(0.0, 1.0)) as u64;
+        if keep == 0 {
+            // At idle no size is in use. Avoid scanning for the oldest
+            // entry once per texture, and retire the upload buffers too.
+            self.pool.clear();
+            self.used.clear();
+            self.idle.clear();
+            self.staging.clear();
+            self.deep_staging.clear();
+            self.pool_bytes = 0;
+            self.pool_textures = 0;
+            return;
+        }
         while self.pool_bytes > keep {
             let oldest = self
                 .pool

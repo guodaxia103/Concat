@@ -279,6 +279,10 @@ impl Prefetcher {
                 (time * 1_000_000.0) as i64
             }
         };
+        let mut queue = lock(&self.lane.queue);
+        if queue.closed {
+            return;
+        }
         let before = lock(&self.shared.cursor).replace(cursor);
         let continues = before.is_some_and(|before| cursor.continues(before, frame_seconds));
         let generation = if continues {
@@ -288,17 +292,15 @@ impl Prefetcher {
         };
         *lock(&self.shared.slack) = frame_seconds;
 
-        let mut queue = lock(&self.lane.queue);
-        if queue.closed {
-            return;
-        }
         let mut queued = lock(&self.shared.queued);
         // Read under `queued`: a job pins its frames before it leaves
         // `queued`, so an instant is in one or the other here, never
         // between them and queued twice.
         let held: Vec<i64> = {
             let mut pinned = lock(&self.shared.pinned);
-            pinned.retain(|(time, _)| !cursor.passed(*time, frame_seconds));
+            // After a jump back, the old frames are still "ahead", but
+            // outside this playback window. Let the pool alone retain them.
+            pinned.retain(|(time, _)| continues && !cursor.passed(*time, frame_seconds));
             pinned.iter().map(|(time, _)| index(*time)).collect()
         };
         if !continues {
@@ -318,24 +320,41 @@ impl Prefetcher {
                     return;
                 }
                 let slack = *lock(&shared.slack);
-                if !lock(&shared.cursor).is_some_and(|now| now.passed(moment.time, slack)) {
-                    let frames: Vec<Arc<Frame>> = moment
+                let passed = lock(&shared.cursor).is_some_and(|now| now.passed(moment.time, slack));
+                let frames = (!passed).then(|| {
+                    moment
                         .frames
                         .iter()
                         .filter_map(|request| shared.pool.frame(request).ok())
-                        .collect();
-                    if current() {
+                        .collect()
+                });
+                // Check under the same lock as a reset: a late decode
+                // must never re-pin or dequeue a new generation's frame.
+                let mut queued = lock(&shared.queued);
+                if current() {
+                    if let Some(frames) = frames {
                         lock(&shared.pinned).push((moment.time, frames));
                     }
-                }
-                if current() {
-                    lock(&shared.queued).retain(|queued| *queued != at);
+                    queued.retain(|queued| *queued != at);
                 }
             }));
         }
         drop(queued);
         drop(queue);
         self.lane.ready.notify_all();
+    }
+
+    /// Drop playback references before trimming the pool or closing a project.
+    /// Other lanes (thumbnails, waveforms, proxies) are independent.
+    pub fn release_ahead(&self) {
+        let mut queue = lock(&self.lane.queue);
+        let mut queued = lock(&self.shared.queued);
+        self.shared.generation.fetch_add(1, Ordering::AcqRel);
+        *lock(&self.shared.cursor) = None;
+        queue.lanes[Priority::Playback as usize].clear();
+        queued.clear();
+        lock(&self.shared.pinned).clear();
+        self.lane.done.notify_all();
     }
 
     /// Queues `job` at `priority`; it runs on a worker when its turn comes.
@@ -631,8 +650,7 @@ mod tests {
         );
         prefetcher.drain();
         assert_eq!(prefetcher.held_ahead(), 8);
-        // Turned round at 14: 15.. are behind it now and go; 11..=14 stay
-        // (14 within a frame's slack), and 13 down to 6 are asked for.
+        // Turned round at 14: the new window requests 13 down to 6.
         prefetcher.advance(
             Cursor {
                 time: 14.0 / fps,
@@ -741,6 +759,15 @@ mod tests {
             "{:?}",
             prefetcher.held_instants()
         );
+        // Seeking back or pausing must not pin the old future indefinitely.
+        prefetcher.advance(cursor(0), 1.0 / fps, moments(0));
+        prefetcher.drain();
+        assert_eq!(prefetcher.held_ahead(), 4);
+        prefetcher.release_ahead();
+        assert_eq!(prefetcher.held_ahead(), 0);
+        prefetcher.advance(cursor(0), 1.0 / fps, moments(0));
+        prefetcher.drain();
+        assert_eq!(prefetcher.held_ahead(), 4, "restart at the same position");
         let _ = std::fs::remove_file(&path);
     }
 

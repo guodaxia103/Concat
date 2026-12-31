@@ -284,11 +284,6 @@ fn close_or_offer(shell: &Shell, app: &App, leave: impl FnOnce()) -> bool {
     false
 }
 
-/// [`run_with_project`], or [`smoke`] when `smoke` is set.
-/// The frames the caches keep between them once the app has gone quiet:
-/// a few seconds of scrubbing around where the monitor is, at its size.
-const IDLE_FRAMES: usize = 96 * 1024 * 1024;
-
 /// How long one callback may hold the window's thread before the log says
 /// so: past about six frames a drag or a click is felt to stick.
 const SLOW_CALLBACK: std::time::Duration = std::time::Duration::from_millis(100);
@@ -3530,7 +3525,7 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     //
     // And once nothing has asked for a frame since the last look, the app
     // has gone quiet: the frame caches go down to a working set around
-    // where the monitor is, the GPU's copies of them to a quarter, and the
+    // where the monitor is, the GPU drops its cached layers, and the
     // memory all of that freed goes back to the system. Open on a 4K
     // project, idle, it held 590 MB, a hundred of it freed and kept by the
     // allocator; the caches fill again as soon as frames are asked for.
@@ -3565,14 +3560,16 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
                 quiet.set((asked, false));
                 return;
             }
-            if trimmed {
-                return;
+            if !trimmed {
+                quiet.set((asked, true));
+                Shell::with(|shell, _| shell.studio.borrow().host.monitor.trim_idle());
             }
-            quiet.set((asked, true));
-            pool.trim(IDLE_FRAMES);
-            Shell::with(|shell, _| shell.studio.borrow().host.monitor.shrink());
-            concat_host::memory::release_freed();
-            log::debug!("memory: quiet, caches trimmed and freed memory returned");
+            // The ten-second reader timeout can expire one sweep after the
+            // frame caches were trimmed. Return those decoder buffers too.
+            if !trimmed || closed > 0 {
+                concat_host::memory::release_freed();
+                log::debug!("memory: quiet, returned freed buffers");
+            }
         },
     );
 

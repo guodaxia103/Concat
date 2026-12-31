@@ -1498,6 +1498,7 @@ fn the_pool_stays_within_its_limits() {
     assert!(gpu.pool_bytes <= gpu.pool_budget / 4);
     gpu.shrink_pool(0.0);
     assert_eq!((gpu.pool_bytes, gpu.pool_textures), (0, 0));
+    assert!(gpu.staging.is_empty() && gpu.deep_staging.is_empty());
     let counted: usize = gpu.pool.values().map(Vec::len).sum();
     assert_eq!(counted, gpu.pool_textures, "the count is the pool's");
 }

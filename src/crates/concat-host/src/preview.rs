@@ -150,11 +150,25 @@ impl Monitor {
     /// still picture needs only the few it shows. Nothing without a GPU.
     pub fn shrink(&self) {
         #[cfg(feature = "gpu")]
+        self.shrink_textures(0.25);
+    }
+
+    #[cfg(feature = "gpu")]
+    fn shrink_textures(&self, share: f64) {
         if let Some(gpu) = self.gpu.as_ref() {
             gpu.lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .shrink_pool(0.25);
+                .shrink_pool(share);
         }
+    }
+
+    /// Once the monitor is quiet, keep just the nearby CPU frames for
+    /// scrubbing. The displayed picture lives outside the GPU layer pool.
+    pub fn trim_idle(&self) {
+        crate::scheduler().release_ahead();
+        self.pool.trim(48 * 1024 * 1024);
+        #[cfg(feature = "gpu")]
+        self.shrink_textures(0.0);
     }
 
     /// A compositor of its own on the window's device, for work off the
@@ -581,7 +595,10 @@ impl Monitor {
     /// Forgets every cached frame, reader and plan, for when the project
     /// closes.
     pub fn clear(&self) {
+        crate::scheduler().release_ahead();
         self.pool.clear();
+        #[cfg(feature = "gpu")]
+        self.shrink_textures(0.0);
         *self
             .plan
             .lock()
