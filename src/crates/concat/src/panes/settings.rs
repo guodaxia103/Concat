@@ -100,6 +100,8 @@ pub enum SettingsMsg {
     /// Make this the model the engine uses.
     ModelActivated(String),
     ModelDownload(String),
+    /// A background check of the installed speech files completed.
+    SpeechChecked,
     ModelCancel(String),
     ModelRemove(String),
     /// A failed download's way round: open the model's first source in
@@ -193,7 +195,9 @@ impl ModelState {
             } else {
                 0.0
             },
-            transferred: if self.unpacking {
+            transferred: if self.unpacking && self.id == concat_speech::sensevoice::ID {
+                t("settings.checkingForUpdates").into()
+            } else if self.unpacking {
                 t("settings.unpacking").into()
             } else {
                 tf(
@@ -209,7 +213,10 @@ impl ModelState {
                 .map(failure_line)
                 .unwrap_or_default()
                 .into(),
-            manual: self.failure.is_some() && model_sources(&self.id).is_some(),
+            manual: (!self.installed
+                && self.id == concat_speech::sensevoice::ID
+                && self.fetched.is_none())
+                || (self.failure.is_some() && model_sources(None, &self.id).is_some()),
         }
     }
 }
@@ -217,8 +224,8 @@ impl ModelState {
 /// What model `id` is called as a file and where it is downloaded from,
 /// whichever list it is on; `None` for one that cannot be installed from
 /// a single file.
-fn model_sources(id: &str) -> Option<(String, Vec<String>)> {
-    concat_speech::Transcriber::model_sources(id)
+fn model_sources(dirs: Option<&concat_host::AppDirs>, id: &str) -> Option<(String, Vec<String>)> {
+    concat_speech::Transcriber::model_sources_for(dirs, id)
         .or_else(|| concat_speech::Speech::model_sources(id))
 }
 
@@ -283,13 +290,23 @@ pub(super) fn chinese_speech(language: Option<&str>) -> bool {
     }
 }
 
-/// Both entry points must resolve the same installed row without writing a
-/// preference. A model explicitly selected in Settings takes priority.
-pub(super) fn speech_index(studio: &Studio, language: Option<&str>) -> usize {
+pub(super) fn compatible_speech(id: &str, language: Option<&str>) -> bool {
+    match language {
+        None | Some("" | "auto") => true,
+        Some(code) if id == concat_speech::sensevoice::ID => {
+            concat_speech::sensevoice::supports(Some(code))
+        }
+        Some(code) if id == concat_speech::parakeet::ID => concat_speech::parakeet::covers(code),
+        Some(code) => code == "en" || !concat_speech::transcribe::english_only(id),
+    }
+}
+
+/// Resolve the same compatible model in both entry points without changing the preference.
+pub(super) fn speech_index(studio: &Studio, language: Option<&str>) -> Option<usize> {
     let rows = installed(&studio.settings.transcribers);
     let preferred = studio.prefs.transcriber_model.as_deref();
     let sense = concat_speech::sensevoice::ID;
-    let compatible = |id: &str| id != sense || concat_speech::sensevoice::supports(language);
+    let compatible = |id: &str| compatible_speech(id, language);
     rows.iter()
         .position(|m| Some(m.id.as_str()) == preferred && compatible(&m.id))
         .or_else(|| {
@@ -297,7 +314,6 @@ pub(super) fn speech_index(studio: &Studio, language: Option<&str>) -> usize {
                 .position(|m| m.id == sense && chinese_speech(language))
         })
         .or_else(|| rows.iter().position(|m| compatible(&m.id)))
-        .unwrap_or(0)
 }
 
 /// The settings sheet's state.
@@ -328,6 +344,8 @@ pub struct SettingsPane {
     server_apply_error: String,
     /// The transcriber models, installed or not.
     pub transcribers: Vec<ModelState>,
+    /// Waiting for the digest of an existing SenseVoice installation.
+    pub(super) checking_speech: bool,
     /// The voice models, installed or not.
     pub voices: Vec<ModelState>,
     /// The Version page's list: the stable releases from 0.2.5 on, newest
@@ -598,32 +616,47 @@ impl SettingsPane {
                 studio.prefs.save(&studio.host.dirs);
                 self.refresh(studio);
             }
-            SettingsMsg::ModelDownload(id) => self.download(&id, studio),
+            SettingsMsg::SpeechChecked => {
+                self.checking_speech = false;
+                if let Some(model) = self.model_mut(concat_speech::sensevoice::ID) {
+                    model.fetched = None;
+                    model.unpacking = false;
+                }
+                self.refresh(studio);
+            }
+            SettingsMsg::ModelDownload(id) => self.download(&id, studio, None),
             SettingsMsg::ModelOpenLink(id) => {
-                if let Some(url) = model_sources(&id).and_then(|(_, urls)| urls.into_iter().next())
+                if let Some(url) = model_sources(Some(&studio.host.dirs), &id)
+                    .and_then(|(_, urls)| urls.into_iter().next())
                     && let Err(error) = platform::open_link(&url)
                 {
                     studio.notify(&error, true);
                 }
             }
             SettingsMsg::ModelChooseFile(id) => {
-                crate::host::pick_files_then(
-                    t("settings.chooseModelFile"),
-                    None,
-                    move |studio, _, _, paths| {
-                        if let Some(path) = paths.into_iter().next() {
-                            studio.handle(Msg::Settings(SettingsMsg::ModelChosen { id, path }));
-                        }
-                    },
-                );
+                let mut title = t("settings.chooseModelFile");
+                if id == concat_speech::sensevoice::ID
+                    && let Some((file, _)) = model_sources(Some(&studio.host.dirs), &id)
+                {
+                    title.push_str(&format!(" ({file})"));
+                }
+                crate::host::pick_files_then(title, None, move |studio, _, _, paths| {
+                    if let Some(path) = paths.into_iter().next() {
+                        studio.handle(Msg::Settings(SettingsMsg::ModelChosen { id, path }));
+                    }
+                });
             }
             // The file goes the way a download does - into the model's
             // partial, checked against the digest, unpacked if it is an
             // archive - so a wrong file is refused the same way.
             SettingsMsg::ModelChosen { id, path } => {
-                if let Some((file, _)) = model_sources(&id) {
+                if let Some((file, _)) = model_sources(Some(&studio.host.dirs), &id) {
                     concat_host::models::supply(&file, path);
-                    self.download(&id, studio);
+                    self.download(
+                        &id,
+                        studio,
+                        (id == concat_speech::sensevoice::ID).then_some(file),
+                    );
                 }
             }
             SettingsMsg::ModelCancel(id) => {
@@ -666,7 +699,7 @@ impl SettingsPane {
                 // The host's account of a failed fetch, when it was the
                 // network or the file and not a cancel or the disk.
                 let failure = result.as_ref().err().and_then(|_| {
-                    model_sources(&id)
+                    model_sources(Some(&studio.host.dirs), &id)
                         .and_then(|(file, _)| concat_host::models::last_failure(&file))
                 });
                 if let Some(model) = self.model_mut(&id) {
@@ -675,6 +708,16 @@ impl SettingsPane {
                     model.failure = failure.clone();
                 }
                 match result {
+                    Ok(())
+                        if id == concat_speech::sensevoice::ID
+                            && model_sources(Some(&studio.host.dirs), &id).is_some() =>
+                    {
+                        // Keep the offline install in the file chooser until
+                        // every component has been verified.
+                        self.refresh(studio);
+                        self.update(SettingsMsg::ModelChooseFile(id), studio);
+                        return;
+                    }
                     Ok(()) => {
                         studio.notify(&t("settings.modelReady"), false);
                         if self.is_transcriber(&id) && studio.prefs.transcriber_model.is_none() {
@@ -1164,13 +1207,29 @@ impl SettingsPane {
             .collect();
         let chosen_transcriber = studio.prefs.transcriber_model.clone();
         let chosen_voice = studio.prefs.tts_model.clone();
-        if let Ok(status) = concat_speech::Transcriber::status(dirs) {
+        if let Ok((status, pending)) = concat_speech::Transcriber::cached_status(dirs) {
+            let id = concat_speech::sensevoice::ID;
+            if pending && !self.checking_speech && !downloading.contains_key(id) {
+                self.checking_speech = true;
+                let dirs = dirs.clone();
+                spawn_long(
+                    move || {
+                        let _ = concat_speech::Transcriber::status(&dirs);
+                    },
+                    |studio, _, _, ()| studio.handle(Msg::Settings(SettingsMsg::SpeechChecked)),
+                );
+            }
             self.transcribers = status
                 .models
                 .iter()
                 .map(|model| {
-                    let (fetched, unpacking) =
-                        downloading.get(&model.id).copied().unwrap_or((None, false));
+                    let (fetched, unpacking) = if self.checking_speech && model.id == id {
+                        // Hold the existing readiness gate until verification
+                        // completes, so no duplicate download or ASR can start.
+                        (Some(0.), true)
+                    } else {
+                        downloading.get(&model.id).copied().unwrap_or((None, false))
+                    };
                     // The fast model is named for what it does, in the
                     // reader's language; whisper's sizes by the engine's
                     // table.
@@ -1303,7 +1362,7 @@ impl SettingsPane {
     }
 
     /// Starts a download on a worker. Its reports come back as messages.
-    fn download(&mut self, id: &str, studio: &Studio) {
+    fn download(&mut self, id: &str, studio: &Studio, supplied_part: Option<String>) {
         let transcriber = self.is_transcriber(id);
         let Some(model) = self.model_mut(id) else {
             return;
@@ -1328,7 +1387,9 @@ impl SettingsPane {
                     };
                     on_ui(move |studio, _, _| studio.handle(Msg::Settings(msg)));
                 };
-                let result = if transcriber {
+                let result = if let Some(file) = supplied_part {
+                    whisper.install_sensevoice_part(&dirs, &file, report)
+                } else if transcriber {
                     whisper.download_model(&dirs, &id, report)
                 } else {
                     speech.download_model(&dirs, &id, report)
@@ -1560,6 +1621,16 @@ mod tests {
         assert_eq!(a.len(), 32);
         assert!(a.bytes().all(|byte| byte.is_ascii_hexdigit()));
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn unsupported_language_requires_a_compatible_installed_model() {
+        assert!(!compatible_speech(
+            concat_speech::sensevoice::ID,
+            Some("fr")
+        ));
+        assert!(compatible_speech("small", Some("fr")));
+        assert!(compatible_speech(concat_speech::sensevoice::ID, None));
     }
 
     #[test]

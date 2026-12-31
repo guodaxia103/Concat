@@ -71,7 +71,7 @@ impl TranscriptPane {
             script: None,
         });
         // Never start a model download on a drop.
-        self.then_listen = model(studio).is_some();
+        self.then_listen = model(studio).is_some() || studio.settings.checking_speech;
         if !self.then_listen || fetched(studio).is_some() {
             self.open_review();
         }
@@ -107,6 +107,8 @@ impl TranscriptPane {
     }
 
     pub(super) fn retry_drop(&mut self, script: Option<String>) {
+        self.failed.clear();
+        self.message.clear();
         if let Some(p) = &mut self.automatic
             && p.state == PlacementState::Stopped
         {
@@ -124,28 +126,36 @@ impl TranscriptPane {
         })
     }
 
-    pub(super) fn check_placement(&mut self, studio: &Studio) {
-        // Undoing just the captions leaves the same recording. Offer a
-        // deliberate restore, never publish again merely because of Undo.
-        if let Some(p) = &mut self.automatic
-            && p.state == PlacementState::Published
-            && !studio.captions.running
-            && doc_view::showing(studio.committed()) == Some(p.sequence)
-            && p.clips == transcript::clips(studio.committed(), p.sequence)
+    // Only a listening worker owns the shared recognizer. Keep Work busy until
+    // Ended so a cancelled worker cannot finish into a replacement's state.
+    pub(super) fn abandon_placement(&mut self) -> bool {
+        let active = self.active_drop();
+        self.automatic = None;
+        active && self.cancel_work()
+    }
+
+    // Returns whether the shared transcriber belongs to the abandoned job.
+    pub(super) fn check_placement(&mut self, doc: &Model, captions_running: bool) -> bool {
+        let Some(p) = &mut self.automatic else {
+            return false;
+        };
+        if !captions_running
+            && doc_view::showing(doc) == Some(p.sequence)
+            && p.clips == transcript::clips(doc, p.sequence)
         {
-            if !protected(studio.committed(), p.sequence) {
-                p.state = PlacementState::Stopped;
+            // Undoing just the captions leaves the same recording. Offer a
+            // deliberate restore, never publish again merely because of Undo.
+            if !protected(doc, p.sequence) {
+                if p.state == PlacementState::Published {
+                    p.state = PlacementState::Stopped;
+                }
+                return false;
             }
-            return;
+            if p.state == PlacementState::Published {
+                return false;
+            }
         }
-        if self
-            .automatic
-            .as_ref()
-            .is_some_and(|p| studio.captions.running || !p.current(studio.committed()))
-        {
-            self.automatic = None;
-            self.then_listen = false;
-        }
+        self.abandon_placement() && !captions_running
     }
 
     pub(super) fn finish_placement(&mut self, studio: &Studio) {
@@ -166,42 +176,85 @@ impl TranscriptPane {
         }
     }
 
+    // A continuous pass may recover speech missed by VAD. Keep unconfirmed
+    // results available to review, but never auto-publish a music-only track.
+    fn supported_speech(&self, doc: &Model) -> bool {
+        let mut confirmed = BTreeMap::new();
+        for (_, placed) in self.said() {
+            let transcript::What::Word(i) = placed.spot.what else {
+                continue;
+            };
+            let clip = placed.spot.clip;
+            let supported = confirmed.entry(clip).or_insert(false);
+            if *supported {
+                continue;
+            }
+            let Some(cut) = doc
+                .items
+                .get(clip)
+                .and_then(|item| concat_footage::edits::cut_of(item))
+            else {
+                return false;
+            };
+            let Some(known) = self.aligned.get(&(cut.media, cut.stream)) else {
+                return false;
+            };
+            *supported = known
+                .said
+                .as_ref()
+                .and_then(|said| said.words.get(i))
+                .is_some_and(|word| voiced(&known.sound, word));
+        }
+        !confirmed.is_empty() && confirmed.values().all(|v| *v)
+    }
+
     pub(super) fn publish_placement(&mut self, studio: &mut Studio) {
-        if !self
+        let Some(p) = self
             .automatic
             .as_ref()
-            .is_some_and(|p| p.state == PlacementState::Queued)
-        {
-            return;
-        }
-        let Some(mut p) = self.automatic.take() else {
+            .filter(|p| p.state == PlacementState::Queued)
+        else {
             return;
         };
         if studio.captions.running || !p.current(studio.committed()) {
+            self.automatic = None;
             return;
         }
+        let sequence = p.sequence;
         self.open_review();
-        if !p.clips.iter().all(|(_, src)| self.facts.contains_key(src)) {
+        self.stop_drop();
+        // The page can be hidden while the message waits. Recheck the current
+        // source windows and project words through the current clip time maps.
+        self.refresh_sources(studio);
+        self.lay(studio);
+        if self.stage(studio) != Stage::Heard || self.split_pending() {
             return;
         }
-        let matched = if let Some(script) = p.script.take() {
+        let script = self.automatic.as_mut().and_then(|p| p.script.take());
+        let matched = if let Some(script) = script {
             let Some(rows) = manuscript::align(&self.rows, &script) else {
-                p.state = PlacementState::Stopped;
-                self.automatic = Some(p);
-                studio.notify(&crate::i18n::t("transcript.scriptMismatch"), false);
+                studio.notify(&t("transcript.scriptMismatch"), false);
                 return;
             };
             Some(rows)
-        } else {
+        } else if self.supported_speech(studio.committed()) {
             None
+        } else {
+            self.message = if self.said().all(|(_, word)| word.text.trim().is_empty()) {
+                t("transcript.nobodySpeaks")
+            } else {
+                t("transcript.listenFirst")
+            };
+            return;
         };
         let rows = matched.as_deref().unwrap_or(&self.rows);
         if let Some(command) =
-            manuscript::publish(studio.committed(), p.sequence, rows, &self.caption_ends)
+            manuscript::publish(studio.committed(), sequence, rows, &self.caption_ends)
             && studio.apply(command).is_some()
         {
-            p.state = PlacementState::Published;
-            self.automatic = Some(p);
+            if let Some(p) = &mut self.automatic {
+                p.state = PlacementState::Published;
+            }
             if matched.is_some() {
                 self.match_script = true;
             }
@@ -251,6 +304,138 @@ mod tests {
         assert!(pending.current(b.doc()));
         b.add_clip(video, lane, 3.0);
         assert!(!pending.current(b.doc()));
+    }
+
+    #[test]
+    fn invalidated_drop_rejects_late_files_without_cancelling_other_captions() {
+        let mut b = Bench::new();
+        let video = b.add_media("speech", MediaKind::Video, 3.);
+        let lane = b.main_lane();
+        b.add_clip(video, lane, 0.);
+        let sequence = doc_view::showing(b.doc()).unwrap();
+        let clips = transcript::clips(b.doc(), sequence);
+        let path = b.doc().media.get(video).unwrap().path.clone();
+        b.add_clip(video, lane, 3.);
+        for (work, running, stop) in [
+            (Work::Recalling, false, false),
+            (Work::Looking, false, false),
+            (Work::Listening, false, true),
+            (Work::Listening, true, false),
+        ] {
+            let mut pane = TranscriptPane {
+                work,
+                then_listen: true,
+                automatic: Some(Placement {
+                    sequence,
+                    clips: clips.clone(),
+                    state: PlacementState::Recognizing,
+                    script: None,
+                }),
+                ..Default::default()
+            };
+            let job = Arc::clone(&pane.cancel);
+            let result = || Found {
+                job: Arc::clone(&job),
+                source: clips[0].1,
+                path: path.clone(),
+                revision: Revision::of(Path::new(&path)),
+                what: Learnt::Unheard,
+            };
+            assert_eq!(pane.check_placement(b.doc(), running), stop);
+            assert!(job.load(Ordering::Relaxed));
+            assert!(!pane.waits() && pane.automatic.is_none());
+            assert_eq!(pane.work, work);
+            assert!(!pane.accept(b.doc(), result()));
+            pane.cancel = Arc::default();
+            assert!(!pane.accept(b.doc(), result()));
+            assert!(pane.unheard.is_empty());
+        }
+    }
+
+    #[test]
+    fn failed_reads_wait_for_explicit_retry_and_keep_completed_sources() {
+        let mut b = Bench::new();
+        let lane = b.main_lane();
+        for (name, at) in [("ok", 0.), ("retry", 3.)] {
+            let video = b.add_media(name, MediaKind::Video, 3.);
+            b.add_clip(video, lane, at);
+        }
+        let seq = doc_view::showing(b.doc()).unwrap();
+        let clips = transcript::clips(b.doc(), seq);
+        let (ok, failed) = (clips[0].1, clips[1].1);
+        let mut pane = TranscriptPane::default();
+        let heard = || Learnt::Known(cut_tests::speech_facts(&[1.]));
+        pane.remember(ok, "ok".into(), None, heard());
+        pane.remember(
+            failed,
+            "retry".into(),
+            None,
+            Learnt::Failed("unreadable".into()),
+        );
+        assert!(pane.pending_reads(b.doc()).is_empty());
+        assert!(!pane.facts.contains_key(&failed));
+        pane.retry_drop(None);
+        assert_eq!(pane.pending_reads(b.doc()), [(failed, "retry".into())]);
+        pane.remember(failed, "retry".into(), None, heard());
+        assert!(pane.pending_reads(b.doc()).is_empty());
+        assert_eq!(pane.facts.len(), 2);
+    }
+
+    #[test]
+    fn queued_rows_follow_move_trim_and_speed_before_publication() {
+        use concat_doc::commands::{ClipMove, Edge};
+        use concat_doc::model::Speed;
+        let mut b = Bench::new();
+        let video = b.add_media("voice", MediaKind::Video, 4.);
+        let item = b.add_clip(video, b.main_lane(), 0.);
+        let seq = doc_view::showing(b.doc()).unwrap();
+        let source = transcript::clips(b.doc(), seq)[0].1;
+        let mut pane = TranscriptPane {
+            facts: Facts::from([(source, cut_tests::speech_facts(&[1.]))]),
+            ..Default::default()
+        };
+        pane.lay_document(b.doc(), None, None);
+        for edit in [
+            Command::MoveClips {
+                moves: vec![ClipMove {
+                    item,
+                    start: doc_view::tick(5.),
+                    lane: None,
+                }],
+            },
+            Command::TrimClip {
+                item,
+                edge: Edge::Head,
+                delta: TickDur::from_millis(500).unwrap(),
+                ripple: true,
+            },
+            Command::SetClipSpeed {
+                item,
+                speed: Speed::new(2, 1).unwrap(),
+                ripple: false,
+            },
+        ] {
+            b.apply(&edit);
+            pane.lay_document(b.doc(), None, None);
+            assert!(pane.supported_speech(b.doc()));
+            let command =
+                manuscript::publish(b.doc(), seq, &pane.rows, &pane.caption_ends).unwrap();
+            let (published, _) = made(&b.document, &command).unwrap();
+            let caption = published
+                .items
+                .iter()
+                .find(|(_, clip)| published.is_caption(clip))
+                .unwrap()
+                .1;
+            let heard = caption.heard.unwrap();
+            assert_eq!(heard.clip, item);
+            assert_eq!(heard.from, doc_view::tick(1.));
+        }
+        Arc::make_mut(&mut pane.facts.get_mut(&source).unwrap().sound)
+            .speech
+            .clear();
+        pane.lay_document(b.doc(), None, None);
+        assert!(!pane.supported_speech(b.doc()));
     }
 
     #[test]

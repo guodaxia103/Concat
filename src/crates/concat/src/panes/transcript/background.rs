@@ -6,19 +6,80 @@
 use super::{AtomicBool, Ordering, Path, Pauses, Said, Sound, Word};
 use concat_media::samples::{AudioDecoder, AudioOptions, SampleFormat};
 
+use concat_footage::store::{Fact, Key, Store};
 use concat_footage::transcript::BackgroundGap;
-use concat_speech::sensevoice::{Background, background_kind};
+use concat_speech::sensevoice::{
+    Background, background_kind, masked_pause_for_review, stable_speech_bands,
+    suppress_floor_for_vad,
+};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 const TAIL: f64 = 0.30;
+
+fn level(sound: &Sound, x: f64, y: f64, percent: usize) -> Option<i32> {
+    let mut db = sound.levels_in(x, y).to_vec();
+    let k = db.len() * percent / 100;
+    (!db.is_empty()).then(|| i32::from(*db.select_nth_unstable(k).1))
+}
+
+fn sentence_end(left: &Word) -> bool {
+    left.text
+        .trim_end()
+        .ends_with(['。', '！', '？', '!', '?', '.'])
+}
+
+// A loud motor can leave an entire sentence unmarked by VAD. Only consider
+// a fully transcribed gap with strong tokens, a lower noise floor and no
+// detected speech between the two protected word boundaries.
+fn masked_window(sound: &Sound, said: &Said, left: &Word, right: &Word) -> Option<(f64, f64)> {
+    let (a, b) = (left.end, right.start);
+    if !(0.85..=1.8).contains(&(b - a))
+        || !(left.confidence >= 0.95 && right.confidence >= 0.95)
+        || !sentence_end(left)
+        || a < 0.45
+        || b + 0.45 > sound.seconds
+    {
+        return None;
+    }
+    if !said
+        .heard
+        .iter()
+        .any(|&(start, end)| start <= left.start && end >= right.end)
+    {
+        return None;
+    }
+    // VAD can trail an adjacent word. Trim to its edge, but veto an
+    // independent voice anywhere inside the protected interval.
+    let (mut start, mut end) = (a + 0.10, b - 0.10);
+    let i = sound.speech.partition_point(|&(_, y)| y <= start);
+    for &(x, y) in &sound.speech[i..] {
+        if x >= end {
+            break;
+        }
+        if x <= a && y <= a + 0.35 {
+            start = start.max(y);
+        } else if y >= b && x >= b - 0.35 {
+            end = end.min(x);
+        } else {
+            return None;
+        }
+    }
+    if end - start < 0.60 {
+        return None;
+    }
+    let bed = level(sound, a, b, 50)?;
+    ((-30..=-19).contains(&bed)
+        && level(sound, a - 0.45, a, 75).is_some_and(|v| v >= bed + 2)
+        && level(sound, b, b + 0.45, 75).is_some_and(|v| v >= bed + 2)
+        && level(sound, a + 0.1, b - 0.15, 95).is_some_and(|v| v <= bed + 4))
+    .then_some((start, end))
+}
 
 fn candidate(sound: &Sound, left: &Word, right: &Word) -> Option<(f64, f64, bool)> {
     if !(0.65..=1.8).contains(&(right.start - left.end))
         || left.confidence < 0.85
         || right.confidence < 0.85
-        || !left
-            .text
-            .trim_end()
-            .ends_with(['。', '！', '？', '!', '?', '.'])
+        || !sentence_end(left)
     {
         return None;
     }
@@ -34,11 +95,7 @@ fn candidate(sound: &Sound, left: &Word, right: &Word) -> Option<(f64, f64, bool
     {
         return None;
     }
-    let level = |x, y, percent: usize| {
-        let mut db = sound.levels_in(x, y).to_vec();
-        let k = db.len() * percent / 100;
-        (!db.is_empty()).then(|| i32::from(*db.select_nth_unstable(k).1))
-    };
+    let level = |a, b, p| level(sound, a, b, p);
     let bed = level(a, b, 50)?;
     let before = level(left.end - 0.45, left.end, 75)?;
     let after = level(right.start, right.start + 0.45, 75)?;
@@ -52,12 +109,52 @@ fn candidate(sound: &Sound, left: &Word, right: &Word) -> Option<(f64, f64, bool
     Some((a, b, contrast < 4 || rise > 5))
 }
 
-fn verify(
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Checked {
+    probes: u64,
+    gaps: Vec<BackgroundGap>,
+}
+
+impl Fact for Checked {
+    const KIND: &'static str = "background";
+    const VERSION: u32 = 3;
+}
+
+enum Check {
+    Masked,
+    Core {
+        marginal: bool,
+        edges: Option<(f64, f64)>,
+    },
+}
+
+struct Probe {
+    from: f64,
+    to: f64,
+    check: Check,
+    gap: BackgroundGap,
+}
+
+impl Probe {
+    fn bounds(&self) -> (f64, f64) {
+        if let Check::Core {
+            edges: Some((a, b)),
+            ..
+        } = self.check
+        {
+            (self.from.min(a), self.to.max(b))
+        } else {
+            (self.from, self.to)
+        }
+    }
+}
+
+fn read(
     file: &Path,
     stream: Option<u32>,
     (start, end): (f64, f64),
     cancel: &AtomicBool,
-) -> Option<Background> {
+) -> Option<Vec<f32>> {
     let duration = end - start;
     let mut audio = AudioDecoder::open(
         file,
@@ -82,57 +179,227 @@ fn verify(
     if samples.len() + 2 < (duration * 16000.).round() as usize {
         return None;
     }
-    background_kind(&samples)
+    Some(samples)
+}
+
+/// Only retry short, loud clips where the first detector found no speech.
+/// Pre-emphasis is temporary. The original waveform, levels and media cache
+/// stay untouched. Do not treat a solitary transient as a speaker.
+pub(super) fn retry_empty(
+    dirs: &concat_host::dirs::AppDirs,
+    file: &Path,
+    stream: Option<u32>,
+    sound: &mut Sound,
+    cancel: &AtomicBool,
+) {
+    if !sound.speech.is_empty()
+        || !(3.0..=120.0).contains(&sound.seconds)
+        || cancel.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    let Some(floor) = level(sound, 0., sound.seconds, 10) else {
+        return;
+    };
+    if !(-32..=-20).contains(&floor)
+        || !level(sound, 0., sound.seconds, 95).is_some_and(|v| v >= floor + 5)
+    {
+        return;
+    }
+    let Some(raw) = read(file, stream, (0., sound.seconds), cancel) else {
+        return;
+    };
+    let detect = |samples: &[f32]| {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let spans = concat_speech::transcribe::speech_in(dirs, samples).ok()?;
+        (spans.len() >= 2 && spans.iter().map(|(a, b)| b - a).sum::<f64>() >= 1.5).then_some(spans)
+    };
+    let mut emphasized = raw.clone();
+    for i in 1..raw.len() {
+        emphasized[i] = ((raw[i] - 0.75 * raw[i - 1]) * 1.75).clamp(-1., 1.);
+    }
+    let spans = detect(&emphasized);
+    drop(emphasized);
+    if let Some(spans) = spans.or_else(|| {
+        let filtered = suppress_floor_for_vad(&raw, cancel)?;
+        detect(&filtered)
+    }) {
+        sound.speech = spans;
+    }
 }
 
 pub(super) fn find(
+    dirs: &concat_host::AppDirs,
     file: &Path,
     stream: Option<u32>,
     sound: &Sound,
     said: &Said,
     cancel: &AtomicBool,
 ) -> Vec<BackgroundGap> {
-    let mut gaps = Vec::new();
+    let mut probes = Vec::new();
     if let Some(first) = said.words.first()
         && (0.5..=1.5).contains(&first.start)
         && first.confidence >= 0.75
         && said.heard.first().is_some_and(|range| range.0 <= 0.)
         && sound.speech.first().is_some_and(|s| s.0 >= first.start)
         && !cancel.load(Ordering::Relaxed)
-        && verify(file, stream, (0., first.start - 0.08), cancel) == Some(Background::Review)
     {
         // A missed opening word is especially costly. Never preselect.
-        gaps.push(BackgroundGap {
-            start: 0.,
-            end: first.start,
-            review: true,
+        probes.push(Probe {
+            from: 0.,
+            to: first.start - 0.08,
+            check: Check::Core {
+                marginal: true,
+                edges: None,
+            },
+            gap: BackgroundGap {
+                start: 0.,
+                end: first.start,
+                review: true,
+            },
         });
     }
     for w in said.words.windows(2) {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
+        let edges = (w[0].end + 0.06, w[1].start - 0.22);
         let Some((start, end, marginal)) = candidate(sound, &w[0], &w[1]) else {
+            if let Some((start, end)) = masked_window(sound, said, &w[0], &w[1]) {
+                probes.push(Probe {
+                    from: edges.0,
+                    to: edges.1,
+                    check: Check::Masked,
+                    gap: BackgroundGap {
+                        start,
+                        end,
+                        review: true,
+                    },
+                });
+            }
             continue;
         };
         // Under strong noise VAD may release late. Inspect more audio than
         // the cut but never move the cut into either voiced stretch.
         let short = end - start < 0.6;
-        let probe = (
-            (start - 0.06).min(w[0].end + 0.16).max(0.),
-            end - tail(short) + 0.04,
-        );
-        if let Some(kind) = verify(file, stream, probe, cancel)
-            && (!marginal || kind == Background::Review)
-        {
-            gaps.push(BackgroundGap {
+        probes.push(Probe {
+            from: (start - 0.06).min(w[0].end + 0.16).max(0.),
+            to: end - tail(short) + 0.04,
+            check: Check::Core {
+                marginal,
+                edges: (w[1].start - w[0].end >= 0.85).then_some(edges),
+            },
+            gap: BackgroundGap {
                 start,
                 end,
-                review: short || kind == Background::Review,
+                review: short,
+            },
+        });
+    }
+    if probes.is_empty() || cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    let mut hash = DefaultHasher::new();
+    for probe in &probes {
+        for time in [probe.from, probe.to, probe.gap.start, probe.gap.end] {
+            ((time * 16000.).round() as u64).hash(&mut hash);
+        }
+        std::mem::discriminant(&probe.check).hash(&mut hash);
+        if let Check::Core { marginal, edges } = probe.check {
+            (marginal, edges.map(|(a, b)| (a.to_bits(), b.to_bits()))).hash(&mut hash);
+        }
+        probe.gap.review.hash(&mut hash);
+    }
+    let signature = hash.finish();
+    let store = Store::open(dirs);
+    let key = Key::of(file).ok();
+    let which = format!(
+        "{}{}",
+        stream.unwrap_or(0),
+        concat_speech::SENSEVOICE_REVISION
+    );
+    if let Some(checked) = key
+        .as_ref()
+        .and_then(|key| store.get::<Checked>(key, &which))
+        && checked.probes == signature
+    {
+        return checked.gaps;
+    }
+    let mut checked = Checked {
+        probes: signature,
+        gaps: Vec::new(),
+    };
+    let mut complete = true;
+    // Coalesce nearby candidates without decoding the entire file between
+    // distant sentences. Keep at most 16 seconds of mono samples per read.
+    let mut rest = probes.as_slice();
+    while let Some(first) = rest.first() {
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let (mut from, mut to) = first.bounds();
+        let mut n = 1;
+        while let Some(next) = rest.get(n) {
+            let (a, b) = next.bounds();
+            if a > to + 3. || b.max(to) - from.min(a) > 16. {
+                break;
+            }
+            from = from.min(a);
+            to = to.max(b);
+            n += 1;
+        }
+        let batch = &rest[..n];
+        rest = &rest[n..];
+        let Some(samples) = read(file, stream, (from, to), cancel) else {
+            complete = false;
+            continue;
+        };
+        let index = |t: f64| (((t - from) * 16000.).round() as usize).min(samples.len());
+        for probe in batch {
+            if cancel.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
+            let Some(audio) = samples.get(index(probe.from)..index(probe.to)) else {
+                continue;
+            };
+            let review = match probe.check {
+                Check::Masked if masked_pause_for_review(audio) => true,
+                Check::Masked => continue,
+                Check::Core { marginal, edges } => {
+                    let Some(kind) = background_kind(audio) else {
+                        continue;
+                    };
+                    if kind == Background::Review {
+                        if let Some((a, b)) = edges
+                            && !samples
+                                .get(index(a)..index(b))
+                                .is_some_and(stable_speech_bands)
+                        {
+                            continue;
+                        }
+                        true
+                    } else if marginal {
+                        continue;
+                    } else {
+                        probe.gap.review
+                    }
+                }
+            };
+            checked.gaps.push(BackgroundGap {
+                review,
+                ..probe.gap
             });
         }
     }
-    gaps
+    if let Some(key) = key
+        && complete
+        && !cancel.load(Ordering::Relaxed)
+    {
+        store.put(&key, &which, &checked);
+    }
+    checked.gaps
 }
 
 fn tail(short: bool) -> f64 {
@@ -193,6 +460,36 @@ mod tests {
             confidence: 0.98,
             keyword: false,
         }
+    }
+
+    #[test]
+    fn missing_vad_requires_a_contiguous_transcript_and_no_voice_near_the_gap() {
+        let mut sound = Sound {
+            seconds: 3.,
+            levels: (0..300)
+                .map(|i| if (100..200).contains(&i) { -25 } else { -23 })
+                .collect(),
+            speech: vec![],
+        };
+        let (left, right) = (word(0.8, 1.), word(2., 2.2));
+        let mut said = Said::default();
+        said.heard = vec![(0., 1.1), (1.9, 3.)];
+        assert_eq!(masked_window(&sound, &said, &left, &right), None);
+        said.heard = vec![(0., 3.)];
+        assert_eq!(
+            masked_window(&sound, &said, &left, &right),
+            Some((1.1, 1.9))
+        );
+        sound.speech.push((0., 1.28));
+        assert_eq!(
+            masked_window(&sound, &said, &left, &right),
+            Some((1.28, 1.9))
+        );
+        sound.speech.push((1.35, 1.55));
+        assert_eq!(masked_window(&sound, &said, &left, &right), None);
+        sound.speech.clear();
+        sound.levels[140..158].fill(-18);
+        assert_eq!(masked_window(&sound, &said, &left, &right), None);
     }
 
     #[test]

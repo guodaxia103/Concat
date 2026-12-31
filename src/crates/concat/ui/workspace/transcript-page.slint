@@ -214,16 +214,6 @@ export global Transcript {
     }
 }
 
-// The blue controls are local to the manuscript. Other panes keep their theme.
-global Manuscript {
-    out property <color> ink: Theme.dark ? #f7f8fb : Theme.fg;
-    out property <color> muted: Theme.dark ? #abb5c6 : Theme.fg-muted;
-    out property <color> rule: Theme.dark ? #282b30 : Theme.line;
-    out property <color> deleted: Theme.dark ? #ff767d : #b62836;
-    out property <color> active: #2549f6;
-    out property <color> button: Theme.dark ? #222529 : Theme.field;
-}
-
 export component ReviewAction inherits Rectangle {
     in property <string> label;
     in property <bool> primary;
@@ -234,14 +224,15 @@ export component ReviewAction inherits Rectangle {
     min-width: Math.max(minimum, caption.preferred-width + 16px);
     border-radius: 5px;
     opacity: enabled ? 1 : 0.42;
-    background: primary ? (hit.has-hover ? #405fff : #284bfa) : (hit.has-hover ? #353940 : #25292f);
+    background: primary ? (hit.has-hover ? Theme.accent-hover : Theme.accent)
+        : (hit.has-hover ? Theme.field-hover : Theme.field);
     accessible-role: button;
     accessible-label: label;
     accessible-enabled: root.enabled;
     accessible-action-default => { if (root.enabled) { root.clicked(); } }
     caption := Text {
         text: root.label;
-        color: white;
+        color: root.primary ? Theme.on-accent : Theme.fg;
         font-size: 12px;
         vertical-alignment: center;
         horizontal-alignment: center;
@@ -260,15 +251,15 @@ export component TickBox inherits Rectangle {
     height: 16px;
     border-radius: 4px;
     border-width: 1px;
-    border-color: root.checked ? Manuscript.active : (Theme.dark ? #30343a : Theme.line-strong);
-    background: root.checked ? Manuscript.active : transparent;
+    border-color: root.checked ? Theme.accent : Theme.line-strong;
+    background: root.checked ? Theme.accent : transparent;
     accessible-role: checkbox;
     accessible-checked: root.checked;
     accessible-action-default => { root.toggled(); }
     if root.checked: Icon {
         glyph: Glyph.check;
         size: 12px;
-        tint: white;
+        tint: Theme.on-accent;
     }
     TouchArea {
         mouse-cursor: pointer;
@@ -280,7 +271,7 @@ export component TickBox inherits Rectangle {
 export component ReviewOption inherits Rectangle {
     in property <string> label;
     in property <bool> checked;
-    in property <color> ink: Manuscript.muted;
+    in property <color> ink: Theme.fg-muted;
     callback toggled();
     min-height: 20px;
     min-width: 22px;
@@ -309,7 +300,7 @@ export component ReviewOption inherits Rectangle {
 
 // Local 24-unit line drawings for manuscript actions.
 component ReviewIcon inherits Path {
-    in property <color> ink: Manuscript.muted;
+    in property <color> ink: Theme.fg-muted;
     width: 15px;
     height: 15px;
     viewbox-width: 24;
@@ -318,6 +309,89 @@ component ReviewIcon inherits Path {
     stroke-width: root.width / 12;
     stroke-line-cap: round;
     stroke-line-join: round;
+}
+
+component WordChip inherits Rectangle {
+    in property <TranscriptWordData> word;
+    in property <int> line;
+    in property <int> index;
+    callback pressed();
+
+    property <bool> selected: Transcript.checked-rows[root.line] || Transcript.selected(root.line, root.index);
+    property <bool> playing: Transcript.playing-line == root.line && Transcript.playing-word == root.index;
+    property <bool> quiet: root.word.kind == TranscriptKind.pause || root.word.kind == TranscriptKind.sound;
+    property <bool> under: Transcript.dragging
+        && Transcript.drag-x >= self.absolute-position.x
+        && Transcript.drag-x < self.absolute-position.x + self.width
+        && Transcript.drag-y >= self.absolute-position.y
+        && Transcript.drag-y < self.absolute-position.y + self.height;
+    changed under => {
+        if (root.under) {
+            Transcript.dragged(root.line, root.index);
+        }
+    }
+
+    width: label.preferred-width + (root.quiet ? 14px : 5px);
+    height: 24px;
+    background: root.selected ? Theme.accent : transparent;
+
+    // The chip a pause is, and the ground of the word being said.
+    Rectangle {
+        x: root.quiet ? 2px : 0px;
+        y: 3px;
+        width: parent.width - 2 * self.x;
+        height: parent.height - 6px;
+        border-radius: Theme.r-xs;
+        background: root.selected ? transparent
+            : root.playing ? Theme.accent-soft
+            : touch.has-hover ? Theme.field-hover
+            : root.quiet ? Theme.field
+            : transparent;
+    }
+
+    label := Text {
+        text: root.word.kind == TranscriptKind.sound ? "…" : root.word.text;
+        color: root.selected ? Theme.on-accent
+            : root.word.kind == TranscriptKind.word ? Theme.fg
+            : Theme.fg-muted;
+        font-size: root.quiet ? Theme.fs-sm : Theme.fs-prose;
+        font-family: root.quiet ? Theme.font-technical : Theme.font;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    if root.word.kind == TranscriptKind.filler && !root.selected: Rectangle {
+        x: 2px;
+        y: parent.height - 4px;
+        width: parent.width - 5px;
+        height: 1px;
+        background: Theme.warn;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: text;
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.cancel) {
+                Transcript.dragging = false;
+                return;
+            }
+            if (event.button != PointerEventButton.left) {
+                return;
+            }
+            if (event.kind == PointerEventKind.down) {
+                Transcript.pressed(root.line, root.index, event.modifiers.shift);
+                root.pressed();
+            } else if (event.kind == PointerEventKind.up) {
+                Transcript.dragging = false;
+            }
+        }
+        moved => {
+            if (!self.pressed) { return; }
+            Transcript.drag-x = self.absolute-position.x + self.mouse-x;
+            Transcript.drag-y = self.absolute-position.y + self.mouse-y;
+            Transcript.dragging = true;
+        }
+    }
 }
 
 component TranscriptRow inherits Rectangle {
@@ -351,9 +425,9 @@ component TranscriptRow inherits Rectangle {
         height: parent.height - 4px;
         border-radius: 8px;
         border-width: root.marking && !root.pause && Transcript.playing-line == root.index ? 1px : 0px;
-        border-color: Theme.dark ? #dfe4ee : #3458c9;
+        border-color: Theme.accent;
         background: root.chosen || (Transcript.highlight-enabled && Transcript.playing-line == root.index) || (!root.pause && !root.suggested && root.checked)
-            ? (Theme.dark ? #181e30 : #e6edff) : (hit.has-hover ? Manuscript.rule : transparent);
+            ? Theme.accent-soft : (hit.has-hover ? Theme.line : transparent);
         hit := TouchArea {
             mouse-cursor: pointer;
             clicked => { Transcript.seek-row(root.index); root.pressed(); }
@@ -368,7 +442,7 @@ component TranscriptRow inherits Rectangle {
         x: root.inset + (root.marking ? 0px : 24px);
         width: Math.max(46px, self.preferred-width);
         text: root.line.time;
-        color: Manuscript.muted;
+        color: Theme.fg-muted;
         font-size: 11px;
         vertical-alignment: center;
     }
@@ -379,11 +453,11 @@ component TranscriptRow inherits Rectangle {
         height: 20px;
         width: root.suggested ? Math.min(parent.width * 0.35, label.preferred-width + 12px) : 0px;
         border-radius: 4px;
-        background: #533978;
+        background: Theme.accent-soft;
         label := Text {
             text: root.line.suggestion;
             font-size: 11px;
-            color: white;
+            color: Theme.fg;
             horizontal-alignment: center;
             vertical-alignment: center;
             overflow: elide;
@@ -396,7 +470,7 @@ component TranscriptRow inherits Rectangle {
         x: badge.x + badge.width + (root.suggested ? 6px : 0px);
         width: Math.max(1px, parent.width - self.x - root.trailing);
         text: root.pause || root.marking ? "" : root.line.text;
-        color: root.suggested && root.checked ? #4065ff : Transcript.flagged[root.index] ? #ec9831 : Manuscript.ink;
+        color: root.suggested && root.checked ? Theme.fg-muted : Transcript.flagged[root.index] ? Theme.warn : Theme.fg;
         // Keep the last character of a short sentence on the same line in narrow docks.
         font-size: self.width < 168px && root.line.text.character-count >= 11 ? 13px : 14px;
         font-weight: 400;
@@ -407,7 +481,7 @@ component TranscriptRow inherits Rectangle {
         x: sentence.x; width: sentence.width;
         height: parent.height - 12px;
         text: root.line.text;
-        color: Manuscript.ink;
+        color: Theme.fg;
         font-size: sentence.font-size;
         font-weight: 400;
         wrap: word-wrap;
@@ -415,8 +489,8 @@ component TranscriptRow inherits Rectangle {
         vertical-alignment: center;
         read-only: true;
         enabled: false;
-        selection-foreground-color: #151719;
-        selection-background-color: root.index == Transcript.current-hit ? #ffac24 : #ffde4c;
+        selection-foreground-color: root.index == Transcript.current-hit ? Theme.on-accent : Theme.fg;
+        selection-background-color: root.index == Transcript.current-hit ? Theme.accent : Theme.field-active;
         property <int> start: Transcript.match-starts[root.index];
         property <int> end: self.start + Transcript.match-length;
         init => { self.set-selection-offsets(self.start, self.end); }
@@ -456,7 +530,7 @@ component TranscriptRow inherits Rectangle {
         x: sentence.x;
         width: sentence.preferred-width;
         height: 1px;
-        background: #4065ff;
+        background: Theme.fg-muted;
     }
     if root.marking && !root.pause: Rectangle {
         x: sentence.x;
@@ -468,14 +542,14 @@ component TranscriptRow inherits Rectangle {
             width: root.cell - 4px;
             height: 32px;
             border-radius: 5px;
-            background: root.line.marked[i] ? (Theme.dark ? #f3f6fa : #daf6fb)
-                : mark.has-hover ? Theme.field-hover : Manuscript.button;
+            background: root.line.marked[i] ? Theme.accent
+                : mark.has-hover ? Theme.field-hover : Theme.field;
             accessible-role: button;
             accessible-label: ch;
             accessible-action-default => { Transcript.toolbar-action(10, root.index, i, ""); }
             Text {
                 text: ch;
-                color: root.line.marked[i] ? #08747f : Manuscript.ink;
+                color: root.line.marked[i] ? Theme.on-accent : Theme.fg;
                 font-size: 14px;
                 horizontal-alignment: center;
                 vertical-alignment: center;
@@ -492,11 +566,11 @@ component TranscriptRow inherits Rectangle {
         height: 20px;
         width: Math.clamp(pause-label.preferred-width + 10px, 32px, 62px);
         border-radius: 4px;
-        background: root.line.suggestion != "" ? #775021 : #2a4576;
+        background: root.line.suggestion != "" ? Theme.accent-soft : Theme.field;
         pause-label := Text {
             text: root.line.suggestion != "" ? root.line.suggestion : I18n.t("transcript.silence");
             overflow: elide;
-            color: white;
+            color: Theme.fg;
             font-size: 10px;
             horizontal-alignment: center;
             vertical-alignment: center;
@@ -505,7 +579,7 @@ component TranscriptRow inherits Rectangle {
             x: parent.width + 8px;
             width: Math.clamp(root.width - sentence.x - self.x - root.trailing, 0px, 64px);
             height: 1px;
-            background: root.checked ? Manuscript.active : Manuscript.muted;
+            background: root.checked ? Theme.accent : Theme.fg-muted;
             for pos in [0, 1, 2, 3]: Rectangle {
                 x: pos < 2 ? pos * 5px : parent.width - (3 - pos) * 5px;
                 width: 1px;
@@ -516,7 +590,7 @@ component TranscriptRow inherits Rectangle {
                 height: 20px;
                 text: root.line.words[0].text;
                 font-size: 14px;
-                color: root.checked ? #395cff : Manuscript.muted;
+                color: root.checked ? Theme.fg : Theme.fg-muted;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
@@ -527,7 +601,7 @@ component TranscriptRow inherits Rectangle {
         x: root.width - self.width - 6px;
         y: (root.height - self.height) / 2;
         border-radius: 4px;
-        background: remove.has-hover ? Theme.danger : Theme.dark ? #2b2f34 : Theme.field-hover;
+        background: remove.has-hover ? Theme.danger-soft : Theme.field-hover;
         accessible-role: button;
         accessible-label: I18n.t("transcript.cutOut") + " " + root.line.time;
         accessible-action-default => { self.cut(); }
@@ -535,7 +609,7 @@ component TranscriptRow inherits Rectangle {
             root.pressed();
             Transcript.toolbar-action(24, root.index, 0, root.line.text);
         }
-        Icon { glyph: Glyph.trash; size: 14px; tint: remove.has-hover ? white : Manuscript.ink; }
+        Icon { glyph: Glyph.trash; size: 14px; tint: remove.has-hover ? Theme.danger : Theme.fg; }
         remove := TouchArea {
             mouse-cursor: pointer;
             clicked => { parent.cut(); }
@@ -556,17 +630,16 @@ component TranscriptRow inherits Rectangle {
         }
         clicked => { self.merge(); }
         if seam.has-hover: Rectangle {
-            property <color> cyan: Theme.dark ? #53f6fd : #007d89;
             x: 6px;
             width: parent.width - 12px;
             height: 1px;
-            background: self.cyan;
+            background: Theme.accent;
             Rectangle {
                 width: Math.max(80px, caption.preferred-width + 32px);
                 height: 24px;
                 border-radius: 12px;
-                background: Theme.dark ? #151719 : Theme.panel;
-                border-color: parent.cyan;
+                background: Theme.panel;
+                border-color: Theme.accent;
                 border-width: 1px;
                 ReviewIcon {
                     x: 10px; width: 13px; height: 13px;
@@ -597,8 +670,8 @@ component QuickCutTool inherits Rectangle {
     horizontal-stretch: 1;
     border-radius: 6px;
     border-width: 1px;
-    border-color: root.active ? Manuscript.active : root.primary ? transparent : Manuscript.rule;
-    background: touch.has-hover ? Theme.field-hover : root.primary ? Manuscript.button : transparent;
+    border-color: root.active ? Theme.accent : root.primary ? transparent : Theme.line;
+    background: touch.has-hover ? Theme.field-hover : root.primary ? Theme.field : transparent;
     opacity: root.enabled ? 1 : 0.48;
     accessible-role: button;
     accessible-label: root.label;
@@ -611,20 +684,20 @@ component QuickCutTool inherits Rectangle {
             if root.glyph == Glyph.text-mark: ReviewIcon {
                 width: 15px;
                 height: 15px;
-                ink: Manuscript.ink;
+                ink: Theme.fg;
                 commands: "M11 3H6Q3 3 3 6V18Q3 21 6 21H18Q21 21 21 18V13 M10 11L18 3Q21 1 22 5L13 14L9 15Z";
             }
             if root.glyph == Glyph.captions: ReviewIcon {
                 width: 15px;
                 height: 15px;
-                ink: Manuscript.ink;
+                ink: Theme.fg;
                 commands: "M14 5H5Q2 5 2 8V18Q2 21 5 21H18Q21 21 21 18V10 M6 12H9M12 12H17M6 16H12M15 16H17 M19 1L20 4L23 5L20 6L19 9L18 6L15 5L18 4Z";
             }
         }
         Text {
             text: root.label;
             font-size: 12px;
-            color: Manuscript.ink;
+            color: Theme.fg;
             vertical-alignment: center;
             overflow: elide;
             min-width: 0px;
@@ -646,13 +719,13 @@ component QuickCutTool inherits Rectangle {
         y: 3px;
         glyph: root.glyph;
         size: 15px;
-        tint: Manuscript.muted;
+        tint: Theme.fg-muted;
     }
     if !root.primary: Text {
         y: 20px;
         height: 15px;
         text: root.label;
-        color: Manuscript.muted;
+        color: Theme.fg-muted;
         font-size: Math.clamp(Math.floor((root.width - 3px) / 1px
             / (root.glyph == Glyph.alert ? 5 : 4)), 8, 11) * 1px;
         horizontal-alignment: center;
@@ -786,9 +859,11 @@ component ShortRow inherits Rectangle {
 export component TranscriptPage inherits Rectangle {
     in property <bool> task-rail;
     property <bool> stacked: root.width < 326px;
-    // The compact interface has no task rail. Keep the native sections
-    // there only, never inside a manuscript subpage.
-    property <bool> native-sections: !root.task-rail && root.tool < 0;
+    // Keep the native word gestures separate from the sentence caret.
+    property <bool> word-mode: root.tool == 7;
+    property <bool> native-sections: root.word-mode || (!root.task-rail && root.tool < 0);
+    property <bool> can-cut: root.tool < 0 || root.word-mode;
+    changed word-mode => { Transcript.dragging = false; }
     property <int> tool: -1;
     property <string> query;
     property <bool> simplify: Transcript.popup == 7;
@@ -833,7 +908,8 @@ export component TranscriptPage inherits Rectangle {
     changed dirty => { if (!self.dirty) { self.leave-warning = false; } }
     property <[string]> tool-labels: [I18n.t("transcript.scriptMatch"), I18n.t("transcript.fixMispronunciation"),
         I18n.t("transcript.sensitiveWordCheck"), I18n.t("transcript.findReplace"),
-        I18n.t("transcript.segmentationEdit"), I18n.t("transcript.subtitleHighlight"), I18n.t("transcript.manuscriptEdit")];
+        I18n.t("transcript.segmentationEdit"), I18n.t("transcript.subtitleHighlight"), I18n.t("transcript.manuscriptEdit"),
+        I18n.t("transcript.wordEdit")];
     property <int> sequence: Transcript.turned;
     changed sequence => { self.show-removed = false; Transcript.dismiss(); self.writing = -1; self.tool = -1; }
     property <string> published-text: Transcript.manuscript;
@@ -877,7 +953,7 @@ export component TranscriptPage inherits Rectangle {
         self.tool = self.tool == index ? -1 : index;
         if (self.tool == 2) { Transcript.toolbar-action(2,0,0,""); }
     }
-    background: Theme.dark ? #151719 : Theme.panel;
+    background: Theme.panel;
     init => {
         if (self.line-dirty) { self.tool = 6; }
         Transcript.shown(true);
@@ -929,6 +1005,16 @@ export component TranscriptPage inherits Rectangle {
                     label: I18n.t("transcript.manuscriptEdit");
                     enabled: !root.retry;
                     clicked => { root.open-tool(6); }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Button {
+                        square: true;
+                        glyph: Glyph.rows;
+                        label: I18n.t("transcript.wordEdit");
+                        enabled: !root.retry;
+                        clicked => { root.open-tool(7); }
+                    }
                 }
             }
             tools := HorizontalLayout {
@@ -990,13 +1076,20 @@ export component TranscriptPage inherits Rectangle {
             Text {
                 horizontal-stretch: 1;
                 text: root.tool-labels[root.tool];
-                color: Manuscript.ink;
+                color: Theme.fg;
                 vertical-alignment: center;
                 horizontal-alignment: center;
                 font-size: 14px;
                 overflow: elide;
             }
-            if root.tool != 6 && !Transcript.can-undo-review: Rectangle { width: 28px; }
+            if root.word-mode: Button {
+                square: root.stacked;
+                glyph: Glyph.plus;
+                label: I18n.t("transcript.makeShort");
+                enabled: Transcript.from-line >= 0 && !Transcript.framing;
+                clicked => { Transcript.make-short(); }
+            }
+            if root.tool != 6 && !root.word-mode && !Transcript.can-undo-review: Rectangle { width: 28px; }
             if root.tool == 6: ReviewAction {
                 label: I18n.t("transcript.condense");
                 primary: root.simplify;
@@ -1192,7 +1285,7 @@ export component TranscriptPage inherits Rectangle {
 
         if Transcript.stage != TranscriptStage.silent: Rectangle {
             height: 1px;
-            background: Manuscript.rule;
+            background: Theme.line;
         }
 
         if root.retry: VerticalLayout {
@@ -1205,7 +1298,7 @@ export component TranscriptPage inherits Rectangle {
                 Icon { glyph: Glyph.alert; tint: Theme.danger; size: 15px; }
                 Text {
                     text: I18n.t("captions.listEmptyTitle");
-                    color: Manuscript.ink;
+                    color: Theme.fg;
                     font-size: 13px;
                     vertical-alignment: center;
                     horizontal-stretch: 1;
@@ -1220,13 +1313,13 @@ export component TranscriptPage inherits Rectangle {
             }
             Text {
                 text: I18n.t("transcript.chooseMethod");
-                color: Manuscript.muted;
+                color: Theme.fg-muted;
                 font-size: 12px;
                 wrap: word-wrap;
             }
             for label[i] in [I18n.t("transcript.transcribe"), I18n.t("transcript.scriptMatch")]: Rectangle {
                 height: root.height < 390px ? 44px : 72px;
-                background: touch.has-hover ? Theme.field-hover : Theme.dark ? #1e2024 : Theme.field;
+                background: touch.has-hover ? Theme.field-hover : Theme.field;
                 border-radius: 8px;
                 accessible-role: button;
                 accessible-label: label;
@@ -1239,11 +1332,11 @@ export component TranscriptPage inherits Rectangle {
                     spacing: 6px;
                     VerticalLayout {
                         alignment: center;
-                        Icon { glyph: i == 0 ? Glyph.sparkle : Glyph.text-mark; size: 18px; tint: Manuscript.ink; }
+                        Icon { glyph: i == 0 ? Glyph.sparkle : Glyph.text-mark; size: 18px; tint: Theme.fg; }
                     }
                     Text {
                         text: label;
-                        color: Manuscript.ink;
+                        color: Theme.fg;
                         font-size: 15px;
                         vertical-alignment: center;
                         overflow: elide;
@@ -1356,6 +1449,11 @@ export component TranscriptPage inherits Rectangle {
                 horizontal-alignment: center;
                 wrap: word-wrap;
             }
+            Button {
+                block: true;
+                label: I18n.t("transcript.transcribe");
+                clicked => { Transcript.listen(); }
+            }
         }
 
         if root.has-text && root.tool == 6: VerticalLayout {
@@ -1405,7 +1503,7 @@ export component TranscriptPage inherits Rectangle {
                     x: options.controls-end + 8px; width: options.width - self.x - 8px;
                     y: warning.y; height: warning.height;
                     text: I18n.t1("transcript.longLines", "\{self.count}");
-                    color: #ec9831; font-size: 12px;
+                    color: Theme.warn; font-size: 12px;
                     vertical-alignment: center; overflow: elide;
                 }
             }
@@ -1414,12 +1512,12 @@ export component TranscriptPage inherits Rectangle {
                 padding-right: 10px;
                 Text {
                     text: I18n.t("transcript.applyBeforeBack");
-                    color: #ec9831;
+                    color: Theme.warn;
                     font-size: 12px;
                     wrap: word-wrap;
                 }
             }
-            Rectangle { height: 1px; background: Manuscript.rule; }
+            Rectangle { height: 1px; background: Theme.line; }
             Rectangle { height: 6px; }
             // Keep times and pauses out of editable text. Only mount the active
             // editor, and retain its draft when the list recycles an offscreen row.
@@ -1449,19 +1547,19 @@ export component TranscriptPage inherits Rectangle {
                         property <bool> long: root.warn-length && !entry.removed && !self.pause
                             && Transcript.over-limit(self.editing ? root.draft : entry.text, root.limit) > 0;
                         height: Math.max(40px, (entry.removed ? struck.preferred-height : copy.preferred-height) + 18px);
-                        background: self.editing || self.current ? (Theme.dark ? #1b2235 : #e6edff)
-                            : tap.has-hover ? Manuscript.rule : transparent;
+                        background: self.editing || self.current ? Theme.accent-soft
+                            : tap.has-hover ? Theme.line : transparent;
                         if self.long: Rectangle {
                             x: 3px; width: 2px; height: parent.height - 16px;
-                            background: #ec9831; border-radius: 1px;
+                            background: Theme.warn; border-radius: 1px;
                         }
                         tag := Rectangle {
                             x: stamp.x + stamp.width + 4px;
                             height: 19px;
                             width: entry.suggestion != "" && !parent.pause ? tag-text.preferred-width + 10px : 0px;
-                            clip: true; border-radius: 4px; background: #493863;
+                            clip: true; border-radius: 4px; background: Theme.accent-soft;
                             tag-text := Text {
-                                text: entry.suggestion; color: #ebddff; font-size: 11px;
+                                text: entry.suggestion; color: Theme.fg; font-size: 11px;
                                 vertical-alignment: center; horizontal-alignment: center;
                             }
                         }
@@ -1469,7 +1567,7 @@ export component TranscriptPage inherits Rectangle {
                             visible: entry.removed;
                             x: copy.x; width: copy.width;
                             text: @markdown("~~\{entry.text}~~");
-                            default-color: Manuscript.deleted;
+                            default-color: Theme.danger;
                             vertical-alignment: center;
                             default-font-size: 14px;
                             accessible-role: button;
@@ -1489,7 +1587,7 @@ export component TranscriptPage inherits Rectangle {
                         stamp := Text {
                             x: 10px; width: Math.max(46px, self.preferred-width);
                             text: entry.time;
-                            font-size: 11px; color: entry.removed ? Manuscript.deleted : parent.current ? #819fff : Manuscript.muted;
+                            font-size: 11px; color: entry.removed ? Theme.danger : parent.current ? Theme.fg : Theme.fg-muted;
                             vertical-alignment: center;
                             TouchArea {
                                 mouse-cursor: pointer;
@@ -1502,7 +1600,7 @@ export component TranscriptPage inherits Rectangle {
                             width: Math.max(1px, parent.width - self.x - 12px);
                             text: parent.editing ? root.draft : entry.text;
                             opacity: parent.editing || parent.pause ? 0 : 1;
-                            color: parent.long ? #e7ae68 : Manuscript.ink;
+                            color: parent.long ? Theme.warn : Theme.fg;
                             vertical-alignment: center; wrap: word-wrap;
                             font-size: 14px; font-weight: 400;
                         }
@@ -1512,13 +1610,13 @@ export component TranscriptPage inherits Rectangle {
                             spacing: 9px;
                             Text {
                                 text: (entry.suggestion != "" ? entry.suggestion : I18n.t("transcript.silence")) + "  " + entry.words[0].text;
-                                color: Manuscript.muted; font-size: 11px; vertical-alignment: center;
+                                color: Theme.fg-muted; font-size: 11px; vertical-alignment: center;
                             }
                             Rectangle {
                                 horizontal-stretch: 1;
                                 Rectangle {
                                     y: (parent.height - self.height) / 2;
-                                    height: 1px; background: Manuscript.rule;
+                                    height: 1px; background: Theme.line;
                                 }
                             }
                         }
@@ -1532,7 +1630,7 @@ export component TranscriptPage inherits Rectangle {
                             TextInput {
                                 init => { self.focus(); }
                                 text <=> root.draft;
-                                color: Manuscript.ink; font-size: 14px;
+                                color: Theme.fg; font-size: 14px;
                                 wrap: word-wrap; single-line: false;
                                 vertical-alignment: center;
                             }
@@ -1564,7 +1662,7 @@ export component TranscriptPage inherits Rectangle {
                 spacing: 6px; padding: 8px; alignment: end;
                 if !root.can-submit: Text {
                     text: !root.same-row ? I18n.t("transcript.noReviewChange") : "\{root.draft.character-count}/256";
-                    color: #ff8078; font-size: 12px; overflow: elide; vertical-alignment: center;
+                    color: Theme.danger; font-size: 12px; overflow: elide; vertical-alignment: center;
                 }
                 ReviewAction { label: I18n.t("common.cancel"); clicked => { root.writing = -1; resume.focus(); } }
                 ReviewAction { primary: true; label: I18n.t("transcript.confirmBreaks"); enabled: root.can-submit; clicked => { root.finish-line(); } }
@@ -1573,7 +1671,7 @@ export component TranscriptPage inherits Rectangle {
         if root.has-text && root.tool == 5: HorizontalLayout {
             padding: 10px;
             spacing: 6px;
-            Text { text: I18n.t1("transcript.markHint","\{Transcript.mark-count}"); font-size: 12px; color: Manuscript.muted; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
+            Text { text: I18n.t1("transcript.markHint","\{Transcript.mark-count}"); font-size: 12px; color: Theme.fg-muted; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
             if Transcript.mark-count > 0: ReviewAction {
                 label: I18n.t("transcript.clearMarks");
                 clicked => { Transcript.toolbar-action(21,0,0,""); }
@@ -1581,17 +1679,17 @@ export component TranscriptPage inherits Rectangle {
         }
         if root.has-text && root.tool == 2: VerticalLayout {
             spacing: 5px;
-            if Transcript.current-terms != "": Text { text: I18n.t1("transcript.hitTerms",Transcript.current-terms); color: #ec9831; font-size: 13px; wrap: word-wrap; }
+            if Transcript.current-terms != "": Text { text: I18n.t1("transcript.hitTerms",Transcript.current-terms); color: Theme.warn; font-size: 13px; wrap: word-wrap; }
             padding: 10px;
             Text {
                 text: Transcript.finds == 0 ? I18n.t("transcript.noTerms") : I18n.t1("transcript.foundTerms", "\{Transcript.finds}");
                 font-size: 14px;
-                color: Transcript.finds == 0 ? Manuscript.ink : #ec9831;
+                color: Transcript.finds == 0 ? Theme.fg : Theme.warn;
                 wrap: word-wrap;
             }
             Text {
                 text: I18n.t("transcript.localTerms");
-                color: Manuscript.muted;
+                color: Theme.fg-muted;
                 font-size: 12px;
                 wrap: word-wrap;
             }
@@ -1650,7 +1748,7 @@ export component TranscriptPage inherits Rectangle {
                 // Never past the page, with nothing selected in it: up there
                 // the key deletes clips.
                 if (event.text == Key.Delete || event.text == Key.Backspace) {
-                    if (root.tool < 0 && (Transcript.from-line >= 0 || Transcript.checked-count > 0)) {
+                    if (root.can-cut && (Transcript.from-line >= 0 || Transcript.checked-count > 0)) {
                         Transcript.cut-selected();
                     }
                     return accept;
@@ -1659,7 +1757,7 @@ export component TranscriptPage inherits Rectangle {
                     Transcript.select-none();
                     return accept;
                 }
-                if (root.tool < 0 && event.text == "a" && event.modifiers.control) {
+                if (root.can-cut && event.text == "a" && event.modifiers.control) {
                     Transcript.select-all();
                     return accept;
                 }
@@ -1695,8 +1793,52 @@ export component TranscriptPage inherits Rectangle {
                 for line[index] in Transcript.lines: TouchArea {
                     scroll-event(e) => { return bar.discrete(e.delta-y); }
                     width: list.visible-width;
-                    height: row.height;
+                    height: root.word-mode ? words.preferred-height : row.height;
+                    words := HorizontalLayout {
+                        visible: root.word-mode;
+                        width: parent.width;
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-bottom: 8px;
+                        spacing: 8px;
+                        VerticalLayout {
+                            alignment: start;
+                            Text {
+                                width: 46px;
+                                height: 24px;
+                                text: line.time;
+                                color: Transcript.playing-line == index ? Theme.fg : Theme.fg-muted;
+                                font-family: Theme.font-technical;
+                                font-size: Theme.fs-sm;
+                                vertical-alignment: center;
+                                TouchArea {
+                                    mouse-cursor: pointer;
+                                    enabled: line.words.length > 0;
+                                    clicked => {
+                                        Transcript.pressed(index, 0, false);
+                                        Transcript.pressed(index, line.words.length - 1, true);
+                                        keys.focus();
+                                    }
+                                }
+                            }
+                            if line.suggestion != "": Text {
+                                text: line.suggestion;
+                                color: Theme.fg;
+                                font-size: Theme.fs-sm;
+                            }
+                        }
+                        FlexboxLayout {
+                            horizontal-stretch: 1;
+                            for piece[i] in root.word-mode ? line.words : []: WordChip {
+                                word: piece;
+                                line: index;
+                                index: i;
+                                pressed => { keys.focus(); }
+                            }
+                        }
+                    }
                     row := TranscriptRow {
+                        visible: !root.word-mode;
                         width: parent.width;
                         line: line;
                         index: index;
@@ -1742,7 +1884,7 @@ export component TranscriptPage inherits Rectangle {
             // A selection dragged past an end of the page pulls it along.
             Timer {
                 interval: 40ms;
-                running: Transcript.dragging
+                running: root.word-mode && Transcript.dragging
                     && (Transcript.drag-y < list.absolute-position.y
                         || Transcript.drag-y > list.absolute-position.y + list.height);
                 triggered => {
@@ -1752,11 +1894,11 @@ export component TranscriptPage inherits Rectangle {
             }
         }
 
-        if root.has-text && root.tool < 0 && Transcript.popup != 4 && (Transcript.invalid-count > 0 || Transcript.checked-count > 0 || Transcript.from-line >= 0): Rectangle {
+        if root.has-text && root.can-cut && Transcript.popup != 4 && (Transcript.invalid-count > 0 || Transcript.checked-count > 0 || Transcript.from-line >= 0): Rectangle {
             height: 41px;
             clip: true;
-            background: Theme.dark ? #151719 : Theme.panel;
-            Rectangle { y: 0px; height: 1px; background: Manuscript.rule; }
+            background: Theme.panel;
+            Rectangle { y: 0px; height: 1px; background: Theme.line; }
             if Transcript.invalid-count > 0: TickBox {
                 x: root.width < 300px ? 8px : 16px;
                 y: (parent.height - self.height) / 2;
@@ -1778,7 +1920,7 @@ export component TranscriptPage inherits Rectangle {
                 full-label := Text { visible: false; text: parent.full; font-size: parent.font-size; }
                 short-label := Text { visible: false; text: parent.short; font-size: parent.font-size; }
                 accessible-label: self.invalid-only ? self.full : I18n.t1("transcript.removeDuration", Transcript.selected-time);
-                color: Manuscript.muted;
+                color: Theme.fg-muted;
                 font-size: 11px;
                 vertical-alignment: center;
                 overflow: elide;
@@ -1795,7 +1937,7 @@ export component TranscriptPage inherits Rectangle {
                     width: actions.button-width;
                     height: 24px;
                     border-radius: 5px;
-                    background: i == 1 ? Manuscript.active : #2b2e33;
+                    background: i == 1 ? Theme.accent : Theme.field;
                     opacity: !act.enabled ? 0.48 : act.has-hover ? 0.82 : 1;
                     accessible-role: button;
                     accessible-label: i == 1 ? I18n.t("transcript.cutOut") : label;
@@ -1807,7 +1949,7 @@ export component TranscriptPage inherits Rectangle {
                     }
                     Text {
                         text: label;
-                        color: white;
+                        color: i == 1 ? Theme.on-accent : Theme.fg;
                         font-size: 12px;
                         horizontal-alignment: center;
                         vertical-alignment: center;

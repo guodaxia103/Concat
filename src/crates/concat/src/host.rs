@@ -548,7 +548,7 @@ fn deliver<T: Send + 'static>(
 }
 
 /// [`deliver`] with the publish after `then` chosen by the caller.
-fn deliver_then<T: Send + 'static>(
+pub(crate) fn deliver_then<T: Send + 'static>(
     epoch: Option<u64>,
     result: T,
     then: impl FnOnce(&mut Studio, &App, &Models, T) + Send + 'static,

@@ -158,9 +158,9 @@ component CaptionStyleTile inherits Rectangle {
             }
 
             Text {
-                text: root.card.motion == "" ? "静态 · \{root.card.id}"
-                    : "动画 · \{root.card.id}";
-                color: Theme.fg-dim;
+                text: root.card.motion == "" ? I18n.t1("captions.staticStyle", root.card.id)
+                    : I18n.t1("captions.animatedStyle", root.card.id);
+                color: Theme.fg-muted;
                 font-size: Theme.fs-sm;
                 vertical-alignment: center;
                 overflow: elide;
@@ -171,10 +171,11 @@ component CaptionStyleTile inherits Rectangle {
             width: 58px;
             height: 32px;
             border-radius: Theme.r-sm;
-            background: Theme.accent-soft;
+            background: apply.has-hover ? Theme.accent-hover : Theme.accent;
 
             Text {
                 text: I18n.t("common.apply");
+                overflow: elide;
                 color: Theme.on-accent;
                 font-size: Theme.fs;
                 font-weight: Theme.weight-title;

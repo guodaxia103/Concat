@@ -3,6 +3,7 @@
 
 import { ListView } from "std-widgets.slint";
 import { Transcript, TranscriptLineData, TranscriptKind, ReviewOption, ReviewAction } from "transcript-page.slint";
+import { Theme } from "../theme/theme.slint";
 import { I18n } from "../i18n.slint";
 import { Glyph } from "../icons.slint";
 import { Button } from "../primitives/modal.slint";
@@ -23,13 +24,13 @@ component Entry inherits Rectangle {
     public function focus-input() { input.focus(); }
     height: 36px;
     border-radius: 5px;
-    background: #15171a;
+    background: Theme.field;
     border-width: 1px;
-    border-color: input.has-focus ? #375bfe : #33363c;
+    border-color: input.has-focus ? Theme.accent : Theme.line-strong;
     if root.value == "": Text {
         x: 12px;
-        width: parent.width - 24px;
-        color: #8f949f;
+        width: input.width;
+        color: Theme.fg-muted;
         font-size: 13px;
         vertical-alignment: center;
         text: root.placeholder;
@@ -40,7 +41,9 @@ component Entry inherits Rectangle {
         width: parent.width - 24px - (root.navigate ? 108px : 0px);
         height: parent.height;
         vertical-alignment: center;
-        color: white;
+        color: Theme.fg;
+        selection-background-color: Theme.accent;
+        selection-foreground-color: Theme.on-accent;
         font-size: 14px;
         single-line: true;
         accessible-label: root.label;
@@ -72,7 +75,7 @@ component Entry inherits Rectangle {
         Text {
             text: "\{Transcript.find}/\{Transcript.finds}";
             horizontal-alignment: center; vertical-alignment: center;
-            color: #bec3cd; font-size: 12px; overflow: elide;
+            color: Theme.fg-muted; font-size: 12px; overflow: elide;
         }
         Button {
             square: true; ghost: true; glyph: Glyph.chevron-right;
@@ -144,7 +147,7 @@ export component TranscriptTools inherits FocusScope {
     property <string> last-query;
     init => { root.focus(); }
     if root.match: Rectangle {
-        background: #000000ad;
+        background: Theme.overlay;
         TouchArea { scroll-event(e) => { return accept; } }
     }
     if root.simplify: TouchArea { clicked => { Transcript.dismiss(); } }
@@ -160,11 +163,11 @@ export component TranscriptTools inherits FocusScope {
         y: root.match ? (parent.height - self.height)/2
             : Math.max(8px, Math.min(Transcript.anchor-y, parent.height - self.height - 8px));
         clip: true;
-        background: root.split ? #2c2f34 : #16181c;
+        background: Theme.raised;
         border-radius: 12px;
-        border-color: #34373c;
+        border-color: Theme.line-strong;
         border-width: 1px;
-        drop-shadow-color: #00000058;
+        drop-shadow-color: Theme.scrim;
         drop-shadow-blur: 18px;
         TouchArea { }
         if root.simplify: VerticalLayout {
@@ -174,24 +177,24 @@ export component TranscriptTools inherits FocusScope {
                 spacing: 5px;
                 ReviewOption {
                     label: I18n.t("transcript.silence") + " (" + Transcript.suggestions[0] + ")";
-                    ink: #f2f4fa;
+                    ink: Theme.fg;
                     checked: root.silence;
                     toggled => { root.silence = !root.silence; }
                 }
                 ReviewOption {
                     label: I18n.t("transcript.repeats") + " (" + Transcript.suggestions[1] + ")";
-                    ink: #f2f4fa;
+                    ink: Theme.fg;
                     checked: root.repeats;
                     toggled => { root.repeats = !root.repeats; }
                 }
                 ReviewOption {
                     label: I18n.t("transcript.hesitations") + " (" + Transcript.suggestions[2] + ")";
-                    ink: #f2f4fa;
+                    ink: Theme.fg;
                     checked: root.hesitation;
                     toggled => { root.hesitation = !root.hesitation; }
                 }
             }
-            Rectangle { height: 1px; background: #2b2d31; }
+            Rectangle { height: 1px; background: Theme.line; }
             HorizontalLayout {
                 spacing: 6px;
                 alignment: end;
@@ -217,7 +220,7 @@ export component TranscriptTools inherits FocusScope {
             vertical-alignment: center;
             text: root.match ? I18n.t("transcript.inputScript") : root.split ? I18n.t("transcript.splitHint")
                 : root.search ? I18n.t("transcript.findTitle") : I18n.t("transcript.fixMispronunciation");
-            color: root.split ? #c3c8d2 : white;
+            color: root.split ? Theme.fg-muted : Theme.fg;
             font-size: root.split ? 12px : 14px;
             wrap: word-wrap;
         }
@@ -225,21 +228,21 @@ export component TranscriptTools inherits FocusScope {
             width: 32px; height: 32px;
             x: parent.width - 40px; y: root.search ? 14px : 6px;
             border-radius: 5px;
-            background: close.has-hover ? #373a41 : transparent;
+            background: close.has-hover ? Theme.field-hover : transparent;
             accessible-role: button;
             accessible-label: I18n.t("common.cancel");
             accessible-action-default => { Transcript.dismiss(); }
-            Text { text: "×"; color: #c2c6cd; font-size: 17px; horizontal-alignment: center; vertical-alignment: center; }
+            Text { text: "×"; color: Theme.fg-muted; font-size: 17px; horizontal-alignment: center; vertical-alignment: center; }
             close := TouchArea { mouse-cursor: pointer; clicked => { Transcript.dismiss(); } }
         }
         if root.match: Rectangle {
             y: 44px;
             height: parent.height - self.y;
-            Rectangle { height: 1px; y: 0; background: #292c32; }
+            Rectangle { height: 1px; y: 0; background: Theme.line; }
             if root.input == "": Text {
                 x: 16px; y: 14px; width: parent.width - 32px;
                 text: I18n.t("transcript.pasteScript");
-                font-size: 14px; color: #8f949f; wrap: word-wrap;
+                font-size: 14px; color: Theme.fg-muted; wrap: word-wrap;
             }
             scroll := PanelFlickable {
                 // Text selection owns the pointer, so the non-interactive
@@ -260,7 +263,9 @@ export component TranscriptTools inherits FocusScope {
                     height: scroll.content-height;
                     font-size: 14px;
                     text <=> root.input;
-                    color: white;
+                    color: Theme.fg;
+                    selection-background-color: Theme.accent;
+                    selection-foreground-color: Theme.on-accent;
                     wrap: word-wrap;
                     single-line: false;
                     vertical-alignment: top;
@@ -280,10 +285,10 @@ export component TranscriptTools inherits FocusScope {
                 spacing: 6px;
                 Text {
                     text: root.pending ? I18n.t("transcript.scriptMismatch") : I18n.t("transcript.matchTip");
-                    font-size: 12px; color: root.pending ? #ffae73 : #a5adbe;
+                    font-size: 12px; color: root.pending ? Theme.warn : Theme.fg-muted;
                     horizontal-stretch: 1; wrap: word-wrap; vertical-alignment: center;
                 }
-                Text { text: "\{root.input.character-count}/5000"; color: root.input.character-count > 5000 ? #ff8078 : #cdd3de; vertical-alignment: center; font-size: 11px; }
+                Text { text: "\{root.input.character-count}/5000"; color: root.input.character-count > 5000 ? Theme.danger : Theme.fg-muted; vertical-alignment: center; font-size: 11px; }
             }
             HorizontalLayout {
                 x: parent.width - 236px; width: 220px; height: 28px; y: parent.height - 44px;
@@ -324,11 +329,11 @@ export component TranscriptTools inherits FocusScope {
             }
             HorizontalLayout {
                 height: 32px;
-                Text { text: I18n.t("transcript.replacement"); font-size: 12px; color: #bec3cd; vertical-alignment: center; horizontal-stretch: 1; }
+                Text { text: I18n.t("transcript.replacement"); font-size: 12px; color: Theme.fg-muted; vertical-alignment: center; horizontal-stretch: 1; }
                 spacing: 5px;
                 if Transcript.has-text(root.last-query) && Transcript.finds == 0: Text {
                     text: I18n.t("captions.nothingMatched");
-                    font-size: 12px; color: #bec3cd; vertical-alignment: center; overflow: elide;
+                    font-size: 12px; color: Theme.fg-muted; vertical-alignment: center; overflow: elide;
                 }
             }
             replacement-field := Entry {
@@ -363,12 +368,12 @@ export component TranscriptTools inherits FocusScope {
                 spacing: 8px;
                 Text {
                     text: root.valid ? Transcript.lines[root.line].time + "    " + Transcript.lines[root.line].text : "";
-                    color: #c0c6d2; font-size: 12px; overflow: elide; horizontal-stretch: 1;
+                    color: Theme.fg-muted; font-size: 12px; overflow: elide; horizontal-stretch: 1;
                     vertical-alignment: center;
                 }
                 Text {
                     text: "\{root.input.character-count}/256";
-                    color: root.input.character-count > 256 ? #ff8078 : #bec3cd;
+                    color: root.input.character-count > 256 ? Theme.danger : Theme.fg-muted;
                     font-size: 11px; vertical-alignment: center;
                 }
             }
@@ -378,7 +383,7 @@ export component TranscriptTools inherits FocusScope {
                 value <=> root.input;
                 submit => { root.apply-fix(); }
             }
-            Text { text: I18n.t("transcript.textOnly"); font-size: 12px; color: #b6bdc8; wrap: word-wrap; vertical-alignment: center; }
+            Text { text: I18n.t("transcript.textOnly"); font-size: 12px; color: Theme.fg-muted; wrap: word-wrap; vertical-alignment: center; }
             HorizontalLayout {
                 spacing: 8px;
                 ReviewAction { label: I18n.t("transcript.dubLine"); enabled: root.valid-line; clicked => { Transcript.toolbar-action(13,root.line,0,root.input); Transcript.dismiss(); } }
@@ -404,12 +409,12 @@ export component TranscriptTools inherits FocusScope {
                     property <int> columns: Math.max(1,Math.floor(body.width / 36px));
                     height: Math.max(50px, body.preferred-height + 12px)
                         + (root.line == i && line.words.length > 1 && line.words[1].kind != TranscriptKind.sound ? Math.ceil(line.words.length / self.columns)*30px : 0px);
-                    background: root.line == i ? #263251 : pick.has-hover ? #34383e : transparent;
+                    background: root.line == i ? Theme.accent-soft : pick.has-hover ? Theme.field-hover : transparent;
                     property <length> head: Math.max(50px,body.preferred-height + 12px);
-                    stamp := Text { x: 14px; y: 0; height: parent.head; width: Math.max(46px, self.preferred-width); text: line.time; font-size: 11px; color: #bdc5d3; vertical-alignment: center; }
+                    stamp := Text { x: 14px; y: 0; height: parent.head; width: Math.max(46px, self.preferred-width); text: line.time; font-size: 11px; color: Theme.fg-muted; vertical-alignment: center; }
                     body := Text {
                         x: stamp.x + stamp.width + 8px; y: 0; height: parent.head; width: parent.width - self.x - 14px;
-                        text: line.text; font-size: 14px; color: white; wrap: word-wrap; vertical-alignment: center;
+                        text: line.text; font-size: 14px; color: Theme.fg; wrap: word-wrap; vertical-alignment: center;
                     }
                     pick := TouchArea {
                         scroll-event(e) => { return split-bar.discrete(e.delta-y); }
@@ -422,8 +427,8 @@ export component TranscriptTools inherits FocusScope {
                         for token[j] in line.words: Rectangle {
                             x: Math.mod(j,parent.cols)*36px; y: Math.floor(j/parent.cols)*30px;
                             width: 32px; height: 25px; border-radius: 4px;
-                            background: root.boundary == j+1 ? #284bfa : #343941;
-                            Text { text: token.text; font-size: 12px; color: white; overflow: elide; horizontal-alignment: center; vertical-alignment: center; }
+                            background: root.boundary == j+1 ? Theme.accent : Theme.field;
+                            Text { text: token.text; font-size: 12px; color: root.boundary == j+1 ? Theme.on-accent : Theme.fg; overflow: elide; horizontal-alignment: center; vertical-alignment: center; }
                             TouchArea {
                                 enabled: j+1 < line.words.length && line.words[j+1].kind != TranscriptKind.sound;
                                 mouse-cursor: self.enabled ? pointer : default;
@@ -449,7 +454,7 @@ export component TranscriptTools inherits FocusScope {
                     Text {
                         text: root.boundary < Transcript.lines[root.line].words.length && Transcript.lines[root.line].words[root.boundary].kind != TranscriptKind.sound ?
                             I18n.t1("transcript.afterWord",Transcript.lines[root.line].words[root.boundary - 1].text) : "—";
-                        color: white; font-size: 12px; horizontal-stretch: 1; horizontal-alignment: center; vertical-alignment: center; overflow: elide;
+                        color: Theme.fg; font-size: 12px; horizontal-stretch: 1; horizontal-alignment: center; vertical-alignment: center; overflow: elide;
                     }
                     ReviewAction { minimum: 24px; label: "›"; enabled: root.boundary + 1 < Transcript.lines[root.line].words.length && Transcript.lines[root.line].words[root.boundary+1].kind != TranscriptKind.sound; clicked => { root.boundary += 1; } }
                     ReviewAction {
@@ -465,7 +470,7 @@ export component TranscriptTools inherits FocusScope {
                 }
                 HorizontalLayout {
                     spacing: 6px;
-                    Text { text: I18n.t1("transcript.targetLength","\{root.target}"); color: #c5ccda; font-size: 12px; vertical-alignment: center; }
+                    Text { text: I18n.t1("transcript.targetLength","\{root.target}"); color: Theme.fg-muted; font-size: 12px; vertical-alignment: center; }
                     Rail { horizontal-stretch: 1; minimum: 4; maximum: 24; step: 1; default-value: 8; value: root.target; changed(v) => { root.target = round(v); } }
                     ReviewAction { label: I18n.t("transcript.autoSplit"); clicked => { root.line = -1; Transcript.toolbar-action(14,0,root.target,""); } }
                 }
@@ -474,7 +479,10 @@ export component TranscriptTools inherits FocusScope {
                     ReviewAction { minimum: 48px; label: I18n.t("transcript.resetBreaks"); enabled: Transcript.split-pending; clicked => { root.line = -1; Transcript.toolbar-action(16,0,0,""); } }
                     ReviewAction {
                         minimum: 48px; label: I18n.t("transcript.confirmBreaks"); primary: true;
-                        clicked => { Transcript.toolbar-action(18,0,0,""); Transcript.popup = -1; }
+                        clicked => {
+                            Transcript.toolbar-action(18,0,0,"");
+                            if (!Transcript.split-pending) { Transcript.popup = -1; }
+                        }
                     }
                 }
             }

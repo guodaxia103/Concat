@@ -76,6 +76,8 @@ pub enum CaptionsMsg {
     SplitChanged(i32),
     /// Run the pass the sheet describes.
     Begin,
+    /// A previous quick cut has relinquished the transcriber.
+    ListenerReleased,
     Cancel,
     /// The transcriber's worker reporting the stage it is in.
     Progress(JobStage),
@@ -317,7 +319,8 @@ impl CaptionsPane {
             CaptionsMsg::ModelChanged(index) => self.model = index.max(0) as usize,
             CaptionsMsg::LanguageChanged(index) => {
                 self.language = language_at(index);
-                self.model = super::settings::speech_index(studio, self.language.as_deref());
+                self.model = super::settings::speech_index(studio, self.language.as_deref())
+                    .unwrap_or_default();
                 studio.prefs.caption_language = self.language.clone();
                 studio.prefs.save(&studio.host.dirs);
             }
@@ -329,8 +332,15 @@ impl CaptionsPane {
                     self.run_script(studio);
                 }
             }
+            CaptionsMsg::ListenerReleased => {
+                if self.running && self.subject.is_none() && !self.queue.is_empty() {
+                    self.advance(studio);
+                }
+            }
             CaptionsMsg::Cancel => {
-                studio.host.transcriber.cancel();
+                if self.subject.is_some() {
+                    studio.host.transcriber.cancel();
+                }
                 self.running = false;
                 self.queue.clear();
                 self.cues.clear();
@@ -740,7 +750,8 @@ impl CaptionsPane {
     }
 
     fn open_on(&mut self, studio: &Studio, clip: Option<String>, voice: bool) {
-        let model = super::settings::speech_index(studio, studio.prefs.caption_language.as_deref());
+        let model = super::settings::speech_index(studio, studio.prefs.caption_language.as_deref())
+            .unwrap_or_default();
         let sources = sources(studio);
         let sounding = clip.filter(|id| sources.iter().any(|source| &source.id == id));
         // A timeline with sound is captioned from its sound: the script is
@@ -862,6 +873,7 @@ impl CaptionsPane {
         }
         if installed(&studio.settings.transcribers)
             .get(self.model)
+            .filter(|m| super::settings::compatible_speech(&m.id, self.language.as_deref()))
             .is_none()
         {
             self.message = t("captions.downloadTranscriberModelFirst");
@@ -879,7 +891,15 @@ impl CaptionsPane {
             .sum();
         self.queue = queue;
         self.message.clear();
-        self.advance(studio);
+        if studio
+            .transcript
+            .yield_to_captions(&studio.host.transcriber)
+        {
+            self.running = true;
+            self.subject = None;
+        } else {
+            self.advance(studio);
+        }
     }
 
     /// Starts on the next clip of the run that can be started, and when
@@ -954,6 +974,7 @@ impl CaptionsPane {
         let window = heard_seconds(&clip);
         let Some((model, megabytes)) = installed(&studio.settings.transcribers)
             .get(self.model)
+            .filter(|m| super::settings::compatible_speech(&m.id, self.language.as_deref()))
             .map(|model| (model.id.clone(), model.megabytes))
         else {
             return Err(t("captions.downloadTranscriberModelFirst"));

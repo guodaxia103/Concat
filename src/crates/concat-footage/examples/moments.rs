@@ -55,6 +55,7 @@ fn main() -> Result<(), String> {
         start: Tick::ZERO,
     })?;
     let known = Known {
+        quiet: Default::default(),
         background_gaps: Default::default(),
         sound: Arc::new(sound),
         said: Some(Arc::new(said)),

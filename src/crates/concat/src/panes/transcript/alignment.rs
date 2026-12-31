@@ -50,6 +50,7 @@ pub(super) fn aligned(
     original: &Facts,
     hints: &[Hint],
     lang: Option<&str>,
+    sensevoice: bool,
 ) -> Facts {
     let mut facts = original.clone();
     if !hints.windows(2).any(|pair| pair[0].text == pair[1].text) {
@@ -108,7 +109,7 @@ pub(super) fn aligned(
             if token.chars().count() < 2
                 || !hints.windows(2).any(|pair| {
                     pair[0].text == pair[1].text
-                        && pair[0].text.starts_with(&token)
+                        && sentences::simplify_chinese(&pair[0].text).starts_with(&token)
                         && (doc_view::secs(pair[0].start) - doc_view::secs(first)).abs() < 0.3
                         && (doc_view::secs(pair[1].start) - doc_view::secs(second)).abs() < 0.3
                 })
@@ -122,7 +123,7 @@ pub(super) fn aligned(
             changed = true;
         }
         if changed {
-            known.fillers = fillers::find(said, &known.sound, lang).into();
+            known.fillers = review_fillers(said, &known.sound, lang, sensevoice).into();
         }
     }
     facts

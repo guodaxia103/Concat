@@ -73,7 +73,7 @@ pub(super) fn caption_starts(doc: &Model, sequence: SequenceId, facts: &Facts, r
     let clips: BTreeMap<_, _> = transcript::clips(doc, sequence).into_iter().collect();
     let floors: BTreeMap<_, _> = facts
         .iter()
-        .filter_map(|(src, k)| Some((*src, k.sound.speech_level()?.saturating_sub(9))))
+        .filter_map(|(src, k)| Some((*src, k.quiet().level?.saturating_sub(9))))
         .collect();
     // Existing projects may have been authored on the original CTC boundary.
     let anchors: BTreeSet<_> = doc
@@ -209,7 +209,7 @@ pub(super) fn caption_ends(
         if word.end - word.start >= 0.42
             && let Some(floor) = *floors
                 .entry(source)
-                .or_insert_with(|| known.sound.speech_level().map(|v| v.saturating_sub(9)))
+                .or_insert_with(|| known.quiet().level.map(|v| v.saturating_sub(9)))
             && voiced_tail(&known.sound, word.end, floor)
             && let Some((_, end)) = concat_doc::commands::plays(
                 item,
@@ -241,6 +241,7 @@ pub(super) fn caption_ends(
 /// continuous low-energy interior. Keep the native decision under music.
 pub(super) fn pauses(
     sound: &Sound,
+    level: Option<i8>,
     said: &Said,
     settings: &Pauses,
     range: (f64, f64),
@@ -249,7 +250,7 @@ pub(super) fn pauses(
     if said.exact {
         return;
     }
-    let Some(level) = sound.speech_level() else {
+    let Some(level) = level else {
         return;
     };
     let floor = level.saturating_sub(12).min(-36);
@@ -312,6 +313,7 @@ pub(super) fn pauses(
 /// attack and uninterrupted low energy in between. Never use caption times.
 pub(super) fn sentence_breaths(
     sound: &Sound,
+    level: Option<i8>,
     said: &Said,
     settings: &Pauses,
     (from, to): (f64, f64),
@@ -321,7 +323,7 @@ pub(super) fn sentence_breaths(
     if said.exact || settings.shortest > 0.5 {
         return;
     }
-    let Some(level) = sound.speech_level() else {
+    let Some(level) = level else {
         return;
     };
     let floor = level.saturating_sub(12).min(-36);
@@ -389,6 +391,7 @@ pub(super) fn sentence_breaths(
 /// past the user's threshold just because its safety padding shrank.
 pub(super) fn trim_padding(
     sound: &Sound,
+    level: Option<i8>,
     said: &Said,
     settings: &Pauses,
     (from, to): (f64, f64),
@@ -397,7 +400,7 @@ pub(super) fn trim_padding(
     if said.exact || cuts.is_empty() {
         return;
     }
-    let Some(level) = sound.speech_level() else {
+    let Some(level) = level else {
         return;
     };
     let floor = level.saturating_sub(12).min(-36);
@@ -601,7 +604,7 @@ mod tests {
         let mut settings = TranscriptPane::default().settings;
         let run = |s: &Sound, w: &Said, cfg: &Pauses, range| {
             let mut cuts = vec![];
-            sentence_breaths(s, w, cfg, range, &mut cuts);
+            sentence_breaths(s, s.speech_level(), w, cfg, range, &mut cuts);
             cuts
         };
         let range = (0., 2.);
@@ -644,6 +647,7 @@ mod tests {
             let mut cuts = vec![];
             pauses(
                 s,
+                s.speech_level(),
                 w,
                 &TranscriptPane::default().settings,
                 (0., 2.),
@@ -697,6 +701,7 @@ mod tests {
         let mut cuts = vec![(0.1, 0.42)];
         trim_padding(
             &sound,
+            sound.speech_level(),
             &said,
             &TranscriptPane::default().settings,
             (0.1, 1.0),
@@ -721,7 +726,14 @@ mod tests {
         };
         let end = |s: &Sound| {
             let mut cuts = vec![(0.6, 0.9)];
-            trim_padding(s, &said, &Pauses::default(), (0., 2.), &mut cuts);
+            trim_padding(
+                s,
+                s.speech_level(),
+                &said,
+                &Pauses::default(),
+                (0., 2.),
+                &mut cuts,
+            );
             cuts[0].1
         };
         assert!((end(&sound) - 0.8).abs() < 1e-6);

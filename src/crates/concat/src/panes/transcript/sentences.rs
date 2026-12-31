@@ -3,8 +3,7 @@
 //! Sentence boundaries for the transcript view. No changes to recorded ASR facts.
 use super::*;
 
-/// Convert common Traditional Chinese characters for display in zh-Hans.
-/// The document and export data keep the original ASR text and timings.
+/// Fold variants only in lookup keys. Never write this into a row or title.
 pub(crate) fn simplify_chinese(text: &str) -> String {
     text.chars()
         .map(|ch| match ch {
@@ -42,6 +41,7 @@ pub(crate) fn simplify_chinese(text: &str) -> String {
             '鬆' => '松',
             '製' => '制',
             '網' => '网',
+            '絕' => '绝',
             '簡' => '简',
             '單' => '单',
             '話' => '话',
@@ -98,7 +98,7 @@ pub(super) fn hints(doc: &Model, sequence: SequenceId) -> Vec<Hint> {
                 continue;
             };
             if !title.words.is_empty() {
-                let text = plain(&simplify_chinese(&title.content));
+                let text = plain(&title.content);
                 if !text.is_empty() {
                     cues.push(Hint { start, end, text });
                 }
@@ -163,6 +163,7 @@ fn boundaries(words: &[Placed], hints: &[Hint]) -> BTreeMap<usize, Tick> {
         if at > doc_view::secs(words.last().unwrap().to) + 0.85 {
             break;
         }
+        let key = simplify_chinese(&hint.text);
         next += words[next..].partition_point(|w| doc_view::secs(w.from) < at - 0.85);
         let mut best: Option<(usize, usize, f64)> = None;
         for i in next..words.len() {
@@ -178,17 +179,17 @@ fn boundaries(words: &[Placed], hints: &[Hint]) -> BTreeMap<usize, Tick> {
                 text.push_str(token);
                 let close_prefix = delta.abs() < 0.25
                     && text.chars().count() >= 2
-                    && hint.text.starts_with(&text)
+                    && key.starts_with(&text)
                     && tokens
                         .get(j + 1)
-                        .is_none_or(|next| !hint.text[text.len()..].starts_with(next));
-                if text == hint.text || close_prefix {
+                        .is_none_or(|next| !key[text.len()..].starts_with(next));
+                if text == key || close_prefix {
                     if best.is_none_or(|(_, _, d)| delta.abs() < d) {
                         best = Some((i, j + 1, delta.abs()));
                     }
                     break;
                 }
-                if !hint.text.starts_with(&text) {
+                if !key.starts_with(&text) {
                     break;
                 }
             }
@@ -204,8 +205,6 @@ fn boundaries(words: &[Placed], hints: &[Hint]) -> BTreeMap<usize, Tick> {
 // SenseVoice often emits a single Han character per token. Score the same
 // phrase on either side of a cut regardless of the recognizer's token size.
 pub(super) fn phrase_cost(before: &str, after: &str) -> f64 {
-    let left = |parts: &[&str]| parts.iter().any(|p| before.ends_with(p));
-    let right = |parts: &[&str]| parts.iter().any(|p| after.starts_with(p));
     if before.ends_with([
         '的', '与', '和', '在', '把', '被', '为', '从', '让', '给', '将', '又', '或', '第', '这',
         '那',
@@ -214,61 +213,11 @@ pub(super) fn phrase_cost(before: &str, after: &str) -> f64 {
             '和', '与', '呢', '了', '吗', '吧', '啊', '呀', '的', '地', '得', '，', '。', '！',
             '？',
         ])
-        || left(&[
-            "可以", "应该", "需要", "只需", "立刻", "正在", "已经", "这个", "这条", "一条", "一种",
-            "一个", "一些", "通过", "智能", "自动", "快速",
-        ])
-        || right(&[
-            "中的",
-            "里的",
-            "上的",
-            "下的",
-            "一下",
-            "一些",
-            "一样",
-            "起来",
-            "下去",
-            "时候",
-            "之前",
-            "之后",
-            "你的",
-            "我的",
-            "我们的",
-        ])
     {
         return 6.0;
     }
-    if before.ends_with("的话") && after.starts_with(['就', '可', '请', '那']) {
-        return -5.0;
-    }
-    if right(&[
-        "即可",
-        "然后",
-        "所以",
-        "但是",
-        "如果",
-        "接下来",
-        "同时",
-        "最后",
-    ]) {
-        return -3.4;
-    }
-    if before.ends_with(['后', '前', '内', '时'])
-        || after.starts_with(['当', '让', '就', '再', '请', '去'])
-        || right(&[
-            "可以",
-            "一起",
-            "下面",
-            "立即",
-            "瞬间",
-            "现在",
-            "此时",
-            "直接",
-            "是不是",
-        ])
-        || left(&["一起", "结束"])
-    {
-        return -2.3;
+    if before.ends_with([',', '，', '：', '、', ':']) {
+        return -3.0;
     }
     0.0
 }
@@ -282,34 +231,9 @@ fn chinese_breaks(words: &[Placed], pauses: &[(Tick, Tick)]) -> BTreeSet<usize> 
         .map(|w| simplify_chinese(w.text.trim()))
         .collect();
     let protected = concat_speech::words::chinese::protected(tokens.iter().map(String::as_str));
-    let text = tokens.concat();
-    let mut byte = 0;
     let phrases: Vec<_> = tokens
-        .iter()
-        .map(|t| {
-            byte += t.len();
-            let (before, after) = text.split_at(byte);
-            // In a long enumeration, keep the leading verb with its objects
-            // and avoid stranding the final "等等" or "之类" on its own.
-            let tail: String = after
-                .chars()
-                .take(18)
-                .take_while(|c| ('一'..='鿿').contains(c))
-                .collect();
-            let list = tail.find("等等").or_else(|| tail.find("之类"));
-            match list.map(|end| tail[..end].chars().count()) {
-                Some(2) => -3.0,
-                Some(4..)
-                    if ["匹配", "包含", "提供", "添加", "支持", "包括"]
-                        .iter()
-                        .any(|v| after.starts_with(v)) =>
-                {
-                    -4.0
-                }
-                Some(3..) => phrase_cost(before, after) + 2.0,
-                _ => phrase_cost(before, after),
-            }
-        })
+        .windows(2)
+        .map(|t| phrase_cost(&t[0], &t[1]))
         .collect();
     let mut cost = vec![0.0; words.len() + 1];
     let mut end = vec![0; words.len()];
@@ -348,9 +272,6 @@ fn chinese_breaks(words: &[Placed], pauses: &[(Tick, Tick)]) -> BTreeSet<usize> 
                     if gap >= 0.2 {
                         score -= 1.5;
                     }
-                    if token.ends_with([',', '，', '：', '、']) {
-                        score -= 3.0;
-                    }
                     // CTC often extends the last character up to the next onset.
                     // A held syllable can indicate a break even with zero gap.
                     if token.chars().count() == 1
@@ -358,31 +279,7 @@ fn chinese_breaks(words: &[Placed], pauses: &[(Tick, Tick)]) -> BTreeSet<usize> 
                         && !concat_speech::words::chinese::hesitation(right)
                     {
                         let onset = doc_view::secs(next.from) - doc_view::secs(words[i].from);
-                        // A held step number at the beginning of a clause is
-                        // often a spoken heading. Leave ordinary compounds intact.
-                        if token == "步"
-                            && onset >= 0.38
-                            && i == start + 2
-                            && tokens[start] == "第"
-                            && tokens[start + 1]
-                                .chars()
-                                .all(|c| "一二三四五六七八九十0123456789".contains(c))
-                            && words.len() >= i + 4
-                            && !protected[i]
-                        {
-                            score -= 5.0;
-                        }
-                        if right == "一" && phrases[i] < 0.0 && onset >= 0.28 {
-                            score -= 1.8;
-                        }
                         score -= (onset - 0.3).clamp(0.0, 0.2) * 12.0;
-                    }
-                    if i == start
-                        && token.len() > 3
-                        && token.chars().all(|ch| ch.is_ascii_alphabetic())
-                        && right.chars().any(|c| ('一'..='鿿').contains(&c))
-                    {
-                        mandatory = true;
                     }
                 }
             }
@@ -408,7 +305,7 @@ pub(super) fn lay(
     lines: &[Line],
     pauses: &[(Tick, Tick)],
     hints: &[Hint],
-    simplify: bool,
+    language: Option<&str>,
 ) -> Vec<Row> {
     // Native paragraphs may end in mid-sentence at the word limit.
     // A continuous clip can carry a caption across that boundary.
@@ -433,9 +330,10 @@ pub(super) fn lay(
         let words = run.as_ref();
         let anchors = boundaries(words, hints);
         let chinese = anchors.is_empty()
-            && words
-                .iter()
-                .any(|w| w.text.chars().any(|c| ('一'..='鿿').contains(&c)));
+            && concat_speech::words::chinese::applies(
+                language,
+                words.iter().flat_map(|word| word.text.chars()),
+            );
         let cuts = chinese.then(|| chinese_breaks(words, pauses));
         let mut begin = 0;
         let mut chars = 0;
@@ -450,10 +348,6 @@ pub(super) fn lay(
                 }
                 let gap = doc_view::secs(n.from) - doc_view::secs(word.to);
                 let limit = if cjk { 15 } else { 42 };
-                let greeting = i == begin
-                    && word.text.len() > 3
-                    && word.text.chars().all(|c| c.is_ascii_alphabetic())
-                    && n.text.chars().any(|c| ('一'..='鿿').contains(&c));
                 let after = pauses.partition_point(|&(start, _)| start < word.from);
                 let pause = pauses.get(after).is_some_and(|&(_, end)| end <= n.from);
                 pause
@@ -465,30 +359,12 @@ pub(super) fn lay(
                     || duration >= 3.2
                     || chars + n.text.chars().count() > limit
                     || (!anchors.contains_key(&begin)
-                        && (greeting
-                            || (gap >= 0.28 && chars >= 3)
+                        && ((gap >= 0.28 && chars >= 3)
                             || (chars >= 6
                                 && (gap > 0.16 || word.text.ends_with([',', '，', '：'])))))
             });
             if split {
-                let pieces = words[begin..=i]
-                    .iter()
-                    .cloned()
-                    .enumerate()
-                    .map(|(offset, mut w)| {
-                        if simplify {
-                            w.text = simplify_chinese(&w.text);
-                            // A row already separates the clauses. Keep expressive punctuation
-                            // and all source timings, including a standalone punctuation token.
-                            if begin + offset == i
-                                && w.text.chars().any(|c| ('一'..='鿿').contains(&c))
-                            {
-                                w.text.truncate(w.text.trim_end_matches(['，', '。']).len());
-                            }
-                        }
-                        Piece::Said(w)
-                    })
-                    .collect();
+                let pieces = words[begin..=i].iter().cloned().map(Piece::Said).collect();
                 let at = anchors.get(&begin).copied().unwrap_or(words[begin].from);
                 rows.push(Row {
                     at,

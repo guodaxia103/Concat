@@ -69,9 +69,19 @@ impl Studio {
         self.publish_dock(app, models);
     }
 
+    /// Progress never changes the manuscript or the surrounding editor.
+    pub(crate) fn publish_transcript_progress(&self, app: &App, _: &Models) {
+        if self.transcript.shown {
+            let page = app.global::<crate::ui::Transcript>();
+            let (done, next) = self.transcript.progress;
+            page.set_progress(done);
+            page.set_ceiling(next);
+        }
+    }
+
     /// The Transcript page: its lines when they were laid out again, and
     /// what its buttons would do.
-    pub(super) fn publish_transcript(&self, app: &App, models: &Models) {
+    pub(crate) fn publish_transcript(&self, app: &App, models: &Models) {
         use crate::panes::transcript::{Piece, Stage, best_model, fetched};
         use crate::ui::{
             Transcript, TranscriptKind, TranscriptLineData, TranscriptStage, TranscriptWordData,
@@ -81,7 +91,24 @@ impl Studio {
         page.set_open_request(pane.open_request);
         page.set_recognizing_drop(pane.recognizing_drop());
         page.set_stopped_drop(pane.stopped_drop());
-        if !pane.shown && !pane.recognizing_drop() {
+        // Forgetting a project must also release its cached rows and Slint word models.
+        let publish_rows =
+            pane.shown || (pane.rows.is_empty() && models.transcript_rows.borrow().0 != pane.laid);
+        if !publish_rows && !pane.recognizing_drop() {
+            return;
+        }
+        let stage = pane.stage(self);
+        page.set_stage(match stage {
+            Stage::Silent => TranscriptStage::Silent,
+            Stage::Looking => TranscriptStage::Looking,
+            Stage::NoModel => TranscriptStage::NoModel,
+            Stage::Fetching => TranscriptStage::Fetching,
+            Stage::Ready => TranscriptStage::Ready,
+            Stage::Listening => TranscriptStage::Listening,
+            Stage::Heard => TranscriptStage::Heard,
+        });
+        // The drop modal needs only the stage. Build the row models on opening.
+        if !publish_rows {
             return;
         }
         let length = |seconds: f64| SharedString::from(format!("{seconds:.1} s"));
@@ -141,6 +168,9 @@ impl Studio {
             // A line that did not change keeps its words: the page stays
             // where it was scrolled to as the text is cut.
             let lines = &models.transcript_lines;
+            if pane.rows.is_empty() && lines.row_count() > 0 {
+                lines.set_vec(Vec::new());
+            }
             for (index, row) in pane.rows.iter().enumerate() {
                 if index >= lines.row_count() {
                     lines.push(line(row));
@@ -201,16 +231,6 @@ impl Studio {
             page.set_joinable(ModelRc::from(Rc::new(VecModel::from(joins))));
             *held = (pane.laid, pane.rows.clone());
         }
-        let stage = pane.stage(self);
-        page.set_stage(match stage {
-            Stage::Silent => TranscriptStage::Silent,
-            Stage::Looking => TranscriptStage::Looking,
-            Stage::NoModel => TranscriptStage::NoModel,
-            Stage::Fetching => TranscriptStage::Fetching,
-            Stage::Ready => TranscriptStage::Ready,
-            Stage::Listening => TranscriptStage::Listening,
-            Stage::Heard => TranscriptStage::Heard,
-        });
         let (done, next) = match stage {
             Stage::Fetching => {
                 let part = fetched(self).unwrap_or(0.0);

@@ -12,12 +12,13 @@ use std::rc::Rc;
 
 slint::slint! {
     #[edition = "1.19"]
-    import { TranscriptPage, Transcript, TranscriptLineData, TranscriptStage }
+    import { TranscriptPage, Transcript, TranscriptLineData, TranscriptWordData, TranscriptStage }
         from "../ui/workspace/transcript-page.slint";
     import { TranscriptTools } from "../ui/workspace/transcript-tools.slint";
     import { DropRecognition } from "../ui/workspace/drop-recognition.slint";
     import { I18n } from "../ui/i18n.slint";
-    export { Transcript, TranscriptLineData, TranscriptStage, I18n }
+    import { Theme } from "../ui/theme/theme.slint";
+    export { Transcript, TranscriptLineData, TranscriptWordData, TranscriptStage, I18n, Theme }
     export component Desktop inherits Window {
         in property <length> pane-width: 332px;
         in property <bool> show-page: true;
@@ -62,6 +63,14 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
             .into()
     });
     let page = ui.global::<Transcript>();
+    let rgb = |c: slint::Color| [c.red(), c.green(), c.blue()];
+    let accent = rgb(ui.global::<Theme>().get_accent());
+    let theme = ui.global::<Theme>();
+    let field = rgb(if theme.get_dark() {
+        theme.get_well()
+    } else {
+        theme.get_field()
+    });
     page.set_stage(TranscriptStage::Heard);
     page.set_lines(slint::ModelRc::new(slint::VecModel::from(vec![
         TranscriptLineData {
@@ -143,7 +152,7 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
             .skip(y as usize - 8)
             .take(16)
             .flat_map(|row| &row[..320])
-            .filter(|p| p.g > 195 && p.b > 195 && p.r < 135)
+            .filter(|p| [p.r, p.g, p.b] == accent)
             .count()
     };
     assert!(
@@ -163,9 +172,12 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
         let pixels = draw();
         (85..727)
             .find(|y| {
-                let p = pixels[1024 * y + 329];
-                // The thumb gets brighter while the pointer is over the gutter.
-                (43..=64).contains(&p.r) && (46..=67).contains(&p.g) && (51..=71).contains(&p.b)
+                // A theme divider may share the thumb's colour. The thumb
+                // always spans several consecutive pixels along the rail.
+                (0..4).all(|dy| {
+                    let p = pixels[1024 * (y + dy) + 329];
+                    (43..=64).contains(&p.r) && (46..=67).contains(&p.g) && (51..=71).contains(&p.b)
+                })
             })
             .expect("missing transcript scrollbar")
     };
@@ -188,7 +200,10 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
     wheel(155., -60.);
     let halfway = advance(32);
     let end = advance(120);
-    assert!(top < halfway && halfway < end);
+    assert!(
+        top < halfway && halfway < end,
+        "{top} -> {halfway} -> {end}"
+    );
     wheel(155., -60.);
     let interrupted = advance(32);
     wheel(155., 60.);
@@ -322,10 +337,7 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
                 > 3
         })
     };
-    assert!(
-        highlighted([255, 172, 36]),
-        "show the active match in the caption"
-    );
+    assert!(highlighted(accent), "show the active match in the caption");
     page.set_current_hit(-1);
     page.set_match_starts(slint::ModelRc::default());
     page.set_match_length(0);
@@ -412,10 +424,13 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
     click(595., 498.);
     page.set_split_pending(true);
     draw();
+    // The host kept a rejected preview pending. Confirm must not close it.
+    click(626., 535.);
+    assert_eq!(page.get_popup(), 4);
     click(574., 535.);
     click(637., 31.);
     assert_eq!(page.get_popup(), -1);
-    assert_eq!(actions.borrow().as_slice(), &[15, 14, 16, 17]);
+    assert_eq!(actions.borrow().as_slice(), &[15, 14, 18, 16, 17]);
     click(22., 22.);
     page.set_lines(original);
     // The two primary actions and sensitive word check use the left pane.
@@ -435,6 +450,63 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
     page.on_select_none(move || record.borrow_mut().push("cancel"));
     let record = controls.clone();
     page.on_cut_selected(move || record.borrow_mut().push("delete"));
+    // Only word gestures should create a selection in the word editor.
+    // Echo the endpoints from its callbacks, just as the host publishes them.
+    let original = page.get_lines();
+    let mut sentence = slint::Model::row_data(&original, 0).unwrap();
+    sentence.words = slint::ModelRc::from([TranscriptWordData {
+        text: "字幕测试".into(),
+        ..Default::default()
+    }]);
+    page.set_lines(slint::ModelRc::from([sentence.clone(), sentence]));
+    let weak = ui.as_weak();
+    page.on_pressed(move |line, word, extend| {
+        let ui = weak.unwrap();
+        let page = ui.global::<Transcript>();
+        if !extend {
+            page.set_from_line(line);
+            page.set_from_word(word);
+        }
+        page.set_to_line(line);
+        page.set_to_word(word);
+    });
+    let weak = ui.as_weak();
+    page.on_dragged(move |line, word| {
+        let ui = weak.unwrap();
+        let page = ui.global::<Transcript>();
+        page.set_to_line(line);
+        page.set_to_word(word);
+    });
+    let record = controls.clone();
+    page.on_make_short(move || record.borrow_mut().push("short"));
+    draw();
+    click(308., 25.);
+    let button = PointerEventButton::Left;
+    let first = LogicalPosition::new(75., 155.);
+    let second = LogicalPosition::new(75., 187.);
+    for event in [
+        WindowEvent::PointerMoved { position: first },
+        WindowEvent::PointerPressed {
+            position: first,
+            button,
+        },
+        WindowEvent::PointerMoved { position: second },
+        WindowEvent::PointerReleased {
+            position: second,
+            button,
+        },
+    ] {
+        ui.window().dispatch_event(event);
+        draw();
+    }
+    assert_eq!((page.get_from_line(), page.get_to_line()), (0, 1));
+    assert!(!page.get_dragging());
+    click(279., 22.);
+    press(slint::platform::Key::Delete.into());
+    assert_eq!(&*controls.borrow(), &["short", "delete"]);
+    click(22., 22.);
+    page.set_from_line(-1);
+    page.set_lines(original);
     page.set_invalid_count(109);
     page.set_checked_count(109);
     page.set_selected_invalid_count(109);
@@ -491,8 +563,8 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
             let top = ys.next().expect("missing control");
             top + ys.next_back().expect("clipped control")
         };
-        let check = center(18, [0x25, 0x49, 0xf6]);
-        let action = center(92, [0x19, 0x19, 0x1b]);
+        let check = center(18, accent);
+        let action = center(92, field);
         assert!(check.abs_diff(action) <= 2, "misaligned at width {width}");
         // Header ends at 44, divider at 86. Sums are twice the pixel centre.
         assert!(
@@ -534,7 +606,7 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
         click(hx, hy);
         let pixels = draw();
         let check = pixels[61 * 1024 + 18];
-        assert_eq!([check.r, check.g, check.b], [0x25, 0x49, 0xf6]);
+        assert_eq!([check.r, check.g, check.b], accent);
         let red = |start: usize| {
             (start..start + 30)
                 .map(|y| {

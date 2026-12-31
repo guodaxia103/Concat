@@ -44,13 +44,14 @@ use concat_footage::people::People;
 use concat_footage::reframe;
 use concat_footage::shots::Shots;
 use concat_footage::sound::Sound;
+use concat_footage::store::Revision;
 use concat_footage::transcript::{self, Facts, Known, Line, Placed, Source};
 use concat_footage::words::{Listener, Said, Word};
 use concat_speech::JobStage;
 use concat_speech::transcribe::{TranscribeRequest, hearing};
 
 use crate::doc_view;
-use crate::host::{on_ui_in_project, spawn_long_in_project};
+use crate::host::{deliver_then, spawn_long_in_project};
 use crate::i18n::{t, tf};
 use crate::panes::Msg;
 use crate::panes::settings::{SettingsMsg, installed};
@@ -186,8 +187,10 @@ const OFFERED: usize = 12;
 /// What a worker found out about one file's sound.
 #[derive(Debug)]
 pub struct Found {
+    job: Arc<AtomicBool>,
     source: Source,
     path: String,
+    revision: Option<Revision>,
     what: Learnt,
 }
 
@@ -198,8 +201,8 @@ enum Learnt {
     Known(Known),
     /// Nobody heard it yet, and the worker was not asked to.
     Unheard,
-    /// It could not be read; the log says why.
-    Failed,
+    /// Keep the read error until this source is retried.
+    Failed(String),
 }
 
 /// The fillers the page offers, in its order.
@@ -246,6 +249,7 @@ type Place = (usize, usize);
 
 /// A file with sound on the timeline that was not listened to yet.
 struct Unheard {
+    revision: Option<Revision>,
     source: Source,
     path: String,
     sound: Arc<Sound>,
@@ -301,14 +305,15 @@ pub struct TranscriptPane {
     review: review::Review,
     // Only reinstate suggested checks on a return to the exact uncut rows.
     before_cut: Option<review::CutReview>,
+    removed: review::RemovedRows,
     hints: Vec<sentences::Hint>,
     caption_ends: BTreeMap<Tick, Tick>,
     pub match_script: bool,
     /// The file each fact is of: a clip linked to another file is looked
     /// at again.
-    paths: BTreeMap<Source, String>,
-    /// Files that could not be read, so they are not asked again.
-    failed: BTreeSet<Source>,
+    paths: BTreeMap<Source, (String, Option<Revision>)>,
+    /// Failed reads remain unheard. Only a deliberate retry schedules them again.
+    failed: BTreeMap<Source, String>,
     /// Files whose sound nobody heard yet, with their paths.
     unheard: BTreeMap<Source, String>,
     work: Work,
@@ -368,11 +373,12 @@ impl Default for TranscriptPane {
             aligned: Facts::new(),
             review: review::Review::default(),
             before_cut: None,
+            removed: Default::default(),
             hints: Vec::new(),
             caption_ends: BTreeMap::new(),
             match_script: true,
             paths: BTreeMap::new(),
-            failed: BTreeSet::new(),
+            failed: BTreeMap::new(),
             unheard: BTreeMap::new(),
             work: Work::Idle,
             cancel: Arc::default(),
@@ -460,36 +466,42 @@ impl TranscriptPane {
             }
             TranscriptMsg::Listen => {
                 self.retry_drop(None);
-                self.then_listen = true;
+                self.refresh_sources(studio);
+                let retry_empty = self.stage(studio) == Stage::Heard
+                    && self.said().all(|(_, w)| w.text.trim().is_empty());
+                self.then_listen = !retry_empty;
+                if retry_empty {
+                    self.listen(studio, true);
+                }
                 self.follow(studio);
             }
-            TranscriptMsg::FindPauses => self.hear(studio),
+            TranscriptMsg::FindPauses => {
+                self.failed.clear();
+                self.hear(studio);
+            }
             TranscriptMsg::Cancel => {
                 self.stop_drop();
-                self.then_listen = false;
-                self.cancel.store(true, Ordering::Relaxed);
-                studio.host.transcriber.cancel();
+                if self.cancel_work() && !studio.captions.running {
+                    studio.host.transcriber.cancel();
+                }
             }
             TranscriptMsg::Found(found) => {
-                let Found { source, path, what } = *found;
-                self.unheard.remove(&source);
-                match what {
-                    Learnt::Known(known) => {
-                        self.facts.insert(source, known);
-                        self.paths.insert(source, path);
-                    }
-                    Learnt::Unheard => {
-                        self.unheard.insert(source, path);
-                    }
-                    Learnt::Failed => {
-                        self.failed.insert(source);
-                    }
+                if self.accept(studio.committed(), *found) && self.shown {
+                    self.lay(studio);
                 }
-                self.lay(studio);
             }
-            TranscriptMsg::Progress(done, next) => self.progress = (done, next),
+            TranscriptMsg::Progress(done, next) => {
+                if !self.cancel.load(Ordering::Relaxed) {
+                    self.progress = (done, next);
+                }
+            }
             TranscriptMsg::PublishPlacement => self.publish_placement(studio),
             TranscriptMsg::Ended(result) => {
+                self.work = Work::Idle;
+                if self.cancel.load(Ordering::Relaxed) {
+                    self.follow(studio);
+                    return;
+                }
                 if result.is_err() && self.active_drop() {
                     self.stop_drop();
                     self.then_listen = false;
@@ -497,7 +509,6 @@ impl TranscriptPane {
                         self.open_review();
                     }
                 }
-                self.work = Work::Idle;
                 if let Err(Halt::Failed(error)) = result {
                     log::warn!("transcript: not everything was heard: {error}");
                     self.message = error;
@@ -854,6 +865,24 @@ impl TranscriptPane {
         crate::panes::captions::cues_for(studio, &runs, frame)
     }
 
+    /// Whether the shared recognizer also needs stopping.
+    fn cancel_work(&mut self) -> bool {
+        self.then_listen = false;
+        !self.cancel.swap(true, Ordering::Relaxed) && self.work == Work::Listening
+    }
+
+    /// A new caption run must wait for a previous listener to relinquish both
+    /// the in-process gate and the out-of-process cancellation flag.
+    pub(super) fn yield_to_captions(
+        &mut self,
+        transcriber: &concat_speech::transcribe::Transcriber,
+    ) -> bool {
+        if self.abandon_placement() {
+            transcriber.cancel();
+        }
+        self.work == Work::Listening
+    }
+
     /// Lets go of a project's files, and stops what is being found out
     /// about them. The page and its settings stay.
     pub fn forget(&mut self) {
@@ -883,10 +912,53 @@ impl TranscriptPane {
     /// Brings the page up to the timeline: what is known laid out again,
     /// and a worker sent for what is not.
     pub fn follow(&mut self, studio: &Studio) {
-        self.check_placement(studio);
+        if self.check_placement(studio.committed(), studio.captions.running) {
+            studio.host.transcriber.cancel();
+        }
         if !self.shown && !self.active_drop() {
             return;
         }
+        self.refresh_sources(studio);
+        let doc = studio.committed();
+        // Hidden drops need only coverage until publish_placement lays out the final words.
+        if self.shown {
+            self.lay(studio);
+        }
+        if self.work == Work::Idle {
+            let sources = files(doc);
+            let unknown: Vec<_> = sources
+                .keys()
+                .copied()
+                .filter(|source| {
+                    !self.facts.contains_key(source) && !self.unheard.contains_key(source)
+                })
+                .filter_map(|source| Some((source, doc.media.get(source.0)?.path.clone())))
+                .collect();
+            if !unknown.is_empty() {
+                self.look(unknown, false, studio);
+            } else if self.then_listen
+                && fetched(studio).is_none()
+                && (model(studio).is_none() || !self.hear(studio))
+            {
+                self.then_listen = false;
+                self.listen(studio, false);
+            }
+            if self.work == Work::Idle
+                && !self.failed.is_empty()
+                && let Some(error) = sources.keys().find_map(|src| self.failed.get(src))
+            {
+                self.message.clone_from(error);
+                if self.active_drop() {
+                    self.stop_drop();
+                    self.open_review();
+                }
+                return;
+            }
+            self.finish_placement(studio);
+        }
+    }
+
+    fn refresh_sources(&mut self, studio: &Studio) {
         let key = model(studio).map(|id| (id, language(studio)));
         if self.work == Work::Idle && self.recognition != key {
             self.recognition = key;
@@ -896,39 +968,19 @@ impl TranscriptPane {
         let doc = studio.committed();
         let paths = &self.paths;
         self.facts.retain(|source, _| {
-            doc.media
-                .get(source.0)
-                .is_some_and(|media| paths.get(source) == Some(&media.path))
+            doc.media.get(source.0).zip(paths.get(source)).is_some_and(
+                |(media, (path, revision))| {
+                    *path == media.path && *revision == Revision::of(Path::new(path))
+                },
+            )
         });
         self.unheard.retain(|source, path| {
             doc.media
                 .get(source.0)
                 .is_some_and(|media| *path == media.path)
         });
-        self.lay(studio);
-        if self.work == Work::Idle {
-            let unknown: Vec<(Source, String)> = files(doc)
-                .into_iter()
-                .filter(|(source, _)| {
-                    !self.facts.contains_key(source)
-                        && !self.failed.contains(source)
-                        && !self.unheard.contains_key(source)
-                })
-                .filter_map(|(source, _)| Some((source, doc.media.get(source.0)?.path.clone())))
-                .collect();
-            if !unknown.is_empty() {
-                self.look(unknown, false, studio);
-            } else if self.then_listen && fetched(studio).is_none() {
-                // Here, or not to be had; the window said which.
-                if model(studio).is_some() && self.to_hear(studio) {
-                    self.hear(studio);
-                } else {
-                    self.then_listen = false;
-                    self.listen(studio);
-                }
-            }
-            self.finish_placement(studio);
-        }
+        self.failed
+            .retain(|source, _| self.unheard.contains_key(source));
     }
 
     /// Whether the timeline has sound nobody heard yet, which is where its
@@ -940,17 +992,57 @@ impl TranscriptPane {
     }
 
     /// Hears the sound on the timeline that nobody heard yet.
-    fn hear(&mut self, studio: &Studio) {
+    fn hear(&mut self, studio: &Studio) -> bool {
         if self.work != Work::Idle {
-            return;
+            return false;
         }
-        let files: Vec<(Source, String)> = files(studio.committed())
+        let pending = self.pending_reads(studio.committed());
+        if pending.is_empty() {
+            return false;
+        }
+        self.look(pending, true, studio);
+        true
+    }
+
+    fn accept(&mut self, doc: &Model, found: Found) -> bool {
+        if !Arc::ptr_eq(&found.job, &self.cancel)
+            || self.cancel.load(Ordering::Relaxed)
+            || doc
+                .media
+                .get(found.source.0)
+                .is_none_or(|m| m.path != found.path)
+            || Revision::of(Path::new(&found.path)) != found.revision
+        {
+            return false;
+        }
+        self.remember(found.source, found.path, found.revision, found.what);
+        true
+    }
+
+    fn remember(&mut self, source: Source, path: String, revision: Option<Revision>, what: Learnt) {
+        self.failed.remove(&source);
+        self.unheard.remove(&source);
+        match what {
+            Learnt::Known(known) => {
+                self.facts.insert(source, known);
+                self.paths.insert(source, (path, revision));
+            }
+            Learnt::Unheard => {
+                self.unheard.insert(source, path);
+            }
+            Learnt::Failed(error) => {
+                self.unheard.insert(source, path);
+                self.failed.insert(source, error);
+            }
+        }
+    }
+
+    fn pending_reads(&self, doc: &Model) -> Vec<(Source, String)> {
+        files(doc)
             .into_keys()
+            .filter(|source| !self.failed.contains_key(source))
             .filter_map(|source| Some((source, self.unheard.get(&source)?.clone())))
-            .collect();
-        if !files.is_empty() {
-            self.look(files, true, studio);
-        }
+            .collect()
     }
 
     /// Finds out what the store knows of each file, its sound and its
@@ -974,7 +1066,11 @@ impl TranscriptPane {
             move || {
                 let share = 1.0 / files.len() as f32;
                 for (index, (source, path)) in files.into_iter().enumerate() {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(Halt::Cancelled);
+                    }
                     let file = Path::new(&path);
+                    let revision = Revision::of(file);
                     let mut report = |part: f32| {
                         let done = share * (index as f32 + part);
                         tell(epoch, TranscriptMsg::Progress(done, (done + 0.02).min(1.0)));
@@ -985,15 +1081,18 @@ impl TranscriptPane {
                         Ok(Sound::known(&dirs, file, source.1))
                     };
                     let what = match sound {
-                        Ok(Some(sound)) => {
+                        Ok(Some(mut sound)) => {
+                            if heard_by == concat_speech::sensevoice::ID {
+                                background::retry_empty(&dirs, file, source.1, &mut sound, &cancel);
+                            }
                             let said =
                                 Said::known(&dirs, file, source.1, &heard_by, language.as_deref());
                             Learnt::Known(known(
                                 sound,
                                 said,
                                 language.as_deref(),
-                                file,
-                                source.1,
+                                &dirs,
+                                (file, source.1),
                                 &heard_by,
                                 &cancel,
                             ))
@@ -1002,12 +1101,18 @@ impl TranscriptPane {
                         Err(Halt::Cancelled) => return Err(Halt::Cancelled),
                         Err(Halt::Failed(error)) => {
                             log::warn!("transcript: a file's sound was not read: {error}");
-                            Learnt::Failed
+                            Learnt::Failed(error)
                         }
                     };
                     tell(
                         epoch,
-                        TranscriptMsg::Found(Box::new(Found { source, path, what })),
+                        TranscriptMsg::Found(Box::new(Found {
+                            job: Arc::clone(&cancel),
+                            source,
+                            path,
+                            revision,
+                            what,
+                        })),
                     );
                 }
                 Ok(())
@@ -1020,20 +1125,25 @@ impl TranscriptPane {
 
     /// Listens for the words of every stretch on the timeline that was not
     /// listened to yet.
-    fn listen(&mut self, studio: &Studio) {
+    fn listen(&mut self, studio: &Studio, retry_empty: bool) {
         let Some(model_id) = model(studio) else {
             return;
         };
-        if self.work != Work::Idle {
+        if self.work != Work::Idle || studio.captions.running {
             return;
         }
         let jobs: Vec<Unheard> = files(studio.committed())
             .into_iter()
             .filter_map(|(source, windows)| {
                 let known = self.facts.get(&source)?;
-                let left = left(known, &windows);
-                let path = self.paths.get(&source)?.clone();
+                let left = if retry_empty {
+                    Said::default().left_for(&windows, &known.sound, &model_id)
+                } else {
+                    left(known, &windows, &model_id)
+                };
+                let (path, revision) = self.paths.get(&source)?.clone();
                 (left > 0.0).then(|| Unheard {
+                    revision,
                     source,
                     path,
                     sound: Arc::clone(&known.sound),
@@ -1063,12 +1173,19 @@ impl TranscriptPane {
                 let mut before = 0.0;
                 for job in jobs {
                     let Unheard {
+                        revision,
                         source,
                         path,
                         sound,
                         windows,
                         left,
                     } = job;
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(Halt::Cancelled);
+                    }
+                    if Revision::of(Path::new(&path)) != revision {
+                        return Err("source changed during transcription".into());
+                    }
                     let mut within = 0.0;
                     let mut listen = |from: f64, long: f64| {
                         let request = TranscribeRequest {
@@ -1109,29 +1226,30 @@ impl TranscriptPane {
                         exact,
                         listen: &mut listen,
                     };
-                    let said = Said::of(
-                        &dirs,
-                        Path::new(&path),
-                        source.1,
+                    let said = Said::listen(
+                        (&dirs, Path::new(&path), source.1),
                         &sound,
                         &windows,
                         &mut listener,
                         &cancel,
+                        retry_empty,
                     )?;
                     let known = known(
                         (*sound).clone(),
                         Some(said),
                         language.as_deref(),
-                        Path::new(&path),
-                        source.1,
+                        &dirs,
+                        (Path::new(&path), source.1),
                         &heard_by,
                         &cancel,
                     );
                     tell(
                         epoch,
                         TranscriptMsg::Found(Box::new(Found {
+                            job: Arc::clone(&cancel),
                             source,
                             path: path.clone(),
+                            revision,
                             what: Learnt::Known(known),
                         })),
                     );
@@ -1141,6 +1259,11 @@ impl TranscriptPane {
             },
             |studio, _, _, result| {
                 studio.handle(Msg::Transcript(TranscriptMsg::Ended(result)));
+                if studio.captions.running {
+                    studio.handle(Msg::Captions(
+                        super::captions::CaptionsMsg::ListenerReleased,
+                    ));
+                }
             },
         );
     }
@@ -1148,10 +1271,25 @@ impl TranscriptPane {
     /// Lays the text out from what is known, and works out what each
     /// button would cut.
     fn lay(&mut self, studio: &Studio) {
-        let doc = studio.committed();
+        let step = studio
+            .session
+            .as_ref()
+            .and_then(|s| s.undo_revisions().next());
+        self.lay_document(studio.committed(), language(studio).as_deref(), step);
+    }
+
+    fn lay_document(
+        &mut self,
+        doc: &Model,
+        spoken: Option<&str>,
+        step: Option<concat_doc::Revision>,
+    ) {
         let Some(sequence) = doc_view::showing(doc) else {
             return;
         };
+        if self.removed.show(step, sequence) {
+            self.laid += 1;
+        }
         let switched = self.of.replace(sequence) != Some(sequence);
         if switched {
             self.turned += 1;
@@ -1165,17 +1303,12 @@ impl TranscriptPane {
         } else {
             Vec::new()
         };
-        self.aligned = alignment::aligned(
-            doc,
-            sequence,
-            &self.facts,
-            &self.hints,
-            language(studio).as_deref(),
-        );
         let sensevoice = self
             .recognition
             .as_ref()
             .is_some_and(|(id, _)| id == concat_speech::sensevoice::ID);
+        self.aligned =
+            alignment::aligned(doc, sequence, &self.facts, &self.hints, spoken, sensevoice);
         let (lines, pauses, review_pauses, mut rows) = review_rows(
             doc,
             sequence,
@@ -1183,7 +1316,7 @@ impl TranscriptPane {
             &self.settings,
             &self.hints,
             sensevoice,
-            crate::i18n::current() == "zh-Hans",
+            spoken,
         );
         self.review_repeats = invalid::review_repeats(doc, &self.aligned, &lines);
         self.lines = lines;
@@ -1209,14 +1342,7 @@ impl TranscriptPane {
         self.shorts = if doc_view::secs(doc_view::duration(doc)) <= lengths.most {
             Vec::new()
         } else {
-            let language = language(studio);
-            moments::find(
-                doc,
-                &self.lines,
-                &self.aligned,
-                lengths,
-                language.as_deref(),
-            )
+            moments::find(doc, &self.lines, &self.aligned, lengths, spoken)
         };
         self.shorts.truncate(OFFERED);
         if switched || (!self.review.keep(&rows) && rows != self.rows) {
@@ -1296,6 +1422,11 @@ impl TranscriptPane {
             return false;
         }
         self.before_cut = review;
+        if let (Some(cut), Some(session), Some(sequence)) =
+            (&mut self.before_cut, &studio.session, self.of)
+        {
+            self.removed.record(session.undo_revisions(), sequence, cut);
+        }
         self.selected = None;
         self.checked.clear();
         // The pieces left are the whole video: selected, the next Delete
@@ -1568,18 +1699,19 @@ impl TranscriptPane {
             Work::Listening => return Stage::Listening,
             Work::Idle | Work::Recalling => {}
         }
-        let everything = files.iter().all(|(source, windows)| {
-            self.failed.contains(source)
-                || self
-                    .facts
+        let selected = model(studio);
+        let everything = selected.as_ref().is_some_and(|model| {
+            files.iter().all(|(source, windows)| {
+                self.facts
                     .get(source)
-                    .is_some_and(|known| left(known, windows) <= 0.0)
+                    .is_some_and(|known| left(known, windows, model) <= 0.0)
+            })
         });
         if everything {
             Stage::Heard
         } else if fetched(studio).is_some() {
             Stage::Fetching
-        } else if model(studio).is_none() {
+        } else if selected.is_none() {
             Stage::NoModel
         } else {
             Stage::Ready
@@ -1660,9 +1792,17 @@ fn pictured(
 
 /// Hands a worker's message to the page, while its project is open.
 fn tell(epoch: u64, msg: TranscriptMsg) {
-    on_ui_in_project(epoch, move |studio, _, _| {
-        studio.handle(Msg::Transcript(msg));
-    });
+    let publish = match msg {
+        TranscriptMsg::Progress(..) => Studio::publish_transcript_progress,
+        TranscriptMsg::Found(_) => Studio::publish_transcript,
+        _ => Studio::publish,
+    };
+    deliver_then(
+        Some(epoch),
+        msg,
+        |studio, _, _, msg| studio.handle(Msg::Transcript(msg)),
+        publish,
+    );
 }
 
 /// Hears in a process of its own where the machine can start one, as the
@@ -1679,27 +1819,55 @@ fn apart(
     concat_speech::apart::transcribe(&program, dirs, request, report)
 }
 
+fn voiced(sound: &Sound, word: &Word) -> bool {
+    let i = sound.speech.partition_point(|s| s.1 <= word.start);
+    sound.speech.get(i).is_some_and(|s| s.0 < word.end)
+}
+
+// Apply the same guard on initial recognition and after timing corrections.
+fn review_fillers(
+    said: &Said,
+    sound: &Sound,
+    language: Option<&str>,
+    sensevoice: bool,
+) -> Vec<fillers::Filler> {
+    let mut found = fillers::find(said, sound, language);
+    if sensevoice {
+        found.retain(|f| said.words[f.words.clone()].iter().all(|w| voiced(sound, w)));
+    }
+    found
+}
+
 /// Everything known of a file, from its sound and its words.
 fn known(
     sound: Sound,
     said: Option<Said>,
     language: Option<&str>,
-    file: &Path,
-    stream: Option<u32>,
+    dirs: &concat_host::AppDirs,
+    (file, stream): (&Path, Option<u32>),
     model: &str,
     cancel: &AtomicBool,
 ) -> Known {
     let background_gaps = said
         .as_ref()
         .filter(|_| model == concat_speech::sensevoice::ID)
-        .map(|said| background::find(file, stream, &sound, said, cancel))
+        .map(|said| background::find(dirs, file, stream, &sound, said, cancel))
         .unwrap_or_default();
     let fillers = said
         .as_ref()
-        .map(|said| fillers::find(said, &sound, language))
+        .map(|said| {
+            review_fillers(
+                said,
+                &sound,
+                language,
+                model == concat_speech::sensevoice::ID,
+            )
+        })
         .unwrap_or_default();
+    let sound = Arc::new(sound);
     Known {
-        sound: Arc::new(sound),
+        quiet: Arc::new(concat_footage::pauses::Quiet::of(&sound)),
+        sound,
         said: said.map(Arc::new),
         fillers: fillers.into(),
         background_gaps: background_gaps.into(),
@@ -1722,10 +1890,10 @@ fn files(doc: &Model) -> BTreeMap<Source, Vec<(f64, f64)>> {
 }
 
 /// The seconds of `windows` nobody listened to yet.
-fn left(known: &Known, windows: &[(f64, f64)]) -> f64 {
+fn left(known: &Known, windows: &[(f64, f64)], model: &str) -> f64 {
     match &known.said {
-        Some(said) => said.left(windows, &known.sound),
-        None => Said::default().left(windows, &known.sound),
+        Some(said) => said.left_for(windows, &known.sound, model),
+        None => Said::default().left_for(windows, &known.sound, model),
     }
 }
 
@@ -1735,7 +1903,7 @@ fn model(studio: &Studio) -> Option<String> {
         .get(super::settings::speech_index(
             studio,
             language(studio).as_deref(),
-        ))
+        )?)
         .map(|model| model.id.clone())
 }
 
@@ -1855,7 +2023,7 @@ fn review_rows(
     settings: &Pauses,
     hints: &[sentences::Hint],
     sensevoice: bool,
-    simplify: bool,
+    language: Option<&str>,
 ) -> (Vec<Line>, Plan, Plan, Vec<Row>) {
     let mut lines = transcript::lines(doc, sequence, facts);
     invalid::visible_repeats(&mut lines);
@@ -1863,8 +2031,8 @@ fn review_rows(
     let mut visible = pauses.spans.clone();
     visible.extend_from_slice(&review.spans);
     visible.sort_unstable();
-    let mut rows = sentences::lay(&lines, &visible, hints, simplify);
-    if simplify {
+    let mut rows = sentences::lay(&lines, &visible, hints, language);
+    if matches!(language, Some("zh" | "yue")) {
         alignment::proofread(doc, facts, &mut rows, hints);
     }
     invalid::isolate(&mut rows);
@@ -1933,7 +2101,8 @@ fn talking_pauses(
                 continue;
             }
             let mut review = Vec::new();
-            let mut source = settings.find(sound, from, to);
+            let quiet = known.quiet();
+            let mut source = settings.in_window(&quiet, from, to);
             // Near a threshold require a second signal. CTC blanks alone can
             // also occur inside speech. Always retain the acoustic safety pads.
             let adjacent = |a: f64, b: f64| {
@@ -1952,7 +2121,7 @@ fn talking_pauses(
                 };
                 let original = &source;
                 let extra: Vec<_> = relaxed
-                    .find(sound, from, to)
+                    .in_window(&quiet, from, to)
                     .into_iter()
                     .filter(|&(a, b)| {
                         if original.binary_search_by(|p| p.0.total_cmp(&a)).is_ok() {
@@ -1980,7 +2149,7 @@ fn talking_pauses(
                 && hints.is_empty()
                 && let Some(said) = &known.said
             {
-                timing::pauses(sound, said, settings, (from, to), &mut source);
+                timing::pauses(sound, quiet.level, said, settings, (from, to), &mut source);
             }
             // The detector can miss a whole phrase under music. Never
             // include a recognized word in a suggested silence cut.
@@ -1999,8 +2168,22 @@ fn talking_pauses(
                     true
                 });
                 if sensevoice && hints.is_empty() {
-                    timing::trim_padding(sound, said, settings, (from, to), &mut source);
-                    timing::sentence_breaths(sound, said, settings, (from, to), &mut source);
+                    timing::trim_padding(
+                        sound,
+                        quiet.level,
+                        said,
+                        settings,
+                        (from, to),
+                        &mut source,
+                    );
+                    timing::sentence_breaths(
+                        sound,
+                        quiet.level,
+                        said,
+                        settings,
+                        (from, to),
+                        &mut source,
+                    );
                 }
                 if sensevoice {
                     review = background::add(
@@ -2032,11 +2215,15 @@ fn plain(text: &str) -> String {
         .collect()
 }
 
+fn search_key(text: &str) -> String {
+    plain(&sentences::simplify_chinese(text))
+}
+
 /// Where `query` is said: its words one after another, the last of them as
 /// far as it is typed.
 fn found(rows: &[Row], query: &str) -> Vec<(Place, Place)> {
     if query.chars().any(|c| ('一'..='鿿').contains(&c)) {
-        let needle = plain(query);
+        let needle = search_key(query);
         if needle.is_empty() {
             return Vec::new();
         }
@@ -2045,7 +2232,7 @@ fn found(rows: &[Row], query: &str) -> Vec<(Place, Place)> {
         for (i, row) in rows.iter().enumerate() {
             for (j, piece) in row.pieces.iter().enumerate() {
                 if let Piece::Said(word) = piece {
-                    let token = plain(&word.text);
+                    let token = search_key(&word.text);
                     places.extend(std::iter::repeat_n((i, j), token.len()));
                     text.push_str(&token);
                 }
@@ -2134,12 +2321,7 @@ mod tests {
             },
         ];
         let at = |s: f64| Tick::from_display_seconds(s).unwrap();
-        sentences::lay(
-            &lines,
-            &[(at(0.0), at(0.9)), (at(2.0), at(4.9))],
-            &[],
-            false,
-        )
+        sentences::lay(&lines, &[(at(0.0), at(0.9)), (at(2.0), at(4.9))], &[], None)
     }
 
     #[test]
@@ -2240,12 +2422,12 @@ mod tests {
                 word(4, 2.0, "吧？"),
             ],
         }];
-        let rows = sentences::lay(&lines, &[], &[], true);
+        let rows = sentences::lay(&lines, &[], &[], None);
         assert_eq!(
             rows.iter().map(Row::text).collect::<String>(),
-            "大家一起学习吧？"
+            "大家一起學習吧？"
         );
-        assert!(rows.last().unwrap().text().ends_with("学习吧？"));
+        assert!(rows.last().unwrap().text().ends_with("學習吧？"));
     }
 
     #[test]
@@ -2266,10 +2448,11 @@ mod tests {
                 })
                 .collect(),
         };
-        let rows = sentences::lay(std::slice::from_ref(&line), &[], &[], true);
+        let rows = sentences::lay(std::slice::from_ref(&line), &[], &[], None);
         let text: Vec<_> = rows.iter().map(Row::text).collect();
-        assert_eq!(text.concat(), source.trim_end_matches('。'));
-        assert!(text.iter().any(|s| s.ends_with("两步")), "{text:?}");
+        assert_eq!(text.concat(), source);
+        assert!(text.iter().any(|s| s.contains("两步")), "{text:?}");
+        assert!(text.iter().any(|s| s.contains("五分钟")), "{text:?}");
         assert!(text.iter().any(|s| s.contains("体验一下")), "{text:?}");
         assert_eq!(line.words.last().unwrap().text, "能。");
     }
@@ -2279,7 +2462,7 @@ mod tests {
         let lines = [Line {
             words: vec![word(0, 0.0, "學習"), word(1, 0.5, "剪"), word(2, 1.4, "輯")],
         }];
-        let rows = sentences::lay(&lines, &[], &[], true);
+        let rows = sentences::lay(&lines, &[], &[], None);
         assert_eq!(found(&rows, "剪辑"), [((0, 1), (1, 0))]);
         assert_eq!(lines[0].words[2].text, "輯");
     }
@@ -2309,19 +2492,19 @@ mod tests {
                     sound,
                     said,
                     language,
-                    file,
-                    source.1,
+                    &dirs,
+                    (file, source.1),
                     &model,
                     &AtomicBool::new(false),
                 ),
             );
         }
         let hints = sentences::hints(doc, sequence);
-        let aligned = alignment::aligned(doc, sequence, &facts, &hints, language);
-        let settings = TranscriptPane::default().settings;
         let sv = model == concat_speech::sensevoice::ID;
+        let aligned = alignment::aligned(doc, sequence, &facts, &hints, language, sv);
+        let settings = TranscriptPane::default().settings;
         let (lines, pauses, review_pauses, rows) =
-            review_rows(doc, sequence, &aligned, &settings, &hints, sv, true);
+            review_rows(doc, sequence, &aligned, &settings, &hints, sv, language);
         assert!(!lines.is_empty());
         let expected: Vec<_> = lines
             .iter()
@@ -2446,7 +2629,7 @@ mod tests {
                 render(synced.tables(), "control.wav");
             }
             let (_, _, _, mut rows) =
-                review_rows(doc, sequence, &pane.aligned, &settings, &[], sv, true);
+                review_rows(doc, sequence, &pane.aligned, &settings, &[], sv, language);
             manuscript::restore(doc, sequence, &mut rows);
             if let Some(first) = rows.iter().position(|r| !r.text().is_empty()) {
                 let mut changed = rows.clone();
@@ -2467,7 +2650,7 @@ mod tests {
             words: vec![word(0, 0.0, "大家"), word(1, 0.4, "嗯"), word(2, 0.8, "好")],
         };
         line.words[1].filler = Some(Kind::Hesitation);
-        let mut rows = sentences::lay(&[line], &[], &[], true);
+        let mut rows = sentences::lay(&[line], &[], &[], None);
         invalid::isolate(&mut rows);
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[1].suggestion(), Some(Kind::Hesitation));

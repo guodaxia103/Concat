@@ -79,6 +79,19 @@ impl Said {
         listener: &mut Listener<'_>,
         cancel: &AtomicBool,
     ) -> Result<Said, Halt> {
+        Self::listen((dirs, path, stream), sound, wanted, listener, cancel, false)
+    }
+
+    /// Explicit retry can recheck a completed window containing no words.
+    /// Never drop the previous result or overwrite useful neighbouring words.
+    pub fn listen(
+        (dirs, path, stream): (&AppDirs, &Path, Option<u32>),
+        sound: &Sound,
+        wanted: &[(f64, f64)],
+        listener: &mut Listener<'_>,
+        cancel: &AtomicBool,
+        retry_empty: bool,
+    ) -> Result<Said, Halt> {
         let store = Store::open(dirs);
         let key = Key::of(path)?;
         let which = which(stream, listener.model, listener.language);
@@ -87,13 +100,26 @@ impl Said {
         // SenseVoice listens across VAD gaps. Snapping the result back to the
         // detector would move a real word out of a missed speech interval.
         let continuous = listener.model == concat_speech::SENSEVOICE_ID;
-        for (from, to) in said.missing(wanted, sound) {
+        let gaps = if retry_empty {
+            Said::default().missing(wanted, sound, continuous)
+        } else {
+            said.missing(wanted, sound, continuous)
+        };
+        for (from, to) in gaps {
+            if retry_empty && said.words.iter().any(|w| w.start < to && w.end > from) {
+                continue;
+            }
             if cancel.load(Ordering::Relaxed) {
                 return Err(Halt::Cancelled);
             }
-            // A model is asked about nothing but speech: given silence, it
-            // makes words up.
-            let spoken = sound.speech.iter().any(|s| s.0 < to && s.1 > from);
+            // Continuous recognition gets one pass over the requested original
+            // audio, even on a VAD miss. Digital silence needs no inference.
+            let spoken = sound.speech.iter().any(|s| s.0 < to && s.1 > from)
+                || (continuous
+                    && sound
+                        .levels_in(from, to)
+                        .iter()
+                        .any(|&v| v > crate::sound::SILENT));
             let words = if spoken {
                 (listener.listen)(from, to - from)?
                     .into_iter()
@@ -114,6 +140,9 @@ impl Said {
             } else {
                 Vec::new()
             };
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Halt::Cancelled);
+            }
             said.add(
                 (from, to),
                 if continuous {
@@ -130,16 +159,21 @@ impl Said {
     /// How many seconds of `wanted` were not listened to yet: none once
     /// every stretch of it somebody speaks in was.
     pub fn left(&self, wanted: &[(f64, f64)], sound: &Sound) -> f64 {
-        self.missing(wanted, sound)
+        self.left_for(wanted, sound, "")
+    }
+
+    /// Duration still to recognize with this model, using the same coverage
+    /// rule as the worker, including requested windows without VAD hits.
+    pub fn left_for(&self, wanted: &[(f64, f64)], sound: &Sound, model: &str) -> f64 {
+        self.missing(wanted, sound, model == concat_speech::SENSEVOICE_ID)
             .into_iter()
-            .filter(|(from, to)| sound.speech.iter().any(|s| s.0 < *to && s.1 > *from))
             .map(|(from, to)| to - from)
             .sum()
     }
 
     /// The stretches of `wanted` not listened to yet, each begun and ended
     /// in a quiet moment.
-    fn missing(&self, wanted: &[(f64, f64)], sound: &Sound) -> Vec<(f64, f64)> {
+    fn missing(&self, wanted: &[(f64, f64)], sound: &Sound, continuous: bool) -> Vec<(f64, f64)> {
         let mut wanted: Vec<(f64, f64)> = wanted
             .iter()
             .map(|(from, to)| (from.max(0.0), to.min(sound.seconds)))
@@ -164,10 +198,11 @@ impl Said {
             }
             for (from, to) in left {
                 // A sliver with nobody speaking in it is as good as heard.
-                if !sound
-                    .speech
-                    .iter()
-                    .any(|s| s.0 < to - 0.05 && s.1 > from + 0.05)
+                if !continuous
+                    && !sound
+                        .speech
+                        .iter()
+                        .any(|s| s.0 < to - 0.05 && s.1 > from + 0.05)
                 {
                     continue;
                 }
@@ -416,8 +451,13 @@ impl Sound {
 
 /// Which words: the sound stream, the model, and the language it was told.
 fn which(stream: Option<u32>, model: &str, language: Option<&str>) -> String {
+    let revision = if model == concat_speech::SENSEVOICE_ID {
+        concat_speech::SENSEVOICE_REVISION
+    } else {
+        ""
+    };
     format!(
-        "{}-{model}-{}",
+        "{}-{model}{revision}-{}",
         stream.unwrap_or(0),
         language.filter(|l| !l.is_empty()).unwrap_or("auto")
     )
@@ -453,15 +493,15 @@ mod tests {
     fn only_what_was_not_heard_is_listened_to() {
         let sound = talk(100.0);
         let mut said = Said::default();
-        let first = said.missing(&[(12.0, 16.0)], &sound);
+        let first = said.missing(&[(12.0, 16.0)], &sound, false);
         assert_eq!(
             first,
             vec![(10.0, 18.0)],
             "from a breath, and as far as it may"
         );
         said.add(first[0], vec![word(12.0, 12.4, "one")]);
-        assert_eq!(said.missing(&[(12.0, 16.0)], &sound), vec![]);
-        let more = said.missing(&[(12.0, 30.0)], &sound);
+        assert_eq!(said.missing(&[(12.0, 16.0)], &sound, false), vec![]);
+        let more = said.missing(&[(12.0, 30.0)], &sound, false);
         assert_eq!(more, vec![(18.0, 30.0)]);
         said.add(more[0], vec![word(20.0, 20.4, "two")]);
         assert_eq!(said.heard, vec![(10.0, 30.0)]);
@@ -472,8 +512,59 @@ mod tests {
     fn pieces_near_one_another_are_heard_as_one() {
         let sound = talk(100.0);
         let said = Said::default();
-        let found = said.missing(&[(20.0, 22.0), (23.0, 24.0), (60.0, 61.0)], &sound);
+        let found = said.missing(&[(20.0, 22.0), (23.0, 24.0), (60.0, 61.0)], &sound, false);
         assert_eq!(found.len(), 2, "{found:?}");
+    }
+
+    #[test]
+    fn continuous_coverage_includes_vad_misses_once_and_skips_digital_silence() {
+        let path = std::env::temp_dir().join(format!("continuous-{}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        let media = path.join("source");
+        std::fs::write(&media, b"audio").unwrap();
+        let dirs = AppDirs::under(&path);
+        let mut sound = talk(180.);
+        sound.speech = vec![(10., 11.)];
+        sound.levels[..290].fill(-55);
+        sound.levels[15500..].fill(crate::sound::SILENT);
+        let wanted = [(0., 2.9), (20., 141.), (155., 180.)];
+        let mut requests = Vec::new();
+        let model = concat_speech::SENSEVOICE_ID;
+        let mut listener = Listener {
+            model,
+            language: None,
+            exact: false,
+            listen: &mut |from, len| {
+                requests.push((from, len));
+                Ok(vec![])
+            },
+        };
+        assert_eq!(Said::default().left(&wanted, &sound), 0.);
+        for _ in 0..2 {
+            let result = Said::of(
+                &dirs,
+                &media,
+                None,
+                &sound,
+                &wanted,
+                &mut listener,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            assert_eq!(result.left_for(&wanted, &sound, model), 0.);
+            assert!(result.words.is_empty());
+        }
+        Said::listen(
+            (&dirs, &media, None),
+            &sound,
+            &wanted[..1],
+            &mut listener,
+            &AtomicBool::new(false),
+            true,
+        )
+        .unwrap();
+        assert_eq!(requests, [(0., 2.9), (20., 121.), (0., 2.9)]);
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

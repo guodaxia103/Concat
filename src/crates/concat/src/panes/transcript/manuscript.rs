@@ -98,11 +98,30 @@ pub(super) fn restore(doc: &Model, seq: SequenceId, rows: &mut Vec<Row>) {
             continue;
         }
         for (pos, part) in row.pieces.iter().enumerate() {
-            let start = if pos == 0 { row.at } else { part.from() };
+            let mut start = if pos == 0 { row.at } else { part.from() };
             // A missing cue is not a merge. A merged cue extends over the
             // following words on the same clip. Keep uncovered speech in
             // its own source row, even inside one continuous ASR sentence.
             let Piece::Said(word) = part else { return };
+            // Reflow can put an old caption onset inside a word that is no
+            // longer first on its line. If the saved cue starts with the
+            // complete token, move the row anchor, never split the audio.
+            if !interior.is_empty() && !titles.contains_key(&start) && word.from < word.to {
+                use std::ops::Bound::Excluded;
+                if let Some(&edge) = interior
+                    .range((Excluded(word.from), Excluded(word.to)))
+                    .next()
+                    && let Some((_, clip, title)) = titles.get(&edge)
+                    && *clip == word.spot.clip
+                {
+                    let key = |text: &str| plain(&sentences::simplify_chinese(text));
+                    let token = key(&word.text);
+                    if !token.is_empty() && key(&title.content).starts_with(&token) {
+                        start = edge;
+                        interior.remove(&edge);
+                    }
+                }
+            }
             let previous = rebuilt.last().and_then(|last| titles.get(&last.at));
             let new_row = match previous {
                 Some(&(end, clip, _)) => word.from >= end || word.spot.clip != clip,
@@ -249,6 +268,17 @@ fn cue(row: &Row, stop: Tick, aligned_end: Option<Tick>) -> Option<Cue> {
                 end: at(i + 1),
                 keyword: row.marks.contains(&(from as usize)),
             });
+        }
+    }
+    // A late anchor or an early cue end may swallow entire ASR slots.
+    // Give every visible character a window within the available phrase.
+    if times.iter().any(|w| w.end <= w.start)
+        || times.windows(2).any(|pair| pair[0].end > pair[1].start)
+    {
+        let count = times.len() as f64;
+        for (index, word) in times.iter_mut().enumerate() {
+            word.start = duration * index as f64 / count;
+            word.end = duration * (index + 1) as f64 / count;
         }
     }
     Some(Cue {
@@ -401,66 +431,85 @@ fn revise(doc: &Model, mut existing: BTreeMap<Tick, ItemId>, mut cues: &[Cue]) -
         if merging {
             // A merge takes the first entrance and the last exit. Refuse
             // to discard conflicting per-clip looks or secondary effects.
-            let (second, other) = existing.pop_first()?;
-            let next = doc.items.get(other)?;
-            let then = doc_view::title(next)?;
-            let mut picture = next.picture.clone();
-            let exit = picture.motion.exit.take();
-            let enter = picture.motion.enter.take();
             let mut base = clip.picture.clone();
-            let first_exit = base.motion.exit.take();
-            let first_enter = base.motion.enter.take();
-            if n != 1
-                || picture != base
-                || (enter.is_some() && enter != first_enter)
-                || (first_exit.is_some() && first_exit != exit)
-                || CaptionLook::of(&title, 0.0) != CaptionLook::of(then, 0.0)
-                || !next.effects.is_empty()
-                || !next.filters.is_empty()
-                || !next.masks.is_empty()
-                || !next.markers.is_empty()
-                || next.cut_in.is_some()
-                || next.link.is_some()
-                || next.end()? != first.start + first.len
-                || doc
-                    .items
-                    .index()
-                    .on_lane(clip.lane)
-                    .find(|(_, at, _)| *at > start)?
-                    .1
-                    != second
-                || !first.words.starts_with(&title.content)
-                || !first.words.ends_with(&then.content)
-            {
+            let mut exit = base.motion.exit.take();
+            let enter = base.motion.enter.take();
+            let mut tail = first.words.strip_prefix(&title.content)?;
+            let mut edits = Vec::new();
+            let mut following = doc
+                .items
+                .index()
+                .on_lane(clip.lane)
+                .skip_while(|(_, at, _)| *at <= start);
+            let end = first.start + first.len;
+            let mut until = clip.end()?;
+            while until < end {
+                let (_, other) = existing.pop_first()?;
+                let next = doc.items.get(other)?;
+                let then = doc_view::title(next)?;
+                let mut picture = next.picture.clone();
+                let next_exit = picture.motion.exit.take();
+                let next_enter = picture.motion.enter.take();
+                if n != 1
+                    || following.next()?.0 != other
+                    || next.heard?.clip != clip.heard?.clip
+                    || picture != base
+                    || (next_enter.is_some() && next_enter != enter)
+                    || (exit.is_some() && exit != next_exit)
+                    || CaptionLook::of(&title, 0.0) != CaptionLook::of(then, 0.0)
+                    || !next.effects.is_empty()
+                    || !next.filters.is_empty()
+                    || !next.masks.is_empty()
+                    || !next.markers.is_empty()
+                    || next.cut_in.is_some()
+                    || next.link.is_some()
+                {
+                    return None;
+                }
+                tail = tail.trim_start();
+                let shift = (first.words.chars().count() - tail.chars().count()) as u32;
+                tail = tail.strip_prefix(&then.content)?;
+                title.runs.extend(then.runs.iter().cloned().map(|mut run| {
+                    run.start += shift;
+                    run.end += shift;
+                    run
+                }));
+                until = next.end()?;
+                exit = next_exit;
+                edits.push(CaptionEdit::Merge { item });
+            }
+            if until != end || !tail.is_empty() || edits.is_empty() {
                 return None;
             }
-            let shift = (first.words.chars().count() - then.content.chars().count()) as u32;
-            title.runs.extend(then.runs.iter().cloned().map(|mut run| {
-                run.start += shift;
-                run.end += shift;
-                run
-            }));
             title.content.clone_from(&first.words);
             title.runs = crate::presets::tidy_runs(title.runs, &title.content);
             title.words.clone_from(&first.times);
-            base.motion.enter = first_enter;
+            base.motion.enter = enter;
             base.motion.exit = exit;
             motion = Some(base.motion);
-            commands.push(Command::EditCaptions {
-                edits: vec![CaptionEdit::Merge { item }],
-            });
+            commands.push(Command::EditCaptions { edits });
         } else if n > 1 {
             // Cut from the right so each subsequent edit still addresses
             // the original item, even when shortening many lines at once.
             let mut remainder = title.content.as_str();
             let len = remainder.chars().count();
             let mut edits = Vec::new();
+            let mut times = Vec::with_capacity(title.words.len());
             for (i, cue) in group.iter().enumerate() {
+                let cut = (len - remainder.chars().count()) as u32;
+                let shift = seconds(cue.start - first.start);
+                times.extend(cue.times.iter().map(|word| TimedWord {
+                    from: word.from + cut,
+                    to: word.to + cut,
+                    start: word.start + shift,
+                    end: word.end + shift,
+                    ..*word
+                }));
                 if i > 0 {
                     edits.push(CaptionEdit::SplitAt {
                         item,
                         at: cue.start,
-                        cut: (len - remainder.chars().count()) as u32,
+                        cut,
                     });
                 }
                 remainder = remainder.strip_prefix(&cue.words)?.trim_start();
@@ -468,11 +517,25 @@ fn revise(doc: &Model, mut existing: BTreeMap<Tick, ItemId>, mut cues: &[Cue]) -
             if !remainder.is_empty() {
                 return None;
             }
+            // SplitAt retains the original character times. Reconcile a
+            // prior inspector edit with the preview before rebasing both halves.
+            if title.words != times {
+                title.words = times;
+                commands.push(Command::UpdateClip {
+                    item,
+                    patch: ItemPatch {
+                        title: Some(title),
+                        ..Default::default()
+                    },
+                });
+            }
             edits.reverse();
             commands.push(Command::EditCaptions { edits });
             continue;
-        } else {
+        } else if title.content != first.words {
             crate::studio::set_words(&mut title, first.words.clone(), None);
+            title.words.clone_from(&first.times);
+        } else {
             for word in &mut title.words {
                 word.keyword = first
                     .times
@@ -505,13 +568,13 @@ pub(super) fn align(rows: &[Row], script: &str) -> Option<Vec<Row>> {
     }
     let mut source = Vec::new();
     for (i, row) in rows.iter().enumerate() {
-        source.extend(plain(&row.text()).chars().map(|c| (c, i)));
+        source.extend(search_key(&row.text()).chars().map(|c| (c, i)));
         if source.len() > 6000 {
             return None;
         }
     }
-    let target: Vec<_> = input
-        .iter()
+    let target: Vec<_> = sentences::simplify_chinese(script.trim())
+        .chars()
         .enumerate()
         .filter(|(_, c)| c.is_alphanumeric())
         .flat_map(|(i, c)| c.to_lowercase().map(move |ch| (ch, i)))
@@ -602,6 +665,69 @@ pub(super) mod tests {
             word.spot.clip = clip;
         }
         row
+    }
+
+    #[test]
+    fn saved_onset_inside_a_whole_token_survives_reflow_without_duplicate_spots() {
+        let doc = source_project().document;
+        let seq = doc_view::showing(&doc).unwrap();
+        let mut source = source_row(&doc, seq);
+        for (part, token) in source.pieces.iter_mut().zip(["前", "學"]) {
+            let Piece::Said(word) = part else {
+                unreachable!()
+            };
+            word.text = token.into();
+        }
+        let mut split = source.split(1).unwrap();
+        split[1].at = split[1].at + TickDur::from_millis(100).unwrap();
+        split[1] = split[1].corrected("学").unwrap();
+        let command = publish(&doc, seq, &split, &BTreeMap::new()).unwrap();
+        let saved = reopen(&made(&doc, &command).unwrap().0);
+        let mut rows = vec![source];
+        restore(&saved, seq, &mut rows);
+        assert_eq!(rows, split);
+    }
+
+    #[test]
+    fn recognition_keeps_script_and_punctuation_through_reopen_and_srt() {
+        let doc = source_project().document;
+        let seq = doc_view::showing(&doc).unwrap();
+        for (language, text) in [
+            (Some("zh"), "學習。"),
+            (None, "東京で體驗。"),
+            (Some("ja"), "後でまた。"),
+            (Some("ko"), "後에，"),
+        ] {
+            let clip = transcript::clips(&doc, seq)[0].0;
+            let words = text
+                .chars()
+                .enumerate()
+                .map(|(i, ch)| {
+                    let mut token =
+                        super::super::tests::word(i, 1.0 + 0.4 * i as f64, &ch.to_string());
+                    token.spot.clip = clip;
+                    token
+                })
+                .collect();
+            let rows = sentences::lay(&[Line { words }], &[], &[], language);
+            let command = publish(&doc, seq, &rows, &BTreeMap::new()).unwrap();
+            let saved = reopen(&made(&doc, &command).unwrap().0);
+            let title = saved
+                .items
+                .iter()
+                .find_map(|(_, item)| doc_view::title(item))
+                .unwrap();
+            assert_eq!(title.content, text);
+            assert!(
+                title
+                    .words
+                    .iter()
+                    .map(|w| w.from)
+                    .eq(0..text.chars().count() as u32)
+            );
+            let exported = crate::srt::write(&crate::srt::title_cues(&saved, None));
+            assert!(exported.contains(text), "{exported}");
+        }
     }
 
     #[test]

@@ -44,33 +44,85 @@ const TOUCHES: f64 = 0.08;
 /// Not worth a cut.
 const LEAST: f64 = 0.08;
 
+/// The source-wide statistics and quiet intervals shared by all its clips.
+/// They depend on a single immutable sound analysis, not on edit settings.
+#[derive(Debug, Default)]
+pub struct Quiet {
+    source: std::sync::Weak<Sound>,
+    /// Typical voice level, in dBFS. Absent when no speech was detected.
+    pub level: Option<i8>,
+    spans: Vec<(f64, f64)>,
+    seconds: f64,
+}
+
+impl Quiet {
+    /// Prepare once on the analysis worker.
+    pub fn of(sound: &std::sync::Arc<Sound>) -> Self {
+        Self {
+            source: std::sync::Arc::downgrade(sound),
+            ..Self::measure(sound)
+        }
+    }
+
+    pub(crate) fn matches(&self, sound: &std::sync::Arc<Sound>) -> bool {
+        std::ptr::eq(self.source.as_ptr(), std::sync::Arc::as_ptr(sound))
+    }
+
+    fn measure(sound: &Sound) -> Self {
+        let Some(level) = sound.speech_level() else {
+            return Self::default();
+        };
+        let mut kept = heard(sound, i32::from(level) - UNDER);
+        kept.extend(&sound.speech);
+        kept.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut at = 0.;
+        let mut spans = Vec::new();
+        for (start, end) in kept {
+            if start > at {
+                spans.push((at, start));
+            }
+            at = end.max(at);
+        }
+        if sound.seconds > at {
+            spans.push((at, sound.seconds));
+        }
+        Self {
+            spans,
+            seconds: sound.seconds,
+            level: Some(level),
+            ..Self::default()
+        }
+    }
+}
+
 impl Pauses {
     /// What to cut of `sound` between the seconds `from` and `to`:
     /// stretches in order, apart. None when nobody speaks in all of it -
     /// a song has no pauses.
     pub fn find(&self, sound: &Sound, from: f64, to: f64) -> Vec<(f64, f64)> {
-        let Some(level) = sound.speech_level() else {
-            return Vec::new();
-        };
-        let to = to.min(sound.seconds);
-        let mut kept = heard(sound, i32::from(level) - UNDER);
-        kept.extend(&sound.speech);
-        kept.sort_by(|a, b| a.0.total_cmp(&b.0));
+        self.in_window(&Quiet::measure(sound), from, to)
+    }
 
+    /// Apply the requested duration and padding only to gaps touching this clip.
+    pub fn in_window(&self, quiet: &Quiet, from: f64, to: f64) -> Vec<(f64, f64)> {
         let mut out = Vec::new();
-        let mut cut = |quiet_from: f64, quiet_to: f64, after: bool, before: bool| {
+        let first = quiet.spans.partition_point(|s| s.1 <= from);
+        for &(quiet_from, quiet_to) in &quiet.spans[first..] {
+            if quiet_from >= to {
+                break;
+            }
             let (start, end) = (quiet_from.max(from), quiet_to.min(to));
             // Its whole length says whether it is a pause, not what the
             // clip shows of it.
             if quiet_to - quiet_from < self.shortest {
-                return;
+                continue;
             }
-            let start = if after {
+            let start = if quiet_from > 0. {
                 start.max(quiet_from + self.keep)
             } else {
                 start
             };
-            let end = if before {
+            let end = if quiet_to < quiet.seconds {
                 end.min(quiet_to - self.keep)
             } else {
                 end
@@ -78,18 +130,6 @@ impl Pauses {
             if end - start >= LEAST {
                 out.push((start, end));
             }
-        };
-        let mut at = 0.0;
-        let mut spoken = false;
-        for (start, end) in kept {
-            if start > at {
-                cut(at, start, spoken, true);
-            }
-            at = end.max(at);
-            spoken = true;
-        }
-        if sound.seconds > at {
-            cut(at, sound.seconds, spoken, false);
         }
         out
     }

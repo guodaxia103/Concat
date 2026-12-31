@@ -7,8 +7,7 @@ use crate::words::Said;
 use concat_speech::words::chinese::hesitation;
 
 pub(super) fn enabled(language: Option<&str>, plain: &[String]) -> bool {
-    matches!(language, Some("zh" | "yue"))
-        || (matches!(language, None | Some("" | "auto")) && plain.iter().any(|s| han(s)))
+    concat_speech::words::chinese::applies(language, plain.iter().flat_map(|s| s.chars()))
 }
 pub(super) fn han(s: &str) -> bool {
     s.chars().any(|c| matches!(c, '一'..='鿿'))

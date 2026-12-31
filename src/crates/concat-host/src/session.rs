@@ -300,6 +300,14 @@ impl Session {
         self.history.can_redo()
     }
 
+    /// Revisions as originally recorded, newest first. Undo and redo create
+    /// new documents but preserve the identities of these history entries.
+    pub fn undo_revisions(&self) -> impl Iterator<Item = concat_doc::Revision> + '_ {
+        self.history
+            .undo_steps()
+            .map(|step| step.after().revision())
+    }
+
     /// The label of the step undo would take back, for the menu.
     pub fn undo_label(&self) -> Option<&str> {
         self.history.next_undo().map(|step| step.label())
@@ -789,11 +797,14 @@ mod tests {
         session
             .apply(&Command::AddTrack { bottom: true })
             .expect("adds");
+        let recorded = session.document().revision();
         let undone = session.undo().expect("undoes");
+        assert_eq!(session.undo_revisions().next(), None);
         assert!(!undone.can_undo && undone.can_redo);
         assert!(session.document().same_content(&before));
         let redone = session.redo().expect("redoes");
         assert!(redone.can_undo && !redone.can_redo);
+        assert_eq!(session.undo_revisions().next(), Some(recorded));
         assert!(session.undo().is_some() && session.undo().is_none());
     }
 

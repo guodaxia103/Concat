@@ -30,18 +30,49 @@ pub trait Fact: Serialize + DeserializeOwned {
     const VERSION: u32;
 }
 
+/// Cheap change check for already loaded facts. Keep it path independent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Revision {
+    length: u64,
+    modified: Option<std::time::SystemTime>,
+    created: Option<std::time::SystemTime>,
+}
+
+impl Revision {
+    /// Use the same identity for memory and disk lookups.
+    pub fn of(path: &Path) -> Option<Self> {
+        std::fs::metadata(path).ok().map(Self::from)
+    }
+}
+
+impl From<std::fs::Metadata> for Revision {
+    fn from(meta: std::fs::Metadata) -> Self {
+        Self {
+            length: meta.len(),
+            modified: meta.modified().ok(),
+            created: meta.created().ok(),
+        }
+    }
+}
+
 /// A file, as the store knows it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Key(String);
 
 impl Key {
-    /// The key of the file at `path`: its length, with a hash of its
+    /// The key of the file at `path`: its revision, with a hash of its
     /// start, middle and end. Reads 192 KB however long the file is.
     pub fn of(path: &Path) -> Result<Key, String> {
         let told = |error| format!("{}: {error}", path.display());
         let mut file = std::fs::File::open(path).map_err(told)?;
-        let length = file.metadata().map_err(told)?.len();
+        let revision = Revision::from(file.metadata().map_err(told)?);
+        let length = revision.length;
         let mut hash = Fnv::new();
+        for stamp in [revision.modified, revision.created].into_iter().flatten() {
+            if let Ok(time) = stamp.duration_since(std::time::UNIX_EPOCH) {
+                hash.eat(&time.as_nanos().to_le_bytes());
+            }
+        }
         let mut bytes = Vec::with_capacity(SAMPLE as usize);
         for at in [
             0,
@@ -182,10 +213,16 @@ mod tests {
         assert_eq!(store.get(&key, "0"), Some(Note("said".into())));
         assert_eq!(store.get::<Note>(&key, "1"), None, "another stream");
         assert_eq!(store.get::<Later>(&key, "0"), None, "a newer finding");
-        // The same length, one byte of its middle another.
+        // Same length, one byte outside all three samples.
         let mut other = vec![7u8; 300_000];
-        other[150_000] = 8;
+        other[80_000] = 8;
         std::fs::write(&b, other).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&b)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
+            .unwrap();
         assert_eq!(store.get::<Note>(&Key::of(&b).unwrap(), "0"), None);
         std::fs::remove_dir_all(dir).unwrap();
     }

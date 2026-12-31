@@ -389,11 +389,11 @@ component ModelRow inherits Rectangle {
         // model is one file - offers the way round a network that lets the
         // browser through and not Concat: fetch it there, then hand the
         // file over. Download stays the retry.
-        if root.model.problem != "" && !root.model.downloading && !root.model.installed: VerticalLayout {
+        if (root.model.problem != "" || root.model.manual) && !root.model.downloading && !root.model.installed: VerticalLayout {
             padding-left: 26px;
             spacing: 8px;
 
-            Text {
+            if root.model.problem != "": Text {
                 text: root.model.problem;
                 color: Theme.danger;
                 font-size: Theme.fs-prose;

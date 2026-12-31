@@ -168,6 +168,7 @@ pub(super) fn speech_facts(starts: &[f64]) -> Known {
             exact: true,
         })),
         fillers: Default::default(),
+        quiet: Default::default(),
         background_gaps: Default::default(),
     }
 }
@@ -193,7 +194,7 @@ fn unchecked_pauses_survive_word_expansion_with_hints_ranges_and_distant_checks(
             &transcript::lines(model, sequence, &facts),
             &gaps,
             &hints,
-            false,
+            None,
         );
         assert_eq!(rows.len(), 7);
         let mut pane = TranscriptPane {
@@ -271,7 +272,7 @@ fn parallel_words_missing_analysis_and_partial_coverage_veto_pauses_but_music_yi
     assert_eq!(approved.clips, [a]);
     assert_eq!(approved.spans.len(), 1);
     let mut pane = TranscriptPane {
-        rows: sentences::lay(&[], &approved.spans, &[], false),
+        rows: sentences::lay(&[], &approved.spans, &[], None),
         checked: BTreeSet::from([0]),
         pauses: Some(approved.clone()),
         aligned: facts,
@@ -402,7 +403,7 @@ fn ambiguous_repeats_require_a_manual_choice_in_both_views() {
         let facts = Facts::from([(source, known)]);
         let mut lines = transcript::lines(model, sequence, &facts);
         invalid::visible_repeats(&mut lines);
-        let mut rows = sentences::lay(&lines, &[], &[], false);
+        let mut rows = sentences::lay(&lines, &[], &[], None);
         invalid::isolate(&mut rows);
         invalid::keep_last_attempt(&mut rows);
         let mut pane = TranscriptPane {

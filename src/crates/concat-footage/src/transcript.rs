@@ -23,7 +23,7 @@ use crate::sound::Sound;
 use crate::words::Said;
 
 /// A candidate in source seconds. Masked voices must be reviewed individually.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct BackgroundGap {
     /// Start of the protected trim window in source seconds.
     pub start: f64,
@@ -38,12 +38,25 @@ pub struct BackgroundGap {
 pub struct Known {
     /// How it sounds.
     pub sound: Arc<Sound>,
+    /// Whole-file pause statistics, shared by repeated clips and layout passes.
+    pub quiet: Arc<crate::pauses::Quiet>,
     /// What is said in it, once somebody asked.
     pub said: Option<Arc<Said>>,
     /// The fillers among that.
     pub fillers: Arc<[Filler]>,
     /// Verified gaps under continuous background sound, in source seconds.
     pub background_gaps: Arc<[BackgroundGap]>,
+}
+
+impl Known {
+    /// Replacing the sound also invalidates the statistics from the old source.
+    pub fn quiet(&self) -> Arc<crate::pauses::Quiet> {
+        if self.quiet.matches(&self.sound) {
+            Arc::clone(&self.quiet)
+        } else {
+            Arc::new(crate::pauses::Quiet::of(&self.sound))
+        }
+    }
 }
 
 /// A file's sound stream: what facts are known of.
@@ -292,14 +305,14 @@ pub fn pauses(model: &Model, sequence: SequenceId, facts: &Facts, settings: &Pau
     let cuts: Vec<Cuts> = clips(model, sequence)
         .into_iter()
         .filter_map(|(clip, source)| {
-            let sound = &facts.get(&source)?.sound;
+            let quiet = facts.get(&source)?.quiet();
             // A clip nobody speaks in has no say: music under a talk does
             // not keep its pauses.
-            sound.speech_level()?;
+            quiet.level?;
             let (from, to) = window(model.items.get(clip)?)?;
             Some(Cuts {
                 clip,
-                source: settings.find(sound, from, to),
+                source: settings.in_window(&quiet, from, to),
             })
         })
         .collect();
@@ -401,6 +414,7 @@ mod tests {
             exact: true,
         };
         let known = Known {
+            quiet: Default::default(),
             background_gaps: Default::default(),
             fillers: fillers::find(&said, &sound, None).into(),
             sound: Arc::new(sound),
