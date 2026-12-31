@@ -30,6 +30,11 @@ pub(crate) fn tidy_background(background: &Background) -> Background {
     }
 }
 
+/// The furthest a picture goes from the centre, in frames: what takes one
+/// at the largest scale and pull there is, turned, out of the frame. How
+/// far a hand can drag it is the window's to say, by its size.
+const FARTHEST: f64 = 100.0;
+
 /// A value held to what an item's number may be.
 fn hold(property: KeyProperty, value: f64) -> f64 {
     match property {
@@ -37,7 +42,7 @@ fn hold(property: KeyProperty, value: f64) -> f64 {
         KeyProperty::StretchX | KeyProperty::StretchY => value.clamp(0.1, 10.0),
         KeyProperty::Opacity => value.clamp(0.0, 1.0),
         KeyProperty::Volume => value.max(0.0),
-        KeyProperty::OffsetX | KeyProperty::OffsetY => value.clamp(-3.0, 3.0),
+        KeyProperty::OffsetX | KeyProperty::OffsetY => value.clamp(-FARTHEST, FARTHEST),
         KeyProperty::Rotation => value,
     }
 }
@@ -326,6 +331,11 @@ impl Ed<'_> {
                     crate::model::tidy_words(&title.content, &title.words)
                 };
                 *old = title;
+            }
+            if let Some(own) = p.own_title
+                && let Content::Title(_) = &item.content
+            {
+                item.own_title = own;
             }
             if let Some(cut_in) = p.cut_in {
                 item.cut_in = cut_in;

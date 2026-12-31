@@ -11,6 +11,7 @@ import { Select } from "../primitives/select.slint";
 import { FontGrid } from "font-picker.slint";
 import { NumberField } from "../primitives/number-field.slint";
 import { Button } from "../primitives/modal.slint";
+import { CaptionList } from "../dialogs/captions.slint";
 import {
     ColourField, HelpButton, InspectorFmt, Param, ParamFormat, SwitchRow,
 } from "controls.slint";
@@ -59,11 +60,6 @@ export component TextPanel inherits VerticalLayout {
     callback import-font();
     /// Keep this title's look for new titles and captions.
     callback set-default();
-    /// The words field is to take the caret - the title was double-clicked
-    /// on the stage - and `focus-taken` says that it has.
-    in property <bool> focus-wanted;
-    callback focus-taken();
-
     /// Several titles selected together: every knob writes to all of them
     /// and the words, each title's own, are not offered.
     /// https://github.com/jub0t/Concat/issues/224
@@ -96,6 +92,7 @@ export component TextPanel inherits VerticalLayout {
     property <float> last-h;
     property <float> offset-x;
     property <float> offset-y;
+    property <float> rotation;
     property <int> weight-index;
 
     property <[float]> weights: [400, 500, 600, 700];
@@ -125,6 +122,7 @@ export component TextPanel inherits VerticalLayout {
         root.h-mode = root.box-h > 0 ? 0 : 1;
         root.offset-x = root.selected.offset-x;
         root.offset-y = root.selected.offset-y;
+        root.rotation = root.selected.rotation;
         root.weight-index = root.selected.font-weight >= 700 ? 3
             : root.selected.font-weight >= 600 ? 2
             : root.selected.font-weight >= 500 ? 1 : 0;
@@ -240,22 +238,6 @@ export component TextPanel inherits VerticalLayout {
                         self.clear-selection();
                     }
 
-                    // The title was double-clicked on the stage: the
-                    // caret goes after its last word, where typing carries
-                    // on, with no words picked out for the typography. The
-                    // offsets are held to the text's end.
-                    property <bool> wanted: root.focus-wanted;
-                    function take-caret() {
-                        if (self.wanted) {
-                            self.text = root.selected.content;
-                            self.focus();
-                            self.set-selection-offsets(1000000000, 1000000000);
-                            root.focus-taken();
-                        }
-                    }
-                    changed wanted => { self.take-caret(); }
-                    init => { self.take-caret(); }
-
                     // Words dragged over are the words the typography
                     // below styles. The selection is told while the box
                     // has focus, and held when it goes: reaching for the
@@ -279,8 +261,8 @@ export component TextPanel inherits VerticalLayout {
                             self.hold();
                         }
                     }
-                    // Let go of from outside - Whole title, an undo - the
-                    // highlight goes too.
+                    // Let go of from outside - a press anywhere but on a
+                    // control, an undo - the highlight goes too.
                     property <bool> styling: root.selected.styling-words;
                     changed styling => {
                         if (!self.styling && !self.has-focus) {
@@ -501,6 +483,8 @@ export component TextPanel inherits VerticalLayout {
         Param {
             inline-rail: true;
             label: I18n.t("textPanel.horizontal");
+            keyable: true;
+            field: ClipField.offset-x;
             value <=> root.offset-x;
             minimum: -0.5;
             maximum: 0.5;
@@ -515,6 +499,8 @@ export component TextPanel inherits VerticalLayout {
         Param {
             inline-rail: true;
             label: I18n.t("textPanel.verticalPosition");
+            keyable: true;
+            field: ClipField.offset-y;
             value <=> root.offset-y;
             minimum: -0.5;
             maximum: 0.5;
@@ -524,6 +510,20 @@ export component TextPanel inherits VerticalLayout {
             unit: "%";
             unit-scale: 100;
             changed(v) => { root.set(ClipField.offset-y, v); root.commit(); }
+        }
+        Param {
+            label: I18n.t("common.rotation");
+            keyable: true;
+            field: ClipField.rotation;
+            dial: true;
+            value <=> root.rotation;
+            minimum: -180;
+            maximum: 180;
+            step: 1;
+            default-value: 0;
+            fmt: ParamFormat.degrees;
+            unit: "°";
+            changed(v) => { root.set(ClipField.rotation, v); root.commit(); }
         }
         Param {
             inline-rail: true;
@@ -601,6 +601,25 @@ export component TextPanel inherits VerticalLayout {
             label-width: root.label-w;
             Button {
                 label: I18n.t("textPanel.useForNewTitles");
+                ghost: true;
+                clicked => { root.set-default(); }
+            }
+        }
+
+        if CaptionList.on-caption && !Look.all-captions: Row {
+            label: "";
+            label-width: root.label-w;
+            Button {
+                label: I18n.t("textPanel.applyToAllCaptions");
+                ghost: true;
+                clicked => { CaptionList.style-all(); }
+            }
+        }
+        if CaptionList.on-caption: Row {
+            label: "";
+            label-width: root.label-w;
+            Button {
+                label: I18n.t("textPanel.saveAsDefault");
                 ghost: true;
                 clicked => { root.set-default(); }
             }

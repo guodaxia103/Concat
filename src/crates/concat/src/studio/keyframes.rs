@@ -21,6 +21,47 @@ fn key_here(keys: &[Key<f64>], at: Tick) -> Option<&Key<f64>> {
     doc_view::key_near(keys, at)
 }
 
+/// The name of the gesture that shapes one key's ease: the clip's, the
+/// row's and the key's own.
+pub(super) fn ease_gesture(item: ItemId, field: ClipField, param: &str, at: Tick) -> String {
+    format!("ease:{item}:{field:?}:{param}:{at:?}")
+}
+
+/// The values at the bottom and the top of the curve view for a row's
+/// keys, in a knob from `minimum` to `maximum`: every key and every ease
+/// handle with a little air, and never less than a tenth of the knob, so
+/// keys all at one value have room to be dragged apart. The knob's whole
+/// range made a zoom from 100% to 120% a line three pixels high, whose
+/// handles leapt by whole eases at a touch.
+pub(super) fn graph_span(keys: &[(Tick, f64, Ease)], minimum: f64, maximum: f64) -> (f64, f64) {
+    let range = (maximum - minimum).max(0.0);
+    let mut low = f64::INFINITY;
+    let mut high = f64::NEG_INFINITY;
+    let mut hold = |value: f64| {
+        low = low.min(value);
+        high = high.max(value);
+    };
+    for (index, (_, value, ease)) in keys.iter().enumerate() {
+        hold(*value);
+        if let Some((_, before, _)) = index.checked_sub(1).and_then(|before| keys.get(before)) {
+            let [_, y1, _, y2] = doc_view::ease_parts(ease);
+            hold(before + y1 * (value - before));
+            hold(before + y2 * (value - before));
+        }
+    }
+    if low > high {
+        return (minimum, maximum);
+    }
+    let span = (high - low).max(range * 0.1);
+    let middle = (low + high) / 2.0;
+    let half = span * 0.65;
+    // Past the knob's own ends only as far as a handle already is.
+    (
+        (middle - half).max(minimum.min(low)),
+        (middle + half).min(maximum.max(high)),
+    )
+}
+
 impl Studio {
     // ── keyframes ──
 
@@ -176,8 +217,17 @@ impl Studio {
         // (the ease's control points are exactly the curve's, in time and
         // value), a hold after the last.
         let marks_and_curve = |keys: &[(Tick, f64, Ease)],
-                               to_fraction: &dyn Fn(f64) -> f64|
-         -> (ModelRc<KeyMarkData>, String, i32) {
+                               minimum: f64,
+                               maximum: f64|
+         -> (ModelRc<KeyMarkData>, String, i32, (f32, f32)) {
+            let (low, high) = graph_span(keys, minimum, maximum);
+            let to_fraction = |value: f64| {
+                if high > low {
+                    (value - low) / (high - low)
+                } else {
+                    0.5
+                }
+            };
             let marks: Vec<KeyMarkData> = keys
                 .iter()
                 .enumerate()
@@ -228,7 +278,12 @@ impl Studio {
                     index > 0 && (*key_at >= at || doc_view::near(*key_at, at))
                 })
                 .map_or(-1, |index| index as i32);
-            (ModelRc::new(VecModel::from(marks)), curve, ease_index)
+            (
+                ModelRc::new(VecModel::from(marks)),
+                curve,
+                ease_index,
+                (low as f32, high as f32),
+            )
         };
         let run_of = |keys: &[Key<f64>], to_knob: &dyn Fn(f64) -> f64| -> Vec<(Tick, f64, Ease)> {
             keys.iter()
@@ -240,6 +295,7 @@ impl Studio {
         // Height rows would key something nothing draws, so they are left
         // out unless keys already sit on them to be taken off.
         let pulled = matches!(self.kind(clip), Kind::Video | Kind::Image | Kind::Shape);
+        let reach = doc_view::reach(clip);
         let mut rows = Vec::new();
         for property in doc_view::KEY_PROPERTIES {
             let held = doc_view::animated(clip, property);
@@ -263,8 +319,8 @@ impl Studio {
                     ),
                     KeyProperty::OffsetX => (
                         t("common.positionX"),
-                        -1.0,
-                        1.0,
+                        -reach,
+                        reach,
                         0.005,
                         0.0,
                         ParamFormat::Centred,
@@ -273,8 +329,8 @@ impl Studio {
                     ),
                     KeyProperty::OffsetY => (
                         t("common.positionY"),
-                        -1.0,
-                        1.0,
+                        -reach,
+                        reach,
                         0.005,
                         0.0,
                         ParamFormat::Centred,
@@ -337,8 +393,7 @@ impl Studio {
                 };
             let to_knob = |value: f64| knob_value(property, value);
             let keys = run_of(&held.keys, &to_knob);
-            let (marks, curve, ease_index) =
-                marks_and_curve(&keys, &|value| (value - minimum) / (maximum - minimum));
+            let (marks, curve, ease_index, (low, high)) = marks_and_curve(&keys, minimum, maximum);
             let (prev, next) = doc_view::keys_around(&held.keys, at);
             rows.push(KeyRowData {
                 field: key_field_of(property),
@@ -360,6 +415,8 @@ impl Studio {
                 fmt,
                 unit: unit.into(),
                 unit_scale,
+                low,
+                high,
                 curve: curve.into(),
                 ease_index,
             });
@@ -382,9 +439,8 @@ impl Studio {
                     continue;
                 }
                 let keys = run_of(&held.keys, &|value| value);
-                let span = knob.maximum - knob.minimum;
-                let (marks, curve, ease_index) =
-                    marks_and_curve(&keys, &|value| (value - knob.minimum) / span);
+                let (marks, curve, ease_index, (low, high)) =
+                    marks_and_curve(&keys, knob.minimum, knob.maximum);
                 let (prev, next) = doc_view::keys_around(&held.keys, at);
                 rows.push(KeyRowData {
                     field,
@@ -406,6 +462,8 @@ impl Studio {
                     fmt: knob.fmt,
                     unit: knob.unit.into(),
                     unit_scale: knob.unit_scale,
+                    low,
+                    high,
                     curve: curve.into(),
                     ease_index,
                 });
@@ -419,13 +477,8 @@ impl Studio {
                 }
                 let keys = run_of(doc_view::param_keys(link, &row.key), &|value| value);
                 let (minimum, maximum) = (f64::from(row.min), f64::from(row.max));
-                let (marks, curve, ease_index) = marks_and_curve(&keys, &|value| {
-                    if maximum > minimum {
-                        (value - minimum) / (maximum - minimum)
-                    } else {
-                        0.5
-                    }
-                });
+                let (marks, curve, ease_index, (low, high)) =
+                    marks_and_curve(&keys, minimum, maximum);
                 rows.push(KeyRowData {
                     field: ClipField::Scale,
                     param: row.key.clone(),
@@ -446,6 +499,8 @@ impl Studio {
                     fmt: row.fmt,
                     unit: row.unit.clone(),
                     unit_scale: 1.0,
+                    low,
+                    high,
                     curve: curve.into(),
                     ease_index,
                 });
@@ -458,13 +513,8 @@ impl Studio {
                     let [_, _, master] = grading::wheel_keys(&wheel.key);
                     let keys = run_of(doc_view::param_keys(link, &master), &|value| value);
                     let (minimum, maximum) = (f64::from(wheel.min), f64::from(wheel.max));
-                    let (marks, curve, ease_index) = marks_and_curve(&keys, &|value| {
-                        if maximum > minimum {
-                            (value - minimum) / (maximum - minimum)
-                        } else {
-                            0.5
-                        }
-                    });
+                    let (marks, curve, ease_index, (low, high)) =
+                        marks_and_curve(&keys, minimum, maximum);
                     rows.push(KeyRowData {
                         field: ClipField::Scale,
                         param: master.as_str().into(),
@@ -485,6 +535,8 @@ impl Studio {
                         fmt: format_of(""),
                         unit: SharedString::default(),
                         unit_scale: 1.0,
+                        low,
+                        high,
                         curve: curve.into(),
                         ease_index,
                     });
@@ -558,7 +610,7 @@ impl Studio {
             };
             let value = match value {
                 Some(value) => {
-                    let (minimum, maximum) = knob_range(property);
+                    let (minimum, maximum) = knob_range(clip, property);
                     model_value(property, value(minimum, maximum))
                 }
                 None => key.value,
@@ -616,11 +668,14 @@ impl Studio {
         commands
     }
 
-    /// Moves the key at `from` to `to` and gives it `fraction` of its
-    /// row's range, keeping its ease: a drag of a handle in the curve view.
-    pub fn drag_key(&mut self, field: ClipField, param: &str, from: f32, to: f32, fraction: f32) {
-        let fraction = f64::from(fraction).clamp(0.0, 1.0);
-        let value = move |minimum: f64, maximum: f64| minimum + fraction * (maximum - minimum);
+    /// Moves the key at `from` to `to` and gives it `value`, in its knob's
+    /// own units, keeping its ease: a drag of a handle in the curve view.
+    pub fn drag_key(&mut self, field: ClipField, param: &str, from: f32, to: f32, value: f32) {
+        let dragged = f64::from(value);
+        if !dragged.is_finite() {
+            return;
+        }
+        let value = move |minimum: f64, maximum: f64| dragged.max(minimum).min(maximum);
         let commands = self.rekey(field, param, from, to.clamp(0.0, 1.0), Some(&value), None);
         if !commands.is_empty() {
             self.apply(Command::Batch { commands });
@@ -770,6 +825,10 @@ impl Studio {
         };
         let ease = doc_view::ease_of(ease.map(f64::from));
         let at = doc_view::at_share(clip, f64::from(at));
+        // Named for the key as well as the ease: a move of a gesture takes
+        // the place of the one before it, so two keys eased one after the
+        // other under one name left only the second eased.
+        let gesture = ease_gesture(item, field, param, at);
         if let Some(number) = masks::mask_number_of(field).filter(|_| !param.is_empty()) {
             let Some(mask) = doc_view::masks(&clip.masks)
                 .into_iter()
@@ -791,7 +850,7 @@ impl Studio {
                 value: key.value,
                 ease,
             };
-            self.apply_within("ease", command);
+            self.apply_knob(gesture, command);
             return;
         }
         let command = if param.is_empty() {
@@ -835,7 +894,7 @@ impl Studio {
                 Command::Batch { commands }
             }
         };
-        self.apply_within("ease", command);
+        self.apply_knob(gesture, command);
     }
 
     /// Moves the playhead to the nearest key behind (-1) or ahead (+1) on
@@ -1242,6 +1301,7 @@ impl Studio {
                 .map(|cut| doc_view::len_secs(cut.len) as f32)
                 .unwrap_or(0.5),
             scale: shown(clip, KeyProperty::Scale, at) as f32,
+            reach: doc_view::reach(clip) as f32,
             offset_x: shown(clip, KeyProperty::OffsetX, at) as f32,
             offset_y: shown(clip, KeyProperty::OffsetY, at) as f32,
             rotation: shown(clip, KeyProperty::Rotation, at) as f32,
@@ -1990,6 +2050,12 @@ impl Studio {
             same_relink,
             |data| app.set_relink(data),
         );
+        set_changed(
+            app.get_update(),
+            self.update.data(self),
+            same_update,
+            |data| app.set_update(data),
+        );
         app.set_confirm(self.confirm_data());
 
         // The speech sheets, and the lists they choose from.
@@ -2021,8 +2087,7 @@ impl Studio {
                     doc.items
                         .get(crate::doc_view::parse::<concat_doc::model::ItemId>(&id)?)
                 })
-                .and_then(|item| doc.lanes.get(item.lane))
-                .is_some_and(|lane| lane.captions.is_some());
+                .is_some_and(|item| doc.is_caption(item));
             if list.get_on_caption() != on_caption {
                 list.set_on_caption(on_caption);
             }

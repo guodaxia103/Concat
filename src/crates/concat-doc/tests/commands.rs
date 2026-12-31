@@ -6,8 +6,9 @@
 //! it exactly.
 
 use concat_doc::commands::{
-    Applied, ClipMove, Command, CommandError, Cue, Edge, Framing, ItemPatch, KeyProperty, LaneFlag,
-    MaskNumber, Piece, RunStyle, placeholder, run, speed_from_decimal, speed_graph,
+    Applied, CaptionEdit, ClipMove, Command, CommandError, Cue, Edge, Framing, ItemPatch,
+    KeyProperty, LaneFlag, MaskNumber, Piece, RunStyle, placeholder, run, speed_from_decimal,
+    speed_graph,
 };
 use concat_doc::model::{
     Background, BeatMarks, CaptionLook, Color, ColorRange, Content, Cover, Crop, Cutout,
@@ -948,6 +949,107 @@ fn a_restyle_moves_no_caption_and_a_look_is_told_by_the_look_alone() {
         -0.2,
         "a new place for the lane is every caption's"
     );
+}
+
+/// A title a person adds is theirs wherever it lies: on a caption lane a
+/// restyle of the captions passes it by, and the caption edits do not take
+/// it for one.
+/// https://github.com/jub0t/Concat/issues/1202
+#[test]
+fn a_title_of_its_own_on_a_caption_lane_is_no_caption() {
+    let mut h = project();
+    let lane: LaneId = created(&exec(
+        &mut h,
+        Command::PlaceCaptions {
+            cues: vec![Cue {
+                start: secs(0.0),
+                len: len(1.0),
+                words: "said".into(),
+                times: Vec::new(),
+                heard: None,
+            }],
+            look: CaptionLook {
+                offset_y: 0.35,
+                ..CaptionLook::default()
+            },
+            lane: None,
+        },
+    ));
+    let caption = m(&h).items.index().on_lane(lane).next().unwrap().0;
+    let mine = Title {
+        content: "said by hand".into(),
+        font_size: 0.12,
+        color: Color::rgb(0, 0, 255),
+        ..Title::default()
+    };
+    let title: ItemId = created(&exec(
+        &mut h,
+        Command::AddTextClip {
+            start: secs(3.0),
+            len: Some(len(1.0)),
+            lane: Some(lane),
+            above: false,
+            offset_y: Some(-0.3),
+            title: Some(mine.clone()),
+        },
+    ));
+    assert!(m(&h).is_caption(&item(&h, caption)));
+    assert!(!m(&h).is_caption(&item(&h, title)));
+
+    let mut look = CaptionLook::default();
+    look.title.color = Color::rgb(255, 0, 0);
+    look.offset_y = 0.1;
+    exec(
+        &mut h,
+        Command::SetCaptionLook {
+            lane,
+            look: Some(look),
+        },
+    );
+    let Content::Title(held) = &item(&h, title).content else {
+        panic!()
+    };
+    assert_eq!(*held, mine, "the title keeps its look");
+    assert_eq!(
+        item(&h, title).picture.offset_y.value,
+        -0.3,
+        "and its place"
+    );
+    let Content::Title(held) = &item(&h, caption).content else {
+        panic!()
+    };
+    assert_eq!(held.color, Color::rgb(255, 0, 0));
+
+    let replaced = exec(
+        &mut h,
+        Command::EditCaptions {
+            edits: vec![CaptionEdit::Replace {
+                find: "said".into(),
+                with: "told".into(),
+                match_case: false,
+                whole_word: false,
+                lane: None,
+            }],
+        },
+    );
+    assert_eq!(replaced.count, Some(1), "only the caption's word");
+    let Content::Title(held) = &item(&h, title).content else {
+        panic!()
+    };
+    assert_eq!(held.content, "said by hand");
+
+    // A copy of a caption is made one again, and a file keeps which is which.
+    exec(
+        &mut h,
+        Command::UpdateClip {
+            item: title,
+            patch: ItemPatch {
+                own_title: Some(false),
+                ..ItemPatch::default()
+            },
+        },
+    );
+    assert!(m(&h).is_caption(&item(&h, title)));
 }
 
 // ----- Moving and cutting -----
@@ -2300,7 +2402,7 @@ fn transform_holds_its_numbers() {
         Command::SetClipTransform {
             item: one,
             offset_x: Some(5.0),
-            offset_y: None,
+            offset_y: Some(-1000.0),
             rotation: Some(270.0),
             scale: Some(20.0),
             stretch_x: None,
@@ -2308,7 +2410,8 @@ fn transform_holds_its_numbers() {
         },
     );
     let p = item(&h, one).picture;
-    assert_eq!(p.offset_x.value, 3.0);
+    assert_eq!(p.offset_x.value, 5.0, "a large picture goes a long way");
+    assert_eq!(p.offset_y.value, -100.0);
     assert_eq!(p.rotation.value, -90.0);
     assert_eq!(p.scale.value, 8.0);
     assert_eq!(p.stretch_y.value, 0.1);

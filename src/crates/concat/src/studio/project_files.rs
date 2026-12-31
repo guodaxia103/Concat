@@ -92,6 +92,38 @@ impl Studio {
         choose_template_slots(info, location, name, 0, Vec::new());
     }
 
+    /// Asks before deleting a saved template: it holds its own copies of
+    /// the music and pictures it was saved with, and is gone for good.
+    pub fn ask_delete_template(&mut self, path: &str) {
+        let Some(info) = self.saved_templates.iter().find(|held| held.path == path) else {
+            return;
+        };
+        self.confirm = Some(Confirm::DeleteTemplate {
+            path: info.path.clone(),
+            name: info.name.clone(),
+        });
+    }
+
+    /// Deletes a saved template, and reads the shelf again whether or not
+    /// it went: a folder already taken away by hand leaves the shelf too.
+    pub(super) fn delete_template(&mut self, path: &str) {
+        let config = self.host.dirs.config.clone();
+        let path = path.to_owned();
+        spawn_long(
+            move || {
+                let deleted = templates::delete(&config, &path);
+                (deleted, templates::list(&config))
+            },
+            |studio, _, _, (deleted, left)| {
+                studio.saved_templates = left;
+                if let Err(error) = deleted {
+                    log::warn!("templates: a template was not deleted: {error}");
+                    studio.notify(&error, true);
+                }
+            },
+        );
+    }
+
     /// [`Studio::open_project`], which says how it went.
     fn open_project_timed(&mut self, info: ProjectInfo) -> Result<(), String> {
         log::debug!("project: opening {}", info.path);
@@ -618,6 +650,11 @@ impl Studio {
                 pane.update(msg, self);
                 self.account = pane;
             }
+            crate::panes::Msg::Update(msg) => {
+                let mut pane = std::mem::take(&mut self.update);
+                pane.update(msg, self);
+                self.update = pane;
+            }
             crate::panes::Msg::Relink(msg) => {
                 let mut pane = std::mem::take(&mut self.relink);
                 pane.update(msg, self);
@@ -644,6 +681,11 @@ impl Studio {
                 let mut pane = std::mem::take(&mut self.media);
                 pane.update(msg, self);
                 self.media = pane;
+                // An edit the bin made gave its new files their rows on the
+                // stand-in it left behind. Given again here, or a card just
+                // imported is published without one, and the lanes refuse a
+                // drag of it until something else publishes the bin.
+                self.assign_media_rows();
             }
             crate::panes::Msg::Monitor(msg) => {
                 let mut pane = std::mem::take(&mut self.monitor);

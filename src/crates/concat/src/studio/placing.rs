@@ -10,13 +10,14 @@ use super::*;
 /// first because its controls supply the reference values for this edit.
 pub(super) fn caption_targets(doc: &Doc, selected: &str, all: bool) -> Option<Vec<String>> {
     let clip = doc_view::item_by(doc, selected)?;
-    doc_view::title(clip)?;
-    doc_view::lane(doc, clip.lane)?.captions.as_ref()?;
+    if !doc.is_caption(clip) {
+        return None;
+    }
     let mut ids = vec![selected.to_owned()];
     if all {
         ids.extend(
             doc_view::on_lane(doc, clip.lane)
-                .filter(|(_, other)| doc_view::title(other).is_some())
+                .filter(|(_, other)| doc.is_caption(other))
                 .map(|(id, _)| id.to_string())
                 .filter(|id| id != selected),
         );
@@ -506,7 +507,7 @@ impl Studio {
     }
 
     /// The titles a change to a title's look writes to: [`Self::edit_targets`],
-    /// except that by default a caption selected alone stands for every title on its
+    /// except that in linked editing a caption selected alone stands for every title on its
     /// caption lane - a caption lane has one look, so restyling a caption
     /// restyles them all, as one undo step. Its words, effects, masks and
     /// keys stay its own; only the look is shared.
@@ -521,7 +522,7 @@ impl Studio {
         if self.lane_locked(clip.lane) {
             return ids;
         }
-        caption_targets(self.doc(), only, !self.look_panel.single_caption).unwrap_or(ids)
+        caption_targets(self.doc(), only, self.look_panel.all_captions).unwrap_or(ids)
     }
 
     /// The clips a batch's level writes to: two or more selected that all

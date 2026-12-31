@@ -29,8 +29,8 @@ const MARKER_TOP: f64 = 0.55;
 /// What the panel remembers that the document does not.
 #[derive(Default)]
 pub struct LookPanel {
-    /// Default to the lane-wide caption style. This choice only affects future edits.
-    pub(super) single_caption: bool,
+    /// Link future edits only when requested. A caption starts independent.
+    pub(super) all_captions: bool,
     query: String,
     /// Which part of a style is taken: 0 is all of it, then `Part::ALL`.
     part: usize,
@@ -109,7 +109,7 @@ impl Studio {
         self.flush_commit();
         self.last_commit = None;
         self.look_panel.recolour = None;
-        self.look_panel.single_caption = !all;
+        self.look_panel.all_captions = all;
     }
 
     /// The panel's search over the styles.
@@ -333,10 +333,9 @@ impl Studio {
         let caption_lane = self
             .sole_selection()
             .and_then(|id| self.clip(&id))
-            .and_then(|clip| doc_view::lane(self.doc(), clip.lane))
-            .is_some_and(|lane| lane.captions.is_some());
+            .is_some_and(|clip| self.doc().is_caption(clip));
         look.set_caption_lane(caption_lane);
-        look.set_all_captions(!self.look_panel.single_caption);
+        look.set_all_captions(self.look_panel.all_captions);
         let finish = title.finish.as_deref().cloned().unwrap_or_default();
         look.set_fill(fill_of(title));
         sync(

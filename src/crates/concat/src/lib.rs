@@ -102,6 +102,7 @@ use panes::sounds::SoundsMsg;
 use panes::speech::SpeechMsg;
 use panes::start::StartMsg;
 use panes::timeline::TimelineMsg;
+use panes::update::UpdateMsg;
 use panes::voiceover::VoiceoverMsg;
 use studio::{ASPECTS, Models, OUTPUTS, RATES, SIZES, Studio};
 use ui::*;
@@ -674,6 +675,10 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
             .studio
             .borrow_mut()
             .handle(Msg::Account(AccountMsg::Recall));
+        shell
+            .studio
+            .borrow_mut()
+            .handle(Msg::Update(UpdateMsg::Launched));
     }
 
     // Handed over once, here, and never replaced: a fresh model is a reset,
@@ -686,6 +691,8 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         editor.set_clips(ModelRc::from(models.clips.clone()));
         editor.set_stage_items(ModelRc::from(models.stage.clone()));
         editor.set_stage_guides(ModelRc::from(models.guides.clone()));
+        app.global::<StageTyping>()
+            .set_spans(ModelRc::from(models.typing_spans.clone()));
         editor.set_media(ModelRc::from(models.media.clone()));
         editor.set_media_way(ModelRc::from(models.media_way.clone()));
         editor.set_video_effects(ModelRc::from(models.video_effects.clone()));
@@ -966,7 +973,11 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
                         handle();
                     }
                     let handled = began.elapsed();
-                    shell.studio.borrow_mut().refresh_art();
+                    {
+                        let mut state = shell.studio.borrow_mut();
+                        state.settle_typing();
+                        state.refresh_art();
+                    }
                     let refreshed = began.elapsed();
                     shell.studio.borrow().$publish(&app, &shell.models);
                     let total = began.elapsed();
@@ -1315,6 +1326,9 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     }));
     editor.on_library_use_template(on_window!(|state, path: SharedString| {
         state.use_template(path.as_str());
+    }));
+    editor.on_library_delete_template(on_window!(|state, path: SharedString| {
+        state.ask_delete_template(path.as_str());
     }));
     // Nothing borrowed: the dialog is asked on a turn of its own, and the
     // files it answers with are imported there; see `host::after_dialog`.
@@ -1789,6 +1803,8 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         state.clip_set_words(text.as_str(), caret);
     }));
     editor.on_clip_select_words(on_lanes!(|state, anchor: i32, cursor: i32| {
+        // The inspector's box has the words now, not the picture.
+        state.end_typing();
         state.select_words(anchor, cursor);
     }));
     editor.on_clip_reset_words(on_lanes!(|state| {
@@ -1915,6 +1931,9 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     {
         use crate::panes::captions::CaptionsMsg as M;
         let list = app.global::<crate::ui::CaptionList>();
+        list.on_style_all(on_window!(|state| {
+            state.style_all_captions();
+        }));
         list.on_row_clicked(on_window!(
             |state, index: i32, range: bool, toggle: bool| {
                 if let Ok(index) = usize::try_from(index) {
@@ -2250,6 +2269,35 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     }));
     editor.on_stage_released(on_window!(|state| {
         state.stage_released();
+        // A grip pulled while a title is typed in: the keys go back to it.
+        state.push_typing();
+    }));
+
+    // ── typing on the picture ──
+    let on_picture = app.global::<StageTyping>();
+    on_picture.on_typed(on_lanes!(|state,
+                                   text: SharedString,
+                                   anchor: i32,
+                                   cursor: i32| {
+        state.typed(text.as_str(), anchor, cursor);
+    }));
+    on_picture.on_moved(on_lanes!(|state, anchor: i32, cursor: i32| {
+        state.typing_moved(anchor, cursor);
+    }));
+    on_picture.on_composed(on_lanes!(|state, text: SharedString| {
+        state.typing_composed(text.as_str());
+    }));
+    on_picture.on_line(on_lanes!(|state, by: i32, extend: bool| {
+        state.typing_line(by, extend);
+    }));
+    on_picture.on_line_end(on_lanes!(|state, end: bool, extend: bool| {
+        state.typing_line_end(end, extend);
+    }));
+    on_picture.on_rested(on_window!(|state, token: i32| {
+        state.typing_rested(token);
+    }));
+    on_picture.on_done(on_window!(|state| {
+        state.end_typing();
     }));
 
     // ── the cutout ──
@@ -2593,6 +2641,17 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         state.confirm = None;
     }));
 
+    // ── a newer release ──
+    app.on_update_later(on_window!(|state| {
+        state.handle(Msg::Update(UpdateMsg::Later));
+    }));
+    app.on_update_notes(on_window!(|state| {
+        state.handle(Msg::Update(UpdateMsg::Notes));
+    }));
+    app.on_update_install(on_window!(|state| {
+        state.handle(Msg::Update(UpdateMsg::Install));
+    }));
+
     // ── the account ──
     app.on_account_sign_in(on_window!(|state| {
         state.handle(Msg::Account(AccountMsg::SignIn));
@@ -2838,6 +2897,9 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     }));
     app.on_settings_library_changed(on_window!(|state, on: bool| {
         state.handle(Msg::Settings(SettingsMsg::LibraryChanged(on)));
+    }));
+    app.on_settings_update_check_changed(on_window!(|state, on: bool| {
+        state.handle(Msg::Settings(SettingsMsg::UpdateCheckChanged(on)));
     }));
     app.on_settings_remember_layout_changed(on_window!(|state, on: bool| {
         state.handle(Msg::Settings(SettingsMsg::RememberLayoutChanged(on)));

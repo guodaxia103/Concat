@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
 
+import { IconButton } from "../primitives/panel.slint";
 import { PanelFlickable } from "../primitives/scrollbar.slint";
 import { I18n } from "../i18n.slint";
 import { KpSource, KpShelf, KpStar, TemplateActions, TemplateSearch } from "kaipai.slint";
@@ -1752,6 +1753,7 @@ export component MediaPane inherits Rectangle {
     callback save-template();
     /// Create a new project from one of the saved templates.
     callback use-template(path: string);
+    callback delete-template(path: string);
     /// Adjustments page: bring in `.cube` tables as looks of the user's own.
     callback import-lut();
     /// Adjustments page: lay an adjustment layer at the playhead, called
@@ -2916,7 +2918,7 @@ export component MediaPane inherits Rectangle {
 
                         HorizontalLayout {
                             padding-left: 12px;
-                            padding-right: 12px;
+                            padding-right: 18px + remove.width;
                             spacing: 10px;
 
                             Rectangle { width: 16px; }
@@ -2956,6 +2958,14 @@ export component MediaPane inherits Rectangle {
                             clicked => { root.use-template(template.path); }
                         }
                         KpStar { code: "concat:" + template.path; x: 6px; y: 16px; width: 28px; height: 28px; }
+                        remove := IconButton {
+                            x: parent.width - self.width - 8px;
+                            y: (parent.height - self.height) / 2;
+                            glyph: Glyph.trash;
+                            label: I18n.t("common.delete");
+                            danger: true;
+                            clicked => { root.delete-template(template.path); }
+                        }
                     }
                 }
 

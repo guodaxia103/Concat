@@ -98,6 +98,7 @@ mod text;
 mod text_shelf;
 mod toast;
 pub use toast::ToastState;
+mod typing;
 mod vision;
 mod voice;
 use slint::{Model, ModelRc, SharedString, VecModel};
@@ -631,6 +632,9 @@ pub enum Gesture {
         frame: MaskFrame,
         from: (f64, f64),
     },
+    /// A press held on the title being typed in: its selection reaches the
+    /// pointer; see typing.rs.
+    StageWords,
     /// A brush on the stage: the stroke so far, in source fractions for
     /// the command it becomes and in stage fractions for the line drawn
     /// under the pointer meanwhile.
@@ -792,6 +796,7 @@ pub struct Models {
     pub clips: Rc<VecModel<ClipData>>,
     pub stage: Rc<VecModel<StageItemData>>,
     pub guides: Rc<VecModel<StageGuideData>>,
+    pub typing_spans: Rc<VecModel<StageSpanData>>,
     pub media: Rc<VecModel<MediaItemData>>,
     pub media_way: Rc<VecModel<crate::ui::MediaCrumb>>,
     pub templates: Rc<VecModel<TemplateCardData>>,
@@ -922,6 +927,7 @@ impl Models {
             clips: Rc::new(VecModel::default()),
             stage: Rc::new(VecModel::default()),
             guides: Rc::new(VecModel::default()),
+            typing_spans: Rc::new(VecModel::default()),
             media: Rc::new(VecModel::default()),
             media_way: Rc::new(VecModel::default()),
             templates: Rc::new(VecModel::default()),
@@ -1079,6 +1085,7 @@ same_with_models! {
     same_export: crate::ui::ExportData => resolutions, rates, rate_details;
     same_settings: crate::ui::SettingsData => shortcuts;
     same_relink: crate::ui::RelinkData => items;
+    same_update: crate::ui::UpdateSheetData => news;
     same_start: crate::ui::StartData => rate_options;
     same_captions: crate::ui::CaptionsSheetData => sources;
 }
@@ -1263,8 +1270,10 @@ pub struct Studio {
     /// something is applied from the library; see `Editor.inspector-jump-token`.
     pub inspector_jump: (i32, &'static str, &'static str),
     /// Bumped when a title is double-clicked on the stage: the inspector
-    /// opens its words for typing. See `Editor.words-edit-token`.
+    /// turns to its words. See `Editor.words-edit-token`.
     pub words_edit: i32,
+    /// The title being typed in on the picture, while one is.
+    pub typing: typing::TypingState,
     /// The picture being cropped on the monitor, while one is: its grips
     /// trim, a drag inside slides it under its frame, and the whole of
     /// its source is outlined around it. It holds only while that clip is
@@ -1399,6 +1408,8 @@ pub struct Studio {
     pub voiceover: crate::panes::voiceover::VoiceoverPane,
     /// Who is signed in to the Hub, and the sheet that signs someone in.
     pub account: crate::panes::account::AccountPane,
+    /// The newer release on offer, if one is.
+    pub update: crate::panes::update::UpdatePane,
     /// Every speaker the voice engine offers, in its own order.
     /// The looks the Text page offers; see `presets`.
     pub text_presets: Vec<TextPreset>,
@@ -2016,10 +2027,13 @@ fn model_value(property: KeyProperty, knob: f64) -> f64 {
 
 /// The range a keyable knob runs over, in the knob's units: what the
 /// curve view's height spans. The same numbers as the inspector's rows.
-fn knob_range(property: KeyProperty) -> (f64, f64) {
+fn knob_range(clip: &Item, property: KeyProperty) -> (f64, f64) {
     match property {
         KeyProperty::Scale => (0.05, 8.0),
-        KeyProperty::OffsetX | KeyProperty::OffsetY => (-1.0, 1.0),
+        KeyProperty::OffsetX | KeyProperty::OffsetY => {
+            let reach = doc_view::reach(clip);
+            (-reach, reach)
+        }
         KeyProperty::Rotation => (-180.0, 180.0),
         KeyProperty::StretchX | KeyProperty::StretchY => (0.1, 4.0),
         KeyProperty::Opacity => (0.0, 1.0),
@@ -3076,6 +3090,9 @@ pub enum Confirm {
     StopServerJobs { jobs: usize },
     /// Signing out of the Hub.
     SignOut,
+    /// Deleting the saved template in the folder `path`, called `name`,
+    /// with the files it was saved with.
+    DeleteTemplate { path: String, name: String },
 }
 
 /// One clip on the clipboard: the clip as it was when copied, the place
@@ -3270,6 +3287,7 @@ impl Studio {
             stage_guides: Vec::new(),
             inspector_jump: (0, "", ""),
             words_edit: 0,
+            typing: typing::TypingState::default(),
             crop_mode: None,
             crop_shape: 0,
             media_jump: 0,
@@ -3308,6 +3326,7 @@ impl Studio {
             meters: crate::meters::MeterFeed::default(),
             voiceover: crate::panes::voiceover::VoiceoverPane::default(),
             account: crate::panes::account::AccountPane::default(),
+            update: crate::panes::update::UpdatePane::default(),
             text_presets,
             text_shelf: text_shelf::TextShelf::default(),
             listed: listed::Listed::default(),
@@ -4189,6 +4208,72 @@ mod tests {
         );
     }
 
+    /// A picture can always be moved right out of the frame: one frame at
+    /// its own size, further the larger it is drawn, by its keys as by its
+    /// value.
+    #[test]
+    fn a_larger_picture_is_moved_further() {
+        let (_, _, mut clip) = placed(MediaKind::Video);
+        assert_eq!(doc_view::reach(&clip), 1.0);
+        clip.picture.scale.value = 0.2;
+        assert_eq!(doc_view::reach(&clip), 1.0, "never less than a frame");
+        clip.picture.scale.value = 5.0;
+        assert_eq!(doc_view::reach(&clip), 3.0);
+        assert_eq!(knob_range(&clip, KeyProperty::OffsetX), (-3.0, 3.0));
+        clip.picture.scale.value = 1.0;
+        for (at, value) in [(0.0, 1.0), (5.0, 7.0), (10.0, 2.0)] {
+            doc_view::set_key(&mut clip.picture.scale.keys, tick(at), value, Ease::LINEAR);
+        }
+        assert_eq!(doc_view::reach(&clip), 4.0, "the largest its keys give it");
+    }
+
+    /// Each key's ease is shaped as a gesture of its own: under one name
+    /// for them all, easing a key put the last one eased back as it was.
+    #[test]
+    fn every_key_is_eased_on_its_own() {
+        use super::{ClipField, keyframes::ease_gesture};
+        let (_, id, _) = placed(MediaKind::Video);
+        let first = ease_gesture(id, ClipField::Scale, "", tick(1.0));
+        assert_eq!(first, ease_gesture(id, ClipField::Scale, "", tick(1.0)));
+        for other in [
+            ease_gesture(id, ClipField::Scale, "", tick(2.0)),
+            ease_gesture(id, ClipField::Rotation, "", tick(1.0)),
+            ease_gesture(id, ClipField::Scale, "tint", tick(1.0)),
+        ] {
+            assert_ne!(first, other);
+        }
+    }
+
+    /// The curve view shows the keys' own span with air around it, not the
+    /// knob's whole range; keys at one value have room about them, and an
+    /// ease that overshoots keeps its handle in sight.
+    #[test]
+    fn the_curve_view_fits_its_keys() {
+        use super::keyframes::graph_span;
+        let keys = |values: &[f64], ease: Ease| -> Vec<_> {
+            values
+                .iter()
+                .enumerate()
+                .map(|(index, value)| (tick(index as f64), *value, ease.clone()))
+                .collect()
+        };
+        let (low, high) = graph_span(&keys(&[1.0, 2.0], Ease::LINEAR), 0.0, 8.0);
+        assert!((low - 0.85).abs() < 1e-9 && (high - 2.15).abs() < 1e-9);
+        let (low, high) = graph_span(&keys(&[1.0, 1.0], Ease::LINEAR), 0.0, 8.0);
+        assert!(low < 0.6 && high > 1.4, "{low} {high}");
+        let (low, high) = graph_span(&keys(&[0.0, 1.0], Ease::LINEAR), 0.0, 1.0);
+        assert_eq!((low, high), (0.0, 1.0), "no further than the knob");
+        let over = Ease::Bezier {
+            x1: 0.3,
+            y1: 0.0,
+            x2: 0.6,
+            y2: 1.5,
+        };
+        let (_, high) = graph_span(&keys(&[0.0, 1.0], over), 0.0, 1.0);
+        assert_eq!(high, 1.5);
+        assert_eq!(graph_span(&[], -1.0, 1.0), (-1.0, 1.0));
+    }
+
     /// Width and height key the way scale does: a knob on an unkeyed pull
     /// sets its value, and once it carries keys the knob writes a key
     /// that the commit carries, while the other axis is left as it was.
@@ -4229,11 +4314,11 @@ mod tests {
                 Studio::key_property_of(key_field_of(property)),
                 Some(property)
             );
-            let (low, high) = knob_range(property);
+            let (low, high) = knob_range(&before, property);
             assert!(low < high, "{property:?}");
         }
         assert_eq!(
-            knob_range(KeyProperty::StretchY),
+            knob_range(&before, KeyProperty::StretchY),
             (0.1, 4.0),
             "the inspector's"
         );

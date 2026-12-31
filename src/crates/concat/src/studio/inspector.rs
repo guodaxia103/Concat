@@ -32,7 +32,7 @@ impl Studio {
                 | ClipField::MotionLoopAmount
         ) && let Some(only) = self.sole_selection()
             && let Some(ids) =
-                placing::caption_targets(self.doc(), &only, !self.look_panel.single_caption)
+                placing::caption_targets(self.doc(), &only, self.look_panel.all_captions)
             && let Some(selected) = self.clip(&only)
         {
             if self.lane_locked(selected.lane) {
@@ -137,7 +137,6 @@ impl Studio {
     }
 
     fn set_text_at(&mut self, field: ClipTextField, value: &str, caret: Option<usize>) {
-        // The words are the caption's own; its face is its lane's.
         let ids = if field == ClipTextField::Content {
             self.edit_targets()
         } else {
@@ -264,8 +263,14 @@ fn set_field(clip: &mut Item, kind: Kind, field: ClipField, value: f64, at: Tick
         ClipField::StretchY => {
             write_keyable(clip, KeyProperty::StretchY, value.clamp(0.1, 10.0), at)
         }
-        ClipField::OffsetX => write_keyable(clip, KeyProperty::OffsetX, value.clamp(-1.0, 1.0), at),
-        ClipField::OffsetY => write_keyable(clip, KeyProperty::OffsetY, value.clamp(-1.0, 1.0), at),
+        ClipField::OffsetX => {
+            let reach = doc_view::reach(clip);
+            write_keyable(clip, KeyProperty::OffsetX, value.clamp(-reach, reach), at)
+        }
+        ClipField::OffsetY => {
+            let reach = doc_view::reach(clip);
+            write_keyable(clip, KeyProperty::OffsetY, value.clamp(-reach, reach), at)
+        }
         ClipField::Rotation => {
             write_keyable(clip, KeyProperty::Rotation, value.clamp(-180.0, 180.0), at)
         }

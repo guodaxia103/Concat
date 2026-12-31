@@ -24,15 +24,9 @@
 //! by how much, for the compositor to draw it at one pixel to one rather
 //! than fit it into the frame.
 //!
-//! Where the block sits on that canvas is the alignment's to say. A centred
-//! title has its block centred, so the clip's position is the block's middle.
-//! A left-aligned one has its block's left edge on the canvas's centre, a
-//! right-aligned one its right edge: the position is the edge the words are
-//! aligned to, and typing more grows the block *away* from that edge rather
-//! than out from the middle - which is what left and right mean everywhere
-//! else, and what a title that keeps its left margin while its words change
-//! needs. [`Rendered`] reports where the block landed so a monitor can draw
-//! its outline there.
+//! The block is centred on that canvas, so the clip's position is the block's
+//! middle. Alignment says where each line sits inside the block, and never
+//! moves the block: a title set to the left stays where it was put.
 //!
 //! Sizes in the style are fractions of the frame's height, as the document
 //! stores them, so a title looks the same at 720p and 4K. Everything here
@@ -44,8 +38,12 @@ mod decoration_tests;
 #[cfg(test)]
 mod emoji_tests;
 pub mod finish;
+mod lettering;
+#[cfg(test)]
+mod lettering_tests;
 mod shape;
 pub use finish::Finish;
+pub use lettering::{Cell, LetterLine, Lettering, lettering, word_at};
 pub use shape::{
     Align as StrokeAlign, Dash, Figure, Gradient, Head, Shadow, ShapeStyle, render_shape,
     render_shape_frame,
@@ -240,12 +238,10 @@ pub struct Rendered {
     /// The painted block's height, on the same terms.
     pub block_height: u32,
     /// Where the block's centre is, as an offset from the canvas's centre in
-    /// pixels, x to the right. Zero for a centred title; half the block's
-    /// width for a left-aligned one, whose block starts at the centre; minus
-    /// that for a right-aligned one. An outline goes here, not on the clip.
+    /// pixels, x to the right. Always zero for now: the block is centred
+    /// whichever way its lines are aligned.
     pub block_dx: i32,
-    /// The vertical half of `block_dx`, y down. Always zero for now: the
-    /// block is centred vertically whatever the alignment.
+    /// The vertical half of `block_dx`, y down.
     pub block_dy: i32,
     /// Every word's box on the canvas, in reading order - a byproduct of
     /// layout this crate already does, kept for a caller that wants to
@@ -1064,6 +1060,12 @@ struct Line {
     ascent: f32,
     descent: f32,
     em: f32,
+    /// The bytes of the content the line stands for, the space a wrapped
+    /// line hangs past its end included.
+    span: Range<usize>,
+    /// Where each of its characters stands, when they were asked for; see
+    /// [`Setter::told`].
+    cells: Vec<Cell>,
 }
 
 /// A colour from `#rrggbb` or `#rrggbbaa`; anything else is `None`.
@@ -1134,7 +1136,18 @@ struct Setter<'a> {
     turns: usize,
     /// Per look, its own face's ascent and descent at the look's size.
     metrics: &'a [(f32, f32)],
+    /// Whether the lines are to say where each character stands, for a
+    /// caret, and need no outlines.
+    told: bool,
 }
+
+/// A glyph's cluster, as a byte into the paragraph, the span it advances
+/// over, and its look.
+type GlyphSpan = (usize, f32, f32, usize);
+
+/// What [`Setter::shape`] hands back: the line's width, its glyphs' spans,
+/// its outlines and its glyphs in colours of their own.
+type Shaped = (f32, Vec<GlyphSpan>, Vec<(usize, usize, Path)>, Vec<Mark>);
 
 /// One line of the content, ready to be set: its text, its directions,
 /// and the face and the look each byte is set in.
@@ -1155,15 +1168,32 @@ impl Setter<'_> {
     /// line is not set.
     fn wrap(&self, para: &Paragraph<'_>, max_w: f32) -> Vec<Line> {
         let text = para.text;
+        // The line set from `start` to `end`, standing for the text as far
+        // as `until`: the space it hangs is its own.
+        let line = |from: usize, start: usize, end: usize, until: usize| {
+            let mut line = self.set(para, start..end, !self.told);
+            line.span = from..until;
+            if self.told {
+                line.cells = self.cells(para, start, end, until);
+            }
+            line
+        };
         if text.trim().is_empty() {
-            return vec![self.set(para, 0..text.len(), true)];
+            return vec![line(0, 0, text.len(), text.len())];
         }
         let trimmed = |from: usize, to: usize| from + text[from..to].trim_end().len();
         let mut line_start = text.len() - text.trim_start().len();
         if max_w <= 0.0 && !text.contains(MANDATORY) {
-            return vec![self.set(para, line_start..trimmed(line_start, text.len()), true)];
+            return vec![line(
+                0,
+                line_start,
+                trimmed(line_start, text.len()),
+                text.len(),
+            )];
         }
-        let mut lines = Vec::new();
+        let mut lines: Vec<Line> = Vec::new();
+        // The first line stands for the space before it too.
+        let from = |lines: &[Line], start: usize| if lines.is_empty() { 0 } else { start };
         // Where the line being built may end: the last break that fitted.
         let mut fitted: Option<usize> = None;
         for (at, kind) in unicode_linebreak::linebreaks(text) {
@@ -1175,18 +1205,28 @@ impl Setter<'_> {
                 || fitted.is_none()
                 || self.set(para, line_start..end, false).width <= max_w;
             if !fits && let Some(last) = fitted {
-                lines.push(self.set(para, line_start..trimmed(line_start, last), true));
+                lines.push(line(
+                    from(&lines, line_start),
+                    line_start,
+                    trimmed(line_start, last),
+                    last,
+                ));
                 line_start = last;
             }
             fitted = Some(at);
             if kind == BreakOpportunity::Mandatory {
-                lines.push(self.set(para, line_start..trimmed(line_start, at), true));
+                lines.push(line(
+                    from(&lines, line_start),
+                    line_start,
+                    trimmed(line_start, at),
+                    at,
+                ));
                 line_start = at;
                 fitted = None;
             }
         }
         if lines.is_empty() {
-            lines.push(self.set(para, line_start..line_start, true));
+            lines.push(line(0, line_start, line_start, text.len()));
         }
         lines
     }
@@ -1240,10 +1280,53 @@ impl Setter<'_> {
                 ascent,
                 descent,
                 em,
+                span: 0..0,
+                cells: Vec::new(),
             };
         }
+        let (width, spans, paths, marks) = self.shape(para, range.clone(), outline);
+        let (words, stretches) = if outline {
+            let words = words(para.text, range)
+                .into_iter()
+                .filter_map(|word| {
+                    spans
+                        .iter()
+                        .filter(|(cluster, _, _, _)| word.contains(cluster))
+                        .fold(None, |span: Option<(f32, f32)>, &(_, left, right, _)| {
+                            Some(span.map_or((left, right), |(l, r)| (l.min(left), r.max(right))))
+                        })
+                })
+                .collect();
+            let mut stretches: Vec<(usize, f32, f32)> = Vec::new();
+            for &(_, left, right, look) in &spans {
+                match stretches.last_mut() {
+                    Some((held, _, end)) if *held == look => *end = end.max(right),
+                    _ => stretches.push((look, left, right)),
+                }
+            }
+            (words, stretches)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        Line {
+            paths,
+            marks,
+            width,
+            words,
+            stretches,
+            ascent,
+            descent,
+            em,
+            span: 0..0,
+            cells: Vec::new(),
+        }
+    }
+
+    /// The glyphs of [`Setter::set`]'s line: its width, its spans, and its
+    /// outlines and pictures when `outline`.
+    fn shape(&self, para: &Paragraph<'_>, range: Range<usize>, outline: bool) -> Shaped {
         let look_at = |at: usize| para.look_of.get(at).copied().unwrap_or(0);
-        let (levels, runs) = para.bidi.visual_runs(range.clone());
+        let (levels, runs) = para.bidi.visual_runs(range);
         // One outline per look, and per colour its letters take in turn,
         // made as each first turns up.
         let turns = self.turns.max(1);
@@ -1252,9 +1335,7 @@ impl Setter<'_> {
             (0..self.looks.len() * turns).map(|_| None).collect();
         let mut marks = Vec::new();
         let mut pen = 0.0_f32;
-        // Each glyph's cluster, as a byte into the paragraph, the span it
-        // advances over, and its look.
-        let mut spans: Vec<(usize, f32, f32, usize)> = Vec::new();
+        let mut spans: Vec<GlyphSpan> = Vec::new();
         for run in runs {
             let rtl = levels[run.start].is_rtl();
             let mut pieces = Vec::new();
@@ -1343,45 +1424,12 @@ impl Setter<'_> {
         } else {
             (pen - self.tracking).max(0.0)
         };
-        let (words, stretches) = if outline {
-            let words = words(para.text, range)
-                .into_iter()
-                .filter_map(|word| {
-                    spans
-                        .iter()
-                        .filter(|(cluster, _, _, _)| word.contains(cluster))
-                        .fold(None, |span: Option<(f32, f32)>, &(_, left, right, _)| {
-                            Some(span.map_or((left, right), |(l, r)| (l.min(left), r.max(right))))
-                        })
-                })
-                .collect();
-            let mut stretches: Vec<(usize, f32, f32)> = Vec::new();
-            for &(_, left, right, look) in &spans {
-                match stretches.last_mut() {
-                    Some((held, _, end)) if *held == look => *end = end.max(right),
-                    _ => stretches.push((look, left, right)),
-                }
-            }
-            (words, stretches)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        Line {
-            paths: builders
-                .into_iter()
-                .enumerate()
-                .filter_map(|(slot, builder)| {
-                    Some((slot / turns, slot % turns, builder?.finish()?))
-                })
-                .collect(),
-            marks,
-            width,
-            words,
-            stretches,
-            ascent,
-            descent,
-            em,
-        }
+        let paths = builders
+            .into_iter()
+            .enumerate()
+            .filter_map(|(slot, builder)| Some((slot / turns, slot % turns, builder?.finish()?)))
+            .collect();
+        (width, spans, paths, marks)
     }
 }
 
@@ -1646,12 +1694,33 @@ impl Ink {
 /// What [`paint`] hands back.
 type Painted = (Pixmap, Block, Vec<WordRect>, Vec<Option<WordRect>>);
 
-/// The canvas with the title on it, the block, and every word's box on the
-/// canvas in reading order.
-fn paint(fonts: &Fonts, style: &TitleStyle, width: u32, height: u32) -> Result<Painted, Error> {
-    // The frame's canvas, for a title with nothing to paint; one with ink
-    // gets a canvas as big as its ink needs, below.
-    let empty = Pixmap::new(width, height).ok_or(Error::Canvas(width, height))?;
+/// A title's lines, shaped, and the sizes they are placed by, in pixels.
+struct Laid<'a> {
+    setter: Setter<'a>,
+    casting: &'a Casting,
+    lines: Vec<Line>,
+    frame_h: f32,
+    line_height: f32,
+    /// The box's limits; zero is a side the words size.
+    max_w: f32,
+    max_h: f32,
+    /// The plate behind the block, and its air.
+    plate: Option<Color>,
+    pad_x: f32,
+    pad_y: f32,
+}
+
+/// Shapes `style`'s lines for a `width` by `height` frame and hands them to
+/// `then`: what painting a title and finding its letters both start from,
+/// so a caret stands where the letters are painted. `told` asks for where
+/// each character stands instead of its outline.
+fn laid<R>(
+    fonts: &Fonts,
+    style: &TitleStyle,
+    (width, height): (u32, u32),
+    told: bool,
+    then: impl FnOnce(Laid<'_>) -> R,
+) -> Result<R, Error> {
     let frame_h = height as f32;
     let em = (style.font_size.clamp(0.005, 1.0) as f32) * frame_h;
     let tracking = style.tracking as f32 * frame_h;
@@ -1697,8 +1766,6 @@ fn paint(fonts: &Fonts, style: &TitleStyle, width: u32, height: u32) -> Result<P
             )
         })
         .collect();
-    let (ascent, descent) = metrics[0];
-
     // The box's limits, where the style sets them; zero is a box the words
     // size.
     let max_w = (style.max_width as f32) * width as f32;
@@ -1721,17 +1788,12 @@ fn paint(fonts: &Fonts, style: &TitleStyle, width: u32, height: u32) -> Result<P
     // Where a line may run to. A sized box wraps at its own width. Without
     // one the words would be set on one line however long, and the canvas
     // is the frame: whatever ran past its edge was never drawn, so a long
-    // title lost its end. They wrap at the frame's edge instead - the
-    // whole width for a centred block, half of it for one anchored at the
-    // centre and growing one way - less the plate's air on either side.
+    // title lost its end. They wrap at the frame's width instead, less the
+    // plate's air on either side.
     let wrap_w = if max_w > 0.0 {
         max_w
     } else {
-        let room = match style.align {
-            Align::Center => width as f32,
-            Align::Left | Align::Right => width as f32 / 2.0,
-        };
-        (room - 2.0 * pad_x).max(em)
+        (width as f32 - 2.0 * pad_x).max(em)
     };
 
     // Shape every line with the pen at the origin; placement comes after,
@@ -1746,6 +1808,7 @@ fn paint(fonts: &Fonts, style: &TitleStyle, width: u32, height: u32) -> Result<P
         looks: &looks,
         turns: style.finish.as_ref().map_or(0, |finish| finish.turns.len()),
         metrics: &metrics,
+        told,
     };
     let lines: Vec<Line> = style
         .content
@@ -1760,19 +1823,72 @@ fn paint(fonts: &Fonts, style: &TitleStyle, width: u32, height: u32) -> Result<P
                 look_of: look_of.get(at..at + text.len()).unwrap_or(&[]),
                 turn_of: turn_of.get(at..at + text.len()).unwrap_or(&[]),
             };
-            setter.wrap(&para, wrap_w)
+            let mut lines = setter.wrap(&para, wrap_w);
+            for line in &mut lines {
+                line.settle(at);
+            }
+            lines
         })
         .collect();
-    let words_w = lines.iter().map(|line| line.width).fold(0.0, f32::max);
-    if words_w <= 0.0 || lines.is_empty() {
-        // Nothing to paint: an empty, valid canvas.
-        return Ok((
-            empty,
-            (0, 0, 0, 0),
-            Vec::new(),
-            vec![None; style.runs.len()],
-        ));
+    Ok(then(Laid {
+        setter,
+        casting: &casting,
+        lines,
+        frame_h,
+        line_height,
+        max_w,
+        max_h,
+        plate,
+        pad_x,
+        pad_y,
+    }))
+}
+
+/// Where a title's lines sit in the frame, in its pixels.
+struct Placing {
+    /// The words' box: its left edge and its width.
+    left: f32,
+    box_w: f32,
+    /// The first line's baseline, and each line's below it.
+    first: f32,
+    drops: Vec<f32>,
+    /// The block, plate and all.
+    outer_left: f32,
+    outer_w: f32,
+    outer_h: f32,
+    align: Align,
+}
+
+impl Placing {
+    /// How far into the box `line` starts.
+    fn indent(&self, line: &Line) -> f32 {
+        match self.align {
+            Align::Left => 0.0,
+            Align::Center => (self.box_w - line.width) / 2.0,
+            Align::Right => self.box_w - line.width,
+        }
     }
+
+    /// The baseline of line `row`.
+    fn baseline(&self, row: usize) -> f32 {
+        self.first + self.drops[row]
+    }
+}
+
+/// Places `laid`'s lines in the frame.
+fn placing(style: &TitleStyle, width: u32, laid: &Laid<'_>) -> Placing {
+    let Laid {
+        lines,
+        frame_h,
+        line_height,
+        max_w,
+        max_h,
+        pad_x,
+        pad_y,
+        ..
+    } = laid;
+    let (frame_h, line_height) = (*frame_h, *line_height);
+    let (max_w, max_h, pad_x, pad_y) = (*max_w, *max_h, *pad_x, *pad_y);
     // Each baseline below the first by the pitch of the bigger of the two
     // lines it sits between, so a line with a big word in it pushes its
     // neighbours away rather than running into them. In one look every
@@ -1785,8 +1901,9 @@ fn paint(fonts: &Fonts, style: &TitleStyle, width: u32, height: u32) -> Result<P
         }
         drops.push(drop);
     }
-    let first_ascent = lines.first().map_or(ascent, |line| line.ascent);
-    let last_descent = lines.last().map_or(descent, |line| line.descent);
+    let first_ascent = lines.first().map_or(0.0, |line| line.ascent);
+    let last_descent = lines.last().map_or(0.0, |line| line.descent);
+    let words_w = lines.iter().map(|line| line.width).fold(0.0, f32::max);
     let words_h = drop + first_ascent + last_descent;
 
     // The box the words sit in. Sized by the style where the style says,
@@ -1804,31 +1921,72 @@ fn paint(fonts: &Fonts, style: &TitleStyle, width: u32, height: u32) -> Result<P
     };
     let outer_w = box_w + 2.0 * pad_x;
     let outer_h = box_h + 2.0 * pad_y;
-    // The anchor is the canvas's centre - where the clip's position lands -
-    // and the alignment says which edge of the block sits on it, plate and
-    // all. Growing words then push the far edge and leave the anchored one
-    // where it is.
-    let anchor_x = width as f32 / 2.0;
-    let outer_left = match style.align {
-        // A box wider than the half the anchored edge leaves would run
-        // off the canvas and its far end was never drawn: a left-aligned
-        // caption came out cut where a centred one did not. It slides back
-        // in instead, as far as the canvas allows; one that fits stays on
-        // its anchor.
-        Align::Left => anchor_x.min(width as f32 - outer_w).max(0.0),
-        Align::Center => anchor_x - outer_w / 2.0,
-        Align::Right => (anchor_x - outer_w).max(0.0).min(width as f32 - outer_w),
-    };
+    // The block sits centred where the clip's position lands, whichever way
+    // its lines are aligned: alignment moves the lines inside the box and
+    // never the box.
+    let outer_left = (width as f32 - outer_w) / 2.0;
     let left = outer_left + pad_x;
     // The words are centred in a box taller than they are.
     let top = (frame_h - outer_h) / 2.0 + pad_y + (box_h - words_h) / 2.0;
-    let block_dx = (outer_left + outer_w / 2.0 - anchor_x).round() as i32;
-    let indent_of = |line: &Line| match style.align {
-        Align::Left => 0.0,
-        Align::Center => (box_w - line.width) / 2.0,
-        Align::Right => box_w - line.width,
-    };
-    let baseline_of = |row: usize| top + first_ascent + drops[row];
+    Placing {
+        left,
+        box_w,
+        first: top + first_ascent,
+        drops,
+        outer_left,
+        outer_w,
+        outer_h,
+        align: style.align,
+    }
+}
+
+/// The canvas with the title on it, the block, and every word's box on the
+/// canvas in reading order.
+fn paint(fonts: &Fonts, style: &TitleStyle, width: u32, height: u32) -> Result<Painted, Error> {
+    laid(fonts, style, (width, height), false, |laid| {
+        paint_laid(style, width, height, &laid)
+    })?
+}
+
+fn paint_laid(
+    style: &TitleStyle,
+    width: u32,
+    height: u32,
+    laid: &Laid<'_>,
+) -> Result<Painted, Error> {
+    // The frame's canvas, for a title with nothing to paint; one with ink
+    // gets a canvas as big as its ink needs, below.
+    let empty = Pixmap::new(width, height).ok_or(Error::Canvas(width, height))?;
+    let Laid {
+        setter,
+        casting,
+        lines,
+        frame_h,
+        plate,
+        ..
+    } = laid;
+    let (faces, looks, metrics) = (setter.faces, setter.looks, setter.metrics);
+    let (frame_h, plate, em) = (*frame_h, *plate, setter.em);
+    let words_w = lines.iter().map(|line| line.width).fold(0.0, f32::max);
+    if words_w <= 0.0 || lines.is_empty() {
+        // Nothing to paint: an empty, valid canvas.
+        return Ok((
+            empty,
+            (0, 0, 0, 0),
+            Vec::new(),
+            vec![None; style.runs.len()],
+        ));
+    }
+    let placing = placing(style, width, laid);
+    let indent_of = |line: &Line| placing.indent(line);
+    let baseline_of = |row: usize| placing.baseline(row);
+    let Placing {
+        left,
+        outer_left,
+        outer_w,
+        outer_h,
+        ..
+    } = placing;
 
     // Each look's words as one path, placed, ruled lines included. Each
     // line is aligned within the box's width and sits on its own
@@ -2156,7 +2314,7 @@ fn paint(fonts: &Fonts, style: &TitleStyle, width: u32, height: u32) -> Result<P
 
     let letters = Letters {
         pieces: &words,
-        looks: &looks,
+        looks,
         em,
         stroke: stroke_w,
         shift: (shift_x, shift_y),
@@ -2278,7 +2436,7 @@ fn paint(fonts: &Fonts, style: &TitleStyle, width: u32, height: u32) -> Result<P
 
     Ok((
         canvas,
-        (outer_w.round() as u32, outer_h.round() as u32, block_dx, 0),
+        (outer_w.round() as u32, outer_h.round() as u32, 0, 0),
         word_rects,
         run_rects,
     ))
@@ -2510,7 +2668,7 @@ mod tests {
         );
     }
 
-    fn style(content: &str) -> TitleStyle {
+    pub(crate) fn style(content: &str) -> TitleStyle {
         TitleStyle {
             content: content.to_owned(),
             font_family: "\"No Such Family\"".to_owned(),
@@ -2775,8 +2933,8 @@ mod tests {
     }
 
     /// A title with no box of its own wraps at the frame's edge rather than
-    /// running off it: the block is never wider than the frame, and a block
-    /// anchored at the centre and growing one way never wider than half.
+    /// running off it: the block is never wider than the frame, and wraps
+    /// alike whichever way its lines are aligned.
     #[test]
     fn a_title_without_a_box_wraps_at_the_frames_edge() {
         let fonts = Fonts::new();
@@ -2793,7 +2951,8 @@ mod tests {
         let mut left = style(long);
         left.align = Align::Left;
         let left = render(&fonts, &left, 640, 360).expect("renders");
-        assert!(left.block_width <= 320, "{}", left.block_width);
+        assert_eq!(left.block_width, centred.block_width);
+        assert_eq!(left.block_height, centred.block_height);
         // The plate's air counts: the plate stays on the canvas too.
         let mut plated = style(long);
         plated.background = "#000000".to_owned();
@@ -2998,25 +3157,33 @@ mod tests {
         );
     }
 
-    /// A left-aligned box keeps its left edge on the anchor whatever its
-    /// width, and a right-aligned one its right edge: sizing the box must
-    /// not walk the words.
+    /// Alignment moves the lines inside the box and leaves the box where it
+    /// is: sized by hand or by the words, with a plate or without.
     #[test]
-    fn a_sized_box_keeps_its_anchored_edge() {
+    fn alignment_moves_the_lines_and_never_the_box() {
         let fonts = Fonts::new();
-        for (align, dx) in [(Align::Left, 160), (Align::Right, -160)] {
-            let mut sized = style("hi");
-            sized.align = align;
-            sized.max_width = 0.5;
-            sized.shadow = false;
-            let rendered = render(&fonts, &sized, 640, 360).expect("renders");
-            assert_eq!(rendered.block_width, 320);
-            assert_eq!(rendered.block_dx, dx, "{align:?}");
-            let (left, right) = painted_span(&rendered.png);
-            match align {
-                Align::Left => assert!(left >= 320 && right < 640, "{left}..{right}"),
-                _ => assert!(right <= 320 && left > 0, "{left}..{right}"),
+        // Told apart by its plate, which is the box.
+        for max_width in [0.0, 0.6] {
+            let mut title = style("a much longer line\nhi");
+            title.shadow = false;
+            title.background = "#2040a0".to_owned();
+            title.max_width = max_width;
+            let [left, centre, right] = [Align::Left, Align::Center, Align::Right].map(|align| {
+                title.align = align;
+                render(&fonts, &title, 640, 360).expect("renders")
+            });
+            for out in [&left, &right] {
+                assert_eq!(painted_span(&out.png), painted_span(&centre.png));
+                assert_eq!(painted_rows(&out.png), painted_rows(&centre.png));
+                assert_eq!(
+                    (out.block_width, out.block_height, out.block_dx),
+                    (centre.block_width, centre.block_height, 0)
+                );
             }
+            // The short line runs to one side, the middle, the other.
+            let short = |out: &Rendered| out.words.last().expect("a word").x;
+            assert!(short(&left) < short(&centre), "{max_width}");
+            assert!(short(&centre) < short(&right), "{max_width}");
         }
     }
 
@@ -3122,60 +3289,8 @@ mod tests {
         assert!(boxes.is_empty(), "drawn as boxes:\n{}", boxes.join("\n"));
     }
 
-    /// Left-aligned words start at the anchor and run right; right-aligned
-    /// ones end there; centred ones straddle it. Growing the words moves
-    /// only the far edge.
-    #[test]
-    fn alignment_anchors_the_block_on_its_edge() {
-        let fonts = Fonts::new();
-        let (width, height) = (640, 360);
-        let centre = width / 2;
-        // The shadow reaches a hair past the words to the right and below;
-        // this is that hair, generously.
-        let slack = 4;
-
-        let mut left = style("Hello");
-        left.align = Align::Left;
-        left.shadow = false;
-        let out = render(&fonts, &left, width, height).expect("renders");
-        let (first, _) = painted_span(&out.png);
-        assert!(
-            first + slack >= centre,
-            "left-aligned words start at {first}, left of the anchor"
-        );
-        assert!(out.block_dx > 0);
-        assert!((out.block_dx as u32).abs_diff(out.block_width / 2) <= 1);
-        // More words: the left edge stays, the block grows rightwards.
-        let mut longer = left.clone();
-        longer.content = "Hello there".to_owned();
-        let more = render(&fonts, &longer, width, height).expect("renders");
-        let (again, _) = painted_span(&more.png);
-        assert!(
-            again.abs_diff(first) <= 1,
-            "the left edge moved from {first} to {again}"
-        );
-        assert!(more.block_width > out.block_width);
-
-        let mut right = style("Hello");
-        right.align = Align::Right;
-        right.shadow = false;
-        let out = render(&fonts, &right, width, height).expect("renders");
-        let (_, last) = painted_span(&out.png);
-        assert!(
-            last <= centre + slack,
-            "right-aligned words end at {last}, right of the anchor"
-        );
-        assert!(out.block_dx < 0);
-
-        let out = render(&fonts, &style("Hello"), width, height).expect("renders");
-        let (first, last) = painted_span(&out.png);
-        assert!(first < centre && last > centre);
-        assert_eq!(out.block_dx, 0);
-    }
-
-    /// A sized box wider than half the canvas, aligned to an edge, would
-    /// start at the anchor and run off the canvas: its words were cut where
-    /// a centred one's were not. It slides back in whole.
+    /// A sized box wider than half the canvas is whole on it, whichever way
+    /// its lines are aligned.
     #[test]
     fn a_wide_box_aligned_to_an_edge_stays_on_the_canvas() {
         let fonts = Fonts::new();
