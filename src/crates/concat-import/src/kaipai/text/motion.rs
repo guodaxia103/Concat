@@ -185,7 +185,7 @@ pub(super) fn apply(
                     // frame while retaining the speech clock as the source of
                     // truth for the following words.
                     if id == 610000010 || id == 610059016 {
-                        let settle = d.min(220).max(1);
+                        let settle = d.clamp(1, 220);
                         enter(&mut audit.budget, &mut pic.opacity, settle, 0.)?;
                     }
                     let typewriter = id == 610000010

@@ -48,8 +48,7 @@ pub(super) fn arrange(entries: &mut [Placement], audit: &mut Audit) -> Result<()
                 let other = &entries[j];
                 let gap = (other.look.picture.offset_y.value - y).abs();
                 if other.group != Group::Caption
-                    || gap < 0.01
-                    || gap > 0.23
+                    || !(0.01..=0.23).contains(&gap)
                     || (other.look.picture.offset_x.value - x).abs() > 0.15
                 {
                     continue;

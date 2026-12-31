@@ -155,22 +155,22 @@ pub(super) fn package(
     let vertical = p["isVertical"] == true;
     let ratio = if vertical { 0.00091 } else { 0.00081 };
     let mut size = title.font_size;
-    if let Some(line) = lines.get(index) {
-        if !matches!(
+    if let Some(line) = lines.get(index)
+        && !matches!(
             id,
             605176156 | 605000997 | 605000998 | 605095077 | 605033451
-        ) {
-            size = (line.size * zoom * ratio).clamp(0.012, 0.22);
-            if lines.len() > 1 {
-                let anchor = |axis: usize| {
-                    lines.iter().map(|l| l.center[axis]).sum::<f64>() / lines.len() as f64
-                };
-                let dx = (line.center[0] - anchor(0)) * ratio * zoom / aspect;
-                let dy = (line.center[1] - anchor(1)) * ratio * zoom;
-                look.picture.offset_x.value += (dx).clamp(-0.12, 0.12);
-                look.picture.offset_y.value =
-                    num(&z["relativeCenterY"], 0.5) - 0.5 + dy.clamp(-0.27, 0.27);
-            }
+        )
+    {
+        size = (line.size * zoom * ratio).clamp(0.012, 0.22);
+        if lines.len() > 1 {
+            let anchor = |axis: usize| {
+                lines.iter().map(|l| l.center[axis]).sum::<f64>() / lines.len() as f64
+            };
+            let dx = (line.center[0] - anchor(0)) * ratio * zoom / aspect;
+            let dy = (line.center[1] - anchor(1)) * ratio * zoom;
+            look.picture.offset_x.value += (dx).clamp(-0.12, 0.12);
+            look.picture.offset_y.value =
+                num(&z["relativeCenterY"], 0.5) - 0.5 + dy.clamp(-0.27, 0.27);
         }
     }
     if vertical {

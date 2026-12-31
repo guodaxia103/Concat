@@ -16,47 +16,38 @@ use std::collections::BTreeSet;
 pub const SCHEMA: &str = "kaipai-manifest-v1";
 
 /// Evidence provenance for a manifest field or effect.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EvidenceLevel {
+    /// Read directly from the source project.
     Exact,
+    /// Measured from rendered output.
     Measured,
+    /// Declared by the asset package.
     Package,
+    /// Estimated from related observations.
     Inferred,
+    /// No usable evidence was found.
+    #[default]
     Unknown,
 }
 
-impl Default for EvidenceLevel {
-    fn default() -> Self {
-        Self::Unknown
-    }
-}
-
 /// How closely an effect can be reproduced by Concat.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub enum Fidelity {
+    /// Reproduces the source effect.
     #[serde(rename = "exact")]
     Exact,
+    /// Uses an editable native approximation.
     #[serde(rename = "native-approx")]
     NativeApprox,
+    /// Uses a still image in place of motion.
     #[serde(rename = "static-fallback")]
     StaticFallback,
+    /// No compatible renderer is available.
     #[serde(rename = "unsupported")]
+    #[default]
     Unsupported,
-}
-
-impl Default for Fidelity {
-    fn default() -> Self {
-        Self::Unsupported
-    }
-}
-
-fn default_evidence() -> EvidenceLevel {
-    EvidenceLevel::Unknown
-}
-
-fn default_fidelity() -> Fidelity {
-    Fidelity::Unsupported
 }
 
 fn default_canvas_coordinate_space() -> String {
@@ -67,30 +58,46 @@ fn default_canvas_coordinate_space() -> String {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
+    /// Format identifier, validated against [`SCHEMA`].
     pub schema: String,
     /// Stable identity fields are written beside generated sequences so a
     /// second A→B→A switch can reuse the existing result safely.
     #[serde(default, rename = "sourceSequence")]
     pub source_sequence: String,
+    /// Fingerprint of the source edit before packaging.
     #[serde(rename = "sourceSignature")]
     pub source_signature: String,
+    /// Fingerprint of the manifest data.
     #[serde(rename = "manifestHash")]
     pub manifest_hash: String,
+    /// Fingerprint of the selected recipe.
     #[serde(rename = "recipeHash")]
     pub recipe_hash: String,
+    /// Adapter revision used to build the sequence.
     #[serde(rename = "adapterVersion")]
     pub adapter_version: String,
+    /// Identity of the selected template.
     pub template: TemplateIdentity,
+    /// Basis for the recipe as a whole.
     pub evidence: Evidence,
+    /// Reference dimensions for placement.
     pub canvas: Canvas,
+    /// Layout and timing rules by caption role.
     #[serde(rename = "captionRoles")]
     pub caption_roles: Vec<CaptionRole>,
+    /// Motion applied to individual elements.
     pub animations: Vec<EffectSpec>,
+    /// Scene and camera effects.
     pub scenes: ObservedEffects,
+    /// Effects between adjacent shots.
     pub transitions: ObservedEffects,
+    /// Overlays observed in the source.
     pub stickers: ObservedEffects,
+    /// Timed sound cues.
     pub audio: Vec<AudioSpec>,
+    /// Declared support and known gaps.
     pub capabilities: Capabilities,
+    /// Permitted substitutions.
     pub fallback: FallbackPolicy,
 }
 
@@ -156,7 +163,7 @@ impl Manifest {
         Ok(manifest)
     }
 
-    /// Parse a UTF-8 JSON manifest and run the same validation as [`parse`].
+    /// Parse a UTF-8 JSON manifest and run the same validation as [`Self::parse`].
     pub fn parse_str(input: &str) -> Result<Self, ManifestError> {
         Self::parse(input.as_bytes())
     }
@@ -268,53 +275,51 @@ impl Manifest {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TemplateIdentity {
+    /// Stable catalog identifier.
     pub code: String,
+    /// Display label.
     #[serde(default)]
     pub name: String,
+    /// Catalog revision when available.
     #[serde(default)]
     pub version: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+/// Origin and reliability of the recorded values.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Evidence {
-    #[serde(default = "default_evidence")]
+    /// Strongest evidence supporting the entry.
+    #[serde(default)]
     pub level: EvidenceLevel,
+    /// Source of the observation.
     #[serde(default)]
     pub source: String,
-    #[serde(default = "default_confidence")]
+    /// Estimated confidence from zero to one.
+    #[serde(default)]
     pub confidence: f64,
+    /// Qualifications about the observation.
     #[serde(default)]
     pub notes: Vec<String>,
 }
 
-fn default_confidence() -> f64 {
-    0.0
-}
-
-impl Default for Evidence {
-    fn default() -> Self {
-        Self {
-            level: EvidenceLevel::Unknown,
-            source: String::new(),
-            confidence: 0.0,
-            notes: Vec::new(),
-        }
-    }
-}
-
+/// Reference frame for normalized positions.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Canvas {
+    /// Frame width in pixels.
     #[serde(default = "default_canvas_width")]
     pub width: u32,
+    /// Frame height in pixels.
     #[serde(default = "default_canvas_height")]
     pub height: u32,
     #[serde(
         default = "default_canvas_coordinate_space",
         rename = "coordinateSpace"
     )]
+    /// Convention used to locate element centers.
     pub coordinate_space: String,
+    /// Insets reserved around the frame.
     #[serde(default, rename = "safeArea")]
     pub safe_area: Option<SafeArea>,
 }
@@ -338,45 +343,64 @@ impl Default for Canvas {
     }
 }
 
+/// Insets as fractions of the corresponding frame dimension.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SafeArea {
+    /// Inset from the left edge.
     #[serde(default)]
     pub left: f64,
+    /// Inset from the top edge.
     #[serde(default)]
     pub top: f64,
+    /// Inset from the right edge.
     #[serde(default)]
     pub right: f64,
+    /// Inset from the bottom edge.
     #[serde(default)]
     pub bottom: f64,
 }
 
+/// Layout, segmentation and emphasis for one caption slot.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CaptionRole {
+    /// Unique role name within this manifest.
     pub id: String,
+    /// Group of related template slots.
     #[serde(default, rename = "slotFamily")]
     pub slot_family: String,
+    /// Slot within that group.
     #[serde(default)]
     pub slot: String,
+    /// Center in the reference frame.
     #[serde(default)]
     pub anchor: Anchor,
+    /// Positive size multiplier.
     #[serde(default = "default_scale")]
     pub scale: f64,
+    /// Edges to preserve on a change of aspect ratio.
     #[serde(default, rename = "fixedEdges")]
     pub fixed_edges: Vec<String>,
+    /// Text alignment within the slot.
     #[serde(default)]
     pub alignment: String,
+    /// Maximum lines per cue.
     #[serde(default = "default_max_lines", rename = "maxLines")]
     pub max_lines: u32,
+    /// Line spacing specified by the template.
     #[serde(default, rename = "lineSpacing")]
     pub line_spacing: f64,
+    /// Maximum fraction of frame width.
     #[serde(default = "default_max_width", rename = "maxWidth")]
     pub max_width: f64,
+    /// Rule for grouping words into cues.
     #[serde(default, rename = "segmentationStrategy")]
     pub segmentation_strategy: String,
+    /// Source of per-word timing.
     #[serde(default, rename = "wordTimingStrategy")]
     pub word_timing_strategy: String,
+    /// Keyword and playback emphasis.
     #[serde(default)]
     pub highlight: Highlight,
 }
@@ -393,20 +417,27 @@ fn default_max_width() -> f64 {
     0.9
 }
 
+/// Center measured from the top left of the canvas.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Anchor {
+    /// Horizontal fraction of canvas width.
     pub x: f64,
+    /// Vertical fraction of canvas height.
     pub y: f64,
 }
 
+/// Emphasis applied within a caption.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Highlight {
+    /// Whether emphasis is requested.
     #[serde(default)]
     pub enabled: bool,
+    /// Color assigned to keywords.
     #[serde(default, rename = "keywordColor")]
     pub keyword_color: String,
+    /// How emphasis follows the spoken words.
     #[serde(default, rename = "wordMode")]
     pub word_mode: String,
 }
@@ -416,60 +447,85 @@ pub struct Highlight {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EffectSpec {
+    /// Identifier of the source package, if known.
     #[serde(default, rename = "packageId")]
     pub package_id: String,
+    /// Effect category used for dispatch.
     pub kind: String,
+    /// Start on the source timeline, in milliseconds.
     #[serde(rename = "startMs")]
     pub start_ms: i64,
+    /// End on the source timeline, in milliseconds.
     #[serde(rename = "endMs")]
     pub end_ms: i64,
+    /// Compositing order.
     #[serde(default)]
     pub layer: i32,
+    /// Data interpreted by the effect handler.
     #[serde(default)]
     pub params: Value,
+    /// Changes to the effect over time.
     #[serde(default)]
     pub keyframes: Vec<Keyframe>,
+    /// Asset used by the effect.
     #[serde(default, rename = "sourceAsset")]
     pub source_asset: Option<AssetRef>,
+    /// Alternative when the requested effect is unavailable.
     #[serde(default)]
     pub fallback: Option<FallbackSpec>,
-    #[serde(default = "default_evidence")]
+    /// Origin of the effect description.
+    #[serde(default)]
     pub evidence: EvidenceLevel,
-    #[serde(default = "default_fidelity")]
+    /// Expected reproduction quality.
+    #[serde(default)]
     pub fidelity: Fidelity,
+    /// Limitations recorded during extraction.
     #[serde(default)]
     pub warnings: Vec<String>,
 }
 
+/// One change in an animated parameter.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Keyframe {
+    /// Key time in milliseconds.
     #[serde(rename = "timeMs")]
     pub time_ms: i64,
+    /// Parameter data at the key.
     #[serde(default)]
     pub value: Value,
+    /// Interpolation specified for the key.
     #[serde(default)]
     pub easing: String,
 }
 
+/// A referenced resource, without its binary content.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AssetRef {
+    /// Material identifier.
     pub id: String,
+    /// Path recorded for the asset.
     #[serde(default)]
     pub path: String,
+    /// Expected SHA-256 digest, when supplied.
     #[serde(default)]
     pub sha256: String,
+    /// Media or resource category.
     #[serde(default)]
     pub kind: String,
 }
 
+/// Substitute for an unavailable effect.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FallbackSpec {
+    /// Reproduction quality of the substitute.
     pub mode: Fidelity,
+    /// Why substitution is necessary.
     #[serde(default)]
     pub reason: String,
+    /// Resource used by the substitute.
     #[serde(default, rename = "sourceAsset")]
     pub source_asset: Option<AssetRef>,
 }
@@ -479,15 +535,21 @@ pub struct FallbackSpec {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ObservationState {
+    /// At least one effect was recorded.
     Observed,
+    /// Inspection confirmed no effects.
     Empty,
+    /// The track was not inspected.
     Unobserved,
 }
 
+/// Effects and the extent of observation of their track.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObservedEffects {
+    /// Whether the list is known to be complete or empty.
     pub state: ObservationState,
+    /// Recorded effects on this track.
     pub items: Vec<EffectSpec>,
 }
 
@@ -500,52 +562,72 @@ impl Default for ObservedEffects {
     }
 }
 
+/// A timed sound in the template.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AudioSpec {
+    /// Originating sound package.
     #[serde(default, rename = "packageId")]
     pub package_id: String,
+    /// Role of the sound in the mix.
     #[serde(default)]
     pub kind: String,
+    /// Start in milliseconds.
     #[serde(default, rename = "startMs")]
     pub start_ms: i64,
+    /// End in milliseconds.
     #[serde(default, rename = "endMs")]
     pub end_ms: i64,
+    /// Audio resource, if identified.
     #[serde(default, rename = "sourceAsset")]
     pub source_asset: Option<AssetRef>,
+    /// Volume multiplier.
     #[serde(default)]
     pub gain: f64,
+    /// Stereo balance.
     #[serde(default)]
     pub pan: f64,
-    #[serde(default = "default_evidence")]
+    /// Origin of the audio description.
+    #[serde(default)]
     pub evidence: EvidenceLevel,
-    #[serde(default = "default_fidelity")]
+    /// Expected reproduction quality.
+    #[serde(default)]
     pub fidelity: Fidelity,
 }
 
+/// Features described by the manifest.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Capabilities {
+    /// Supported effect categories.
     #[serde(default)]
     pub effects: Vec<String>,
+    /// Supported caption features.
     #[serde(default)]
     pub subtitles: Vec<String>,
+    /// Features that prevent exact copying.
     #[serde(default)]
     pub unsupported: Vec<String>,
 }
 
+/// Rules for adapting incomplete recipes.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FallbackPolicy {
+    /// Whether a static substitute is acceptable.
     #[serde(default, rename = "allowStatic")]
     pub allow_static: bool,
+    /// Handling of unknown features. A value of `reject` prevents adaptation.
     #[serde(default, rename = "unknownPolicy")]
     pub unknown_policy: String,
 }
 
+/// Failure while reading or validating a manifest.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ManifestError {
+    /// JSON or field decoding failed.
     Parse(String),
+    /// Violations found after decoding the manifest.
     Invalid(Vec<String>),
 }
 
