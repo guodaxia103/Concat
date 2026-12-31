@@ -310,6 +310,80 @@ pub(super) fn pauses(
     cuts.extend(added);
 }
 
+/// SenseVoice can split two sentences that the VAD joins as one utterance.
+/// Require two voiced anchors, a full quiet encoder step before the new
+/// attack and uninterrupted low energy in between. Never use caption times.
+pub(super) fn sentence_breaths(
+    sound: &Sound,
+    said: &Said,
+    settings: &Pauses,
+    (from, to): (f64, f64),
+    cuts: &mut Vec<(f64, f64)>,
+) {
+    const STEP: f64 = 0.06;
+    if said.exact || settings.shortest > 0.5 {
+        return;
+    }
+    let Some(level) = sound.speech_level() else {
+        return;
+    };
+    let floor = level.saturating_sub(12).min(-36);
+    let first = said.words.partition_point(|w| w.end <= from);
+    for pair in said.words[first..].windows(2) {
+        let (left, right) = (&pair[0], &pair[1]);
+        let (a, b) = (left.end, right.start);
+        if b >= to {
+            break;
+        }
+        // Allow at most one CTC step of uncertainty at a sentence boundary.
+        if left.start < from
+            || b - a < (settings.shortest - STEP).max(0.32)
+            || b - a >= 0.5
+            || left.confidence < 0.85
+            || right.confidence < 0.85
+            || !left
+                .text
+                .trim_end()
+                .ends_with(['。', '！', '？', '!', '?', '.'])
+        {
+            continue;
+        }
+        let i = sound.speech.partition_point(|&(_, end)| end <= a);
+        if !sound.speech.get(i).is_some_and(|&(s, e)| s <= a && b <= e)
+            || !voiced_tail(sound, a, floor)
+        {
+            continue;
+        }
+        let bins = sound.levels_in(a, right.end.min(to).min(b + 3. * STEP));
+        let Some(start) = bins.iter().position(|&v| v <= floor) else {
+            continue;
+        };
+        let quiet = bins[start..].iter().take_while(|&&v| v <= floor).count();
+        let attack = start + quiet;
+        let hz = LEVELS as f64;
+        let fade = a + start as f64 / hz;
+        let rise = a + attack as f64 / hz;
+        if rise < b
+            || quiet as f64 / hz < (settings.shortest - STEP).max(0.32)
+            || !bins[attack..]
+                .get(..3)
+                .is_some_and(|run| run.iter().all(|&v| v > floor))
+            || !bins[attack.saturating_sub(8)..attack]
+                .windows(6)
+                .any(|run| run.iter().all(|&v| v <= floor.saturating_sub(10)))
+        {
+            continue;
+        }
+        // Keep some natural breath on both sides. Stay strictly inside the
+        // word gap even when the acoustic attack occurs after the CTC start.
+        let guard = settings.keep.max(0.08);
+        let cut = (fade + guard, (rise - guard).min(b - 0.03));
+        if cut.1 - cut.0 >= 0.1 {
+            cuts.push(cut);
+        }
+    }
+}
+
 /// Adjust previously accepted spans only. Do not promote a short pause
 /// past the user's threshold just because its safety padding shrank.
 pub(super) fn trim_padding(
@@ -512,6 +586,47 @@ mod tests {
         assert_eq!(reading_tail(1.2, 0.24), 0.18);
         assert_eq!(reading_tail(0.4, 0.48), 0.0);
         assert_eq!(reading_tail(-0.1, 0.2), 0.0);
+    }
+
+    #[test]
+    fn joined_sentence_breath_keeps_both_attacks_and_rejects_uncertain_gaps() {
+        let mut sound = Sound {
+            seconds: 2.,
+            levels: vec![-23; 200],
+            speech: vec![(0., 2.)],
+        };
+        sound.levels[58..95].fill(-46);
+        sound.levels[87..95].fill(-65);
+        let mut said = Said {
+            words: vec![word(0.2, 0.5), word(0.86, 1.3)],
+            ..Default::default()
+        };
+        said.words[0].text.push('。');
+        let mut settings = TranscriptPane::default().settings;
+        let run = |s: &Sound, w: &Said, cfg: &Pauses, range| {
+            let mut cuts = vec![];
+            sentence_breaths(s, w, cfg, range, &mut cuts);
+            cuts
+        };
+        let range = (0., 2.);
+        let cuts = run(&sound, &said, &settings, range);
+        assert_eq!(cuts.len(), 1);
+        assert!(cuts[0].0 >= 0.69 && cuts[0].1 <= 0.84);
+        assert!(run(&sound, &said, &settings, (0., 0.94)).is_empty());
+        settings.shortest = 0.5;
+        assert!(run(&sound, &said, &settings, range).is_empty());
+        settings.shortest = 0.4;
+        sound.levels[74] = -30;
+        assert!(run(&sound, &said, &settings, range).is_empty());
+        sound.levels[74] = -46;
+        said.exact = true;
+        assert!(run(&sound, &said, &settings, range).is_empty());
+        said.exact = false;
+        said.words[1].confidence = 0.5;
+        assert!(run(&sound, &said, &settings, range).is_empty());
+        said.words[1].confidence = 0.9;
+        said.words[0].text.pop();
+        assert!(run(&sound, &said, &settings, range).is_empty());
     }
 
     #[test]

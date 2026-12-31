@@ -1922,6 +1922,7 @@ fn talking_pauses(
                 });
                 if sensevoice && hints.is_empty() {
                     timing::trim_padding(sound, said, settings, (from, to), &mut source);
+                    timing::sentence_breaths(sound, said, settings, (from, to), &mut source);
                 }
             }
             Some(Cuts { clip, source })
@@ -2235,10 +2236,24 @@ mod tests {
             assert_eq!(pane.checked.len(), pauses.spans.len() + 1);
             assert_eq!(
                 pauses.spans.len(),
-                if pane.hints.is_empty() { 8 } else { 7 }
+                if pane.hints.is_empty() { 10 } else { 7 }
             );
         }
         if sv && pane.hints.is_empty() {
+            for &(a, b) in &cut.spans {
+                println!("cut-span {:.6} {:.6}", doc_view::secs(a), doc_view::secs(b));
+            }
+            // Check the actual frame-aligned edit, not the visible gap labels.
+            for (tail, onset) in [(5.22, 5.57), (6.88, 7.26)] {
+                let cuts: Vec<_> = cut
+                    .spans
+                    .iter()
+                    .map(|&(a, b)| (doc_view::secs(a), doc_view::secs(b)))
+                    .filter(|&(a, b)| b > tail && a < onset)
+                    .collect();
+                assert_eq!(cuts.len(), 1);
+                assert!(cuts[0].0 >= tail + 0.08 && cuts[0].1 <= onset - 0.08);
+            }
             let all = pane.checked.clone();
             pane.checked
                 .retain(|&idx| pane.rows[idx].suggestion() == Some(Kind::Repeat));
@@ -2444,6 +2459,37 @@ mod tests {
             let (trimmed, _) = made(&synced, &pane.strike(synced.tables()).command().unwrap())
                 .expect("trim with captions");
             let doc = trimmed.tables();
+            // Optional listening fixture for the single-video reference project.
+            // The native WAV mixer follows actual rippled clip offsets, rather
+            // than stitching the label intervals together outside the editor.
+            if sv && let Some(dir) = std::env::var_os("CONCAT_TEST_MIX_DIR") {
+                let dir = Path::new(&dir);
+                std::fs::create_dir(dir).expect("use a new directory for listening samples");
+                let render = |model: &Model, name: &str| {
+                    let clips = concat_export::flatten::clips_of(model, sequence, None, None);
+                    let audio: Vec<_> = clips
+                        .iter()
+                        .filter(|c| !c.muted && c.kind == concat_export::ClipKind::Video)
+                        .flat_map(concat_export::audio_pieces)
+                        .collect();
+                    assert!(!audio.is_empty());
+                    concat_media::audio::mix_to_file(
+                        &audio,
+                        doc_view::secs(doc_view::duration(model)),
+                        &dir.join(name),
+                    )
+                    .unwrap();
+                };
+                render(doc, "selected.wav");
+                let mut unchanged = pane.checked.clone();
+                // Compare against leaving the two opening breaths intact.
+                unchanged.retain(|&i| !(5.0..8.0).contains(&doc_view::secs(pane.rows[i].at)));
+                let all = std::mem::replace(&mut pane.checked, unchanged);
+                let (control, _) =
+                    made(&synced, &pane.strike(synced.tables()).command().unwrap()).unwrap();
+                pane.checked = all;
+                render(control.tables(), "control.wav");
+            }
             let (_, _, mut rows) =
                 review_rows(doc, sequence, &pane.aligned, &settings, &[], sv, true);
             manuscript::restore(doc, sequence, &mut rows);
