@@ -14,7 +14,7 @@ pub(super) fn resolve(id: u64, path: &str) -> Option<String> {
             continue;
         };
         let folder = root.join(id.to_string());
-        for package in super::fonts::children(&folder) {
+        for package in super::fonts::packages(&folder) {
             let file = package.join(path);
             if file.is_file() && file.canonicalize().is_ok_and(|p| p.starts_with(&base)) {
                 return file.to_str().map(str::to_owned);

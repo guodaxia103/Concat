@@ -2,7 +2,7 @@
 //! Read only bounded, local snapshot data. Never import the clip paths,
 //! previous wording, task identifiers or audio of an undo step.
 use super::*;
-use std::io::Read;
+use std::{cmp::Reverse, collections::BTreeSet, io::Read, time::SystemTime};
 
 /// One representative caption per template, STM set and canvas ratio.
 pub struct CaptionSample {
@@ -36,7 +36,7 @@ fn extract(t: &Value) -> Option<CaptionSample> {
         "16:9"
     }
     .to_owned();
-    let mut variants = std::collections::BTreeSet::new();
+    let mut variants = BTreeSet::new();
     let mut counts = BTreeMap::new();
     let mut candidate = BTreeMap::new();
     for b in t["bubbles"].as_array()?.iter().take(10000) {
@@ -47,8 +47,13 @@ fn extract(t: &Value) -> Option<CaptionSample> {
             continue;
         };
         let Some(piece) = b
-            .pointer("/bubbleFormula/textPieceFormulas/0")
-            .filter(|p| p.is_object() && p["isVisible"] != false)
+            .pointer("/bubbleFormula/textPieceFormulas")
+            .and_then(Value::as_array)
+            .and_then(|pieces| {
+                pieces
+                    .iter()
+                    .find(|p| p.is_object() && p["isVisible"] != false)
+            })
         else {
             continue;
         };
@@ -130,6 +135,74 @@ fn read(path: &Path, compressed: bool) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
+fn directories(dir: &Path, truncated: &mut bool) -> Vec<PathBuf> {
+    let Ok(mut entries) = fs::read_dir(dir) else {
+        return vec![];
+    };
+    let mut dirs: Vec<_> = entries
+        .by_ref()
+        .take(1024)
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|e| e.path())
+        .collect();
+    *truncated |= entries.next().is_some();
+    dirs.sort_unstable();
+    dirs
+}
+
+type Snapshot = (Reverse<Option<SystemTime>>, PathBuf, bool);
+
+fn latest(root: &Path) -> BTreeSet<Snapshot> {
+    // Metadata enumeration and actual JSON reads have separate budgets.
+    // A path breaks timestamp ties independently of read_dir order.
+    let mut paths = BTreeSet::new();
+    let mut retain = |meta: fs::Metadata, path: PathBuf, compressed: bool| {
+        paths.insert((Reverse(meta.modified().ok()), path, compressed));
+        if paths.len() > 128 {
+            paths.pop_last();
+        }
+    };
+    let mut truncated = false;
+    let mut remaining = 65_536;
+    for dir in directories(&root.join("Cache/Temp/UndoRedo"), &mut truncated) {
+        if remaining == 0 {
+            truncated = true;
+            break;
+        }
+        let dir = dir.join("undo");
+        if !dir.canonicalize().is_ok_and(|p| p.starts_with(root)) {
+            continue;
+        }
+        let Ok(mut entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.by_ref().take(remaining.min(4096)) {
+            remaining -= 1;
+            let Ok(e) = entry else { continue };
+            if e.file_name().to_string_lossy().ends_with(".undo.json.gz")
+                && let Ok(meta) = e.metadata()
+                && meta.is_file()
+            {
+                retain(meta, e.path(), true);
+            }
+        }
+        truncated |= entries.next().is_some();
+    }
+    for dir in directories(&root.join("Drafts"), &mut truncated) {
+        let path = dir.join("draft");
+        if let Ok(meta) = path.symlink_metadata()
+            && meta.is_file()
+        {
+            retain(meta, path, false);
+        }
+    }
+    if truncated {
+        log::warn!("KaiPai history scan budget exhausted, recent captions may be missing");
+    }
+    paths
+}
+
 /// Inspect the latest local undo states and the currently saved drafts.
 pub fn captions() -> Vec<CaptionSample> {
     let Some(root) = fonts::roots().find_map(|p| {
@@ -141,39 +214,8 @@ pub fn captions() -> Vec<CaptionSample> {
     }) else {
         return vec![];
     };
-    let mut paths = vec![];
-    for dir in fonts::children(&root.join("Cache/Temp/UndoRedo")) {
-        if !dir.canonicalize().is_ok_and(|p| p.starts_with(&root)) {
-            continue;
-        }
-        for e in fs::read_dir(dir.join("undo"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .take(512)
-        {
-            if e.file_name().to_string_lossy().ends_with(".undo.json.gz")
-                && e.file_type().is_ok_and(|k| k.is_file())
-            {
-                paths.push((
-                    e.metadata().ok().and_then(|m| m.modified().ok()),
-                    e.path(),
-                    true,
-                ));
-            }
-        }
-    }
-    for dir in fonts::children(&root.join("Drafts")) {
-        let path = dir.join("draft");
-        if let Ok(meta) = path.symlink_metadata()
-            && meta.is_file()
-        {
-            paths.push((meta.modified().ok(), path, false));
-        }
-    }
-    paths.sort_by(|a, b| b.0.cmp(&a.0));
     let mut samples = BTreeMap::new();
-    for (_, path, compressed) in paths.into_iter().take(128) {
+    for (_, path, compressed) in latest(&root) {
         if path.canonicalize().is_ok_and(|p| p.starts_with(&root))
             && let Some(v) = read(&path, compressed)
             && let Some(s) = extract(&v["timeline"])
@@ -189,11 +231,43 @@ pub fn captions() -> Vec<CaptionSample> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latest_scans_beyond_old_directory_caps_and_breaks_ties_by_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let undo = root.join("Cache/Temp/UndoRedo/project/undo");
+        fs::create_dir_all(&undo).unwrap();
+        let create = |path: &Path, newest: bool| {
+            let time = SystemTime::UNIX_EPOCH
+                + std::time::Duration::from_secs(if newest {
+                    1_700_000_120
+                } else {
+                    1_700_000_060
+                });
+            fs::File::create(path).unwrap().set_modified(time).unwrap();
+        };
+        for i in 0..65 {
+            let draft = root.join(format!("Drafts/{i:03}/draft"));
+            fs::create_dir_all(draft.parent().unwrap()).unwrap();
+            create(&draft, i == 64);
+        }
+        for i in 0..513 {
+            create(&undo.join(format!("{i:03}.undo.json.gz")), i == 512);
+        }
+        let paths: Vec<_> = latest(&root).into_iter().map(|(_, path, _)| path).collect();
+        assert_eq!(paths.len(), 128);
+        assert_eq!(paths[0], undo.join("512.undo.json.gz"));
+        assert_eq!(paths[1], root.join("Drafts/064/draft"));
+        assert_eq!(paths[2], undo.join("000.undo.json.gz"));
+        assert_eq!(paths[127], undo.join("125.undo.json.gz"));
+    }
+
     #[test]
     fn sample_uses_only_style() {
         let t = json!({"formulaModel":{"identifier":"SEC1234"},"size":{"width":1080,"height":1920},
             "bubbles":[{"type":9,"materialID":0,"subtitleFormula":{"formulaID":"STM9876"},
-            "bubbleFormula":{"textPieceFormulas":[{"text":"private-word","textColor":"#ffff00ff","fontID":"0"}]}}]});
+            "bubbleFormula":{"textPieceFormulas":[{"isVisible":false},{"text":"private-word","textColor":"#ffff00ff","fontID":"0"}]}}]});
         let sample = extract(&t).unwrap();
         let saved = concat_doc::file::write(&sample.document);
         assert!(!saved.contains("private-word"));
