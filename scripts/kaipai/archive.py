@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
@@ -21,6 +22,14 @@ def write(path, obj):
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=1), encoding="utf-8")
     tmp.replace(path)
+
+
+def digest(path):
+    checksum = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            checksum.update(chunk)
+    return checksum.digest()
 
 
 def mirror(src, dst):
@@ -45,13 +54,18 @@ def mirror(src, dst):
             if not p.resolve().is_relative_to(dst):
                 raise ValueError("Unexpected link in archive")
             size = f.stat().st_size
-            if not p.is_file() or size != p.stat().st_size or f.stat().st_mtime_ns > p.stat().st_mtime_ns:
+            expected = digest(f)
+            if not p.is_file() or size != p.stat().st_size or expected != digest(p):
                 p.parent.mkdir(parents=True, exist_ok=True)
-                tmp = p.with_name(p.name + ".partial")
-                shutil.copy2(f, tmp)
-                if tmp.stat().st_size != size:
-                    raise IOError("Package changed during sync")
-                tmp.replace(p)
+                with tempfile.NamedTemporaryFile(dir=p.parent, delete=False) as stage:
+                    tmp = Path(stage.name)
+                try:
+                    shutil.copy2(f, tmp)
+                    if tmp.stat().st_size != size or digest(tmp) != expected or digest(f) != expected:
+                        raise IOError("Package changed during sync")
+                    tmp.replace(p)
+                finally:
+                    tmp.unlink(missing_ok=True)
             files[str(rel)] = size
     return files
 
@@ -66,7 +80,7 @@ def candidates(logs):
         with log.open(encoding="utf-8", errors="replace") as stream:
             for line in stream:
                 if "[OneClickPackCache]" in line:
-                    match = re.search(r"\bSEC\d+", line)
+                    match = re.search(r"\bSEC[0-9]+", line)
                     if "event=preflight" in line:
                         code, ready = match[0] if match else None, None
                         current = {"beats": [], "effects": [], "behind": 0}
@@ -139,7 +153,7 @@ def preview_covers(rows, directory, dest):
     """Use local Concat frame exports only when the original poster is absent."""
     directory = directory.resolve(strict=True)
     for code, row in rows.items():
-        if row.get("cover") or not re.fullmatch(r"SEC[0-9]{4}", code):
+        if row.get("cover") or not re.fullmatch(r"SEC[0-9]+", code):
             continue
         frame = directory / (code + ".png")
         if not frame.is_file() or frame.is_symlink() or not frame.resolve().is_relative_to(directory):
@@ -238,7 +252,7 @@ def main():
     if args.catalog.is_file():
         for t in json.loads(args.catalog.read_bytes())["templates"]:
             key = t["id"]
-            if not re.fullmatch(r"SEC\d+", key):
+            if not re.fullmatch(r"SEC[0-9]+", key):
                 continue
             row = rows.setdefault(key, {"code": key, "name": t["name"]})
             if row.get("nameSource") == "switch-order" and t.get("name"):
