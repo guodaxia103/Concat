@@ -1022,17 +1022,16 @@ impl Api {
     /// [`Request::ExportCancel`].
     pub fn cancel(&mut self, job: &str) -> Result<(), ApiError> {
         self.jobs.reap(&self.book);
-        if !self.jobs.running.iter().any(|(name, _)| name == job) {
+        if !self.book.cancel_export(job) {
             return Err(ApiError::new(
                 ErrorCode::NotFound,
-                format!("no job {job} is running"),
+                format!("no export {job} is running"),
             ));
         }
         // Whichever phase it is in: the analysis ahead of the render, or
         // the render itself.
         self.cutouts.cancel();
         self.stabilizers.cancel();
-        self.exporter.cancel();
         Ok(())
     }
 
@@ -2135,8 +2134,8 @@ struct ExportJob {
 }
 
 impl ExportJob {
-    /// The whole job, start to end, on the thread it is called from. The
-    /// slot is held until this returns, so the next export waits its turn.
+    /// Hold the slot through rendering and cleanup. A caller may start the
+    /// next export as soon as it receives the terminal event.
     fn run(self, slot: concat_host::jobs::Job) {
         let outcome = self
             .masks(&slot)
@@ -2164,6 +2163,7 @@ impl ExportJob {
                 },
             },
         };
+        drop(slot);
         (self.events)(event);
     }
 
@@ -3774,6 +3774,15 @@ mod tests {
     fn an_export_is_a_job_that_reports_how_it_ended() {
         let (mut api, scratch, events) = api();
         let path = project(&mut api, &scratch, "Job");
+        let exporter = api.exporter();
+        let sink = Arc::clone(&api.events);
+        let (tx, rx) = std::sync::mpsc::channel();
+        api.events = Arc::new(move |event| {
+            if matches!(event, Event::ExportFailed { .. }) {
+                tx.send(exporter.is_busy()).unwrap();
+            }
+            sink(event);
+        });
         // A still that does not exist: the job starts, since the timeline
         // has a clip, and fails in the render, which is an event.
         let added = view(ok(api.dispatch(Request::EditApply {
@@ -3805,6 +3814,7 @@ mod tests {
         };
         assert_eq!(started.job, "j1");
         api.finish();
+        assert!(!rx.try_recv().expect("export failure notified"));
         let events = events.lock().expect("events");
         let last = events.last().expect("the job said how it ended");
         assert_eq!(last.job(), "j1");

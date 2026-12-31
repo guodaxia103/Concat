@@ -192,6 +192,20 @@ impl Book {
         self.inner().running.len()
     }
 
+    /// Signal only this job, even if another export has since taken the slot.
+    pub(crate) fn cancel_export(&self, job: &str) -> bool {
+        let inner = self.inner();
+        // Background jobs have no export destination or export slot.
+        if inner.states.get(job).is_none_or(|s| s.output.is_empty()) {
+            return false;
+        }
+        let Some(flag) = inner.running.get(job) else {
+            return false;
+        };
+        flag.store(true, Ordering::Relaxed);
+        true
+    }
+
     /// Raises every running job's stop flag. How many there were.
     pub(crate) fn cancel_all(&self) -> usize {
         let inner = self.inner();
@@ -239,6 +253,11 @@ mod tests {
         assert_eq!((done.width, done.height), (Some(16), Some(9)));
         assert_eq!(book.cancel_all(), 0, "a finished job has no flag to raise");
         assert!(book.status("j2").is_none());
+        let next = begun(&book, "j2");
+        assert!(!book.cancel_export("j1"));
+        assert!(!next.load(Ordering::Relaxed));
+        assert!(book.cancel_export("j2"));
+        assert!(next.load(Ordering::Relaxed));
     }
 
     #[test]

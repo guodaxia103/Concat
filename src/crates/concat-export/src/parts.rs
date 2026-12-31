@@ -160,8 +160,8 @@ fn record(folder: &Path, fingerprint: &str, done: usize) -> std::io::Result<()> 
 pub(crate) type Open = Arc<dyn Fn(&Path) -> Result<Encoder, Error> + Send + Sync>;
 
 /// The picture's writer, whole or in parts. Takes the frames in order and
-/// hands each to the part it belongs to, closing one part's encoder and
-/// opening the next at each boundary; drops the frames drawn only to warm
+/// hands each to the part it belongs to, opening its encoder on demand
+/// after the first part; drops the frames drawn only to warm
 /// up an export taken up part way.
 pub(crate) struct Split {
     /// Each part's file and its frames. Whole: one part, the destination.
@@ -332,6 +332,17 @@ impl Split {
         if index < self.keep_from {
             return true;
         }
+        // Opening a hardware encoder can block for seconds. Wait for the
+        // next part's first frame so the render loop can honour a cancel
+        // that arrived while the previous part was finishing.
+        if self.current.is_none()
+            && self.done < self.files.len()
+            && self.halt().is_none()
+            && let Err(error) = self.open_part(self.done)
+        {
+            self.stopped = Some((index, error));
+            return false;
+        }
         let Some((part, writer)) = self.current.as_mut() else {
             // Past the last part: nothing is drawn there.
             return true;
@@ -360,13 +371,6 @@ impl Split {
                 if let Err(error) = record(folder, fingerprint, self.done) {
                     log::warn!("export: could not note part {part} as written: {error}");
                 }
-            }
-            if part + 1 < self.files.len()
-                && self.halt().is_none()
-                && let Err(error) = self.open_part(part + 1)
-            {
-                self.stopped = Some((self.next, error));
-                return false;
             }
         }
         true
