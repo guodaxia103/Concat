@@ -20,7 +20,8 @@ slint::slint! {
     export { Transcript, TranscriptLineData, TranscriptStage, I18n }
     export component Desktop inherits Window {
         in property <length> pane-width: 332px;
-        TranscriptPage { x: 0; y: 0; width: root.pane-width; height: parent.height; task-rail: true; }
+        in property <bool> show-page: true;
+        if root.show-page: TranscriptPage { x: 0; y: 0; width: root.pane-width; height: parent.height; task-rail: true; }
         if Transcript.popup >= 0: TranscriptTools {
             x: 0; y: 0; width: parent.width; height: parent.height;
         }
@@ -572,6 +573,38 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
     press("好".into());
     press(slint::platform::Key::Return.into());
     assert_eq!(edits.borrow().len(), 1);
+    // No publication simulates a protected caption. Keep the input
+    // through a complete unmount and remount of the media tab.
+    let pending = page.get_edit_text();
+    assert_eq!(page.get_edit_row(), 0);
+    ui.set_show_page(false);
+    draw();
+    ui.set_show_page(true);
+    draw();
+    assert_eq!(page.get_edit_text(), pending);
+    assert_eq!(page.get_edit_row(), 0);
+    for bad in ["　 ".to_owned(), "字".repeat(257)] {
+        page.set_edit_text(bad.into());
+        draw();
+        press(slint::platform::Key::Return.into());
+        assert_eq!(edits.borrow().len(), 1);
+        assert_eq!(page.get_edit_row(), 0);
+    }
+    page.set_edit_text("字".repeat(256).into());
+    draw();
+    press(slint::platform::Key::Return.into());
+    assert_eq!(edits.borrow().len(), 2);
+    let mut corrected = slint::Model::row_data(&page.get_lines(), 0).unwrap();
+    corrected.text = page.get_edit_text();
+    page.set_lines(slint::ModelRc::new(slint::VecModel::from(vec![corrected])));
+    page.set_manuscript(page.get_edit_text());
+    draw();
+    assert_eq!(page.get_edit_row(), -1);
+    page.set_edit_row(0);
+    page.set_edit_text("pending".into());
+    page.set_turned(page.get_turned() + 1);
+    draw();
+    assert_eq!(page.get_edit_row(), -1);
     let edits = edits.borrow();
     assert_eq!(edits[0].0, 0);
     assert!(edits[0].1.contains('好') && edits[0].1.chars().count() == 5);

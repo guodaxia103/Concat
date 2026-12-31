@@ -60,6 +60,22 @@ export struct TranscriptShortData {
 export enum TranscriptStage { silent, looking, no-model, fetching, ready, listening, heard }
 
 export global Transcript {
+    // The editor rejects blank input, including spaces pasted by a Chinese IME.
+    public pure function has-text(text: string) -> bool {
+        return text.replace-all(" ", "").replace-all("　", "").replace-all("\n", "")
+            .replace-all("\u{d}", "").replace-all("\u{9}", "") != "";
+    }
+    public pure function valid-correction(text: string) -> bool {
+        return text.character-count <= 256 && self.has-text(text);
+    }
+
+    // The media pane unmounts on a tab switch. Keep only the pending edit
+    // on the per-window transcript, tied to its timeline and source row.
+    in-out property <int> edit-row: -1;
+    in-out property <string> edit-text;
+    in-out property <string> edit-original;
+    in-out property <string> edit-time;
+    changed turned => { self.edit-row = -1; self.edit-text = ""; }
     in property <int> open-request;
     in property <bool> recognizing-drop;
     in property <bool> stopped-drop;
@@ -785,17 +801,20 @@ export component TranscriptPage inherits Rectangle {
     resume := FocusScope { width: 0px; height: 0px; }
     property <bool> warn-length: true;
     property <int> limit: 8;
-    property <int> writing: -1;
-    property <string> draft;
-    property <bool> line-dirty: root.writing >= 0 && root.writing < Transcript.lines.length
-        && self.draft != Transcript.lines[self.writing].text;
+    property <int> writing <=> Transcript.edit-row;
+    property <string> draft <=> Transcript.edit-text;
+    property <bool> line-dirty: root.writing >= 0 && self.draft != Transcript.edit-original;
     property <bool> dirty: root.tool == 6 && root.line-dirty;
+    property <bool> same-row: root.writing >= 0 && root.writing < Transcript.lines.length
+        && Transcript.lines[root.writing].time == Transcript.edit-time
+        && Transcript.lines[root.writing].text == Transcript.edit-original;
+    property <bool> can-submit: root.same-row && Transcript.valid-correction(self.draft);
     function finish-line() {
-        if (self.line-dirty && self.draft != "") {
-            Transcript.toolbar-action(1,self.writing,0,self.draft);
-        } else if (!self.line-dirty) {
+        if (!self.line-dirty) {
             self.writing = -1;
             resume.focus();
+        } else if (self.can-submit) {
+            Transcript.toolbar-action(1,self.writing,0,self.draft);
         }
     }
     function write-line(i: int) {
@@ -803,7 +822,9 @@ export component TranscriptPage inherits Rectangle {
         self.writing = -1;
         Transcript.seek-row(i);
         if (Transcript.lines[i].text != "") {
-            self.draft = Transcript.lines[i].text;
+            Transcript.edit-time = Transcript.lines[i].time;
+            Transcript.edit-original = Transcript.lines[i].text;
+            self.draft = Transcript.edit-original;
             self.writing = i;
         }
     }
@@ -816,7 +837,10 @@ export component TranscriptPage inherits Rectangle {
     changed sequence => { self.show-removed = false; Transcript.dismiss(); self.writing = -1; self.tool = -1; }
     property <string> published-text: Transcript.manuscript;
     changed published-text => {
-        if (self.tool == 6 && self.writing >= 0) {
+        // Only the submitted row acknowledges a correction. A rejected
+        // command or a different row being published must not clear input.
+        if (self.dirty && self.writing < Transcript.lines.length
+            && Transcript.lines[self.writing].text == self.draft) {
             self.writing = -1;
             resume.focus();
         }
@@ -853,7 +877,10 @@ export component TranscriptPage inherits Rectangle {
         if (self.tool == 2) { Transcript.toolbar-action(2,0,0,""); }
     }
     background: Theme.dark ? #151719 : Theme.panel;
-    init => { Transcript.shown(true); }
+    init => {
+        if (self.line-dirty) { self.tool = 6; }
+        Transcript.shown(true);
+    }
 
     property <bool> busy: Transcript.stage == TranscriptStage.looking
         || Transcript.stage == TranscriptStage.listening
@@ -1557,8 +1584,12 @@ export component TranscriptPage inherits Rectangle {
             }
             if root.line-dirty: HorizontalLayout {
                 spacing: 6px; padding: 8px; alignment: end;
+                if !root.can-submit: Text {
+                    text: !root.same-row ? I18n.t("transcript.noReviewChange") : "\{root.draft.character-count}/256";
+                    color: #ff8078; font-size: 12px; overflow: elide; vertical-alignment: center;
+                }
                 ReviewAction { label: I18n.t("common.cancel"); clicked => { root.writing = -1; resume.focus(); } }
-                ReviewAction { primary: true; label: I18n.t("transcript.confirmBreaks"); enabled: root.draft != ""; clicked => { root.finish-line(); } }
+                ReviewAction { primary: true; label: I18n.t("transcript.confirmBreaks"); enabled: root.can-submit; clicked => { root.finish-line(); } }
             }
         }
         if root.has-text && root.tool == 5: HorizontalLayout {
