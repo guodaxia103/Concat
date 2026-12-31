@@ -210,6 +210,8 @@ struct DropHandler {
     /// Whether the window has been held to its screen yet: once, at its
     /// first event.
     fitted: bool,
+    #[cfg(any(target_os = "windows", test))]
+    redraw_on_restore: bool,
     /// Where the pointer last was, in logical pixels of the window: winit
     /// says where it moved, and a press says only that it happened.
     cursor: Option<(f32, f32)>,
@@ -280,6 +282,8 @@ impl DropHandler {
             wayland: None,
             wayland_tried: false,
             fitted: false,
+            #[cfg(any(target_os = "windows", test))]
+            redraw_on_restore: false,
             cursor: None,
             on_pressed_away: Box::new(on_pressed_away),
             on_focus_gained: Box::new(on_focus_gained),
@@ -297,6 +301,43 @@ impl DropHandler {
         if matches!(event, WindowEvent::Focused(true)) {
             (self.on_focus_gained)();
         }
+    }
+
+    /// A frameless Windows window can get a nonzero WM_SIZE when minimised.
+    /// Slint would resize the swap chain to that tiny client area and Windows
+    /// would stretch the corner of the editor across the restored window.
+    #[cfg(any(target_os = "windows", test))]
+    fn defer_windows_frame(
+        &mut self,
+        event: &WindowEvent,
+        minimized: bool,
+        client_size: impl FnOnce() -> slint::winit_030::winit::dpi::PhysicalSize<u32>,
+        request_redraw: impl FnOnce(),
+    ) -> bool {
+        match event {
+            WindowEvent::Resized(size) => {
+                // Slint handles zero sizes itself, including the occlusion change.
+                if size.width == 0 || size.height == 0 {
+                    self.redraw_on_restore = true;
+                    return false;
+                }
+                // A queued resize can arrive after IsIconic has gone false.
+                if minimized || *size != client_size() {
+                    self.redraw_on_restore = true;
+                    return true;
+                }
+                if std::mem::take(&mut self.redraw_on_restore) {
+                    // Ask winit directly. Slint may still have a redraw pending.
+                    request_redraw();
+                }
+            }
+            WindowEvent::RedrawRequested if minimized => {
+                self.redraw_on_restore = true;
+                return true;
+            }
+            _ => {}
+        }
+        false
     }
 }
 
@@ -399,6 +440,20 @@ impl CustomApplicationHandler for DropHandler {
         slint_window: Option<&slint::Window>,
         event: &WindowEvent,
     ) -> EventResult {
+        #[cfg(target_os = "windows")]
+        if matches!(
+            event,
+            WindowEvent::Resized(_) | WindowEvent::RedrawRequested
+        ) && let Some(window) = winit_window
+            && self.defer_windows_frame(
+                event,
+                window.is_minimized() == Some(true),
+                || window.inner_size(),
+                || window.request_redraw(),
+            )
+        {
+            return EventResult::PreventDefault;
+        }
         if !self.fitted
             && let Some(window) = winit_window
         {
@@ -943,6 +998,15 @@ pub fn is_maximized(window: &slint::Window) -> bool {
         .unwrap_or(false)
 }
 
+/// Read the native state even when a minimised resize was withheld from Slint.
+pub fn is_minimized(window: &slint::Window) -> bool {
+    use slint::winit_030::WinitWindowAccessor;
+    window
+        .with_winit_window(WinitWindow::is_minimized)
+        .flatten()
+        .unwrap_or_else(|| window.is_minimized())
+}
+
 /// Starts a window drag from the title strip.
 pub fn begin_drag(window: &slint::Window) {
     use slint::winit_030::WinitWindowAccessor;
@@ -1069,6 +1133,40 @@ mod tests {
         assert_eq!(at(1.0, 1.0), Some(ResizeDirection::NorthWest));
         assert_eq!(at(999.0, 799.0), Some(ResizeDirection::SouthEast));
         assert_eq!(at(6.0, 400.0), None);
+    }
+
+    #[test]
+    fn windows_keeps_the_last_frame_until_the_restored_client_size_arrives() {
+        use slint::winit_030::winit::dpi::PhysicalSize;
+
+        let mut handler = DropHandler::new(|_| {}, || {}, || {}, || {});
+        let redraws = std::cell::Cell::new(0);
+        let mut deferred = |event, minimized, client| {
+            handler.defer_windows_frame(
+                &event,
+                minimized,
+                || client,
+                || redraws.set(redraws.get() + 1),
+            )
+        };
+        let tiny = PhysicalSize::new(160, 28);
+        let restored = PhysicalSize::new(1920, 1040);
+        assert!(deferred(WindowEvent::Resized(tiny), true, tiny));
+        assert!(deferred(WindowEvent::RedrawRequested, true, tiny));
+        assert!(!deferred(WindowEvent::Focused(true), false, restored));
+        assert!(deferred(WindowEvent::Resized(tiny), false, restored));
+        assert_eq!(redraws.get(), 0);
+        assert!(!deferred(WindowEvent::Resized(restored), false, restored));
+        assert_eq!(redraws.get(), 1);
+        assert!(!deferred(WindowEvent::RedrawRequested, false, restored));
+        // A genuine resize is accepted even at the same size as the icon.
+        assert!(!deferred(WindowEvent::Resized(tiny), false, tiny));
+        assert_eq!(redraws.get(), 1);
+
+        let zero = PhysicalSize::new(0, 0);
+        assert!(!deferred(WindowEvent::Resized(zero), true, zero));
+        assert!(!deferred(WindowEvent::Resized(restored), false, restored));
+        assert_eq!(redraws.get(), 2);
     }
 
     /// The handler's focus callback runs once for each time the window

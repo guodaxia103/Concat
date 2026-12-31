@@ -423,17 +423,22 @@ impl Studio {
         layout.variants.clone_from(&self.layout_variants);
         layout.wide = Some(wide.to_saved());
         layout.compact = Some(compact.to_saved());
-        let maximized = crate::platform::is_maximized(window);
-        layout.maximized = maximized;
-        // A maximised, full-screen or minimised window's size is not the
-        // one to come back to; the last ordinary size is kept instead.
-        let size = window.size().to_logical(window.scale_factor());
-        if !maximized && !window.is_fullscreen() && size.width >= 320.0 && size.height >= 240.0 {
-            layout.width = Some(size.width);
-            layout.height = Some(size.height);
-            let position = window.position();
-            layout.x = Some(position.x);
-            layout.y = Some(position.y);
+        // While minimised, Windows reports an off-screen position and clears
+        // the maximised flag, even when Slint still has the last ordinary size.
+        if !crate::platform::is_minimized(window) {
+            layout.maximized = crate::platform::is_maximized(window);
+            let size = window.size().to_logical(window.scale_factor());
+            if !layout.maximized
+                && !window.is_fullscreen()
+                && size.width >= 320.0
+                && size.height >= 240.0
+            {
+                layout.width = Some(size.width);
+                layout.height = Some(size.height);
+                let position = window.position();
+                layout.x = Some(position.x);
+                layout.y = Some(position.y);
+            }
         }
         if self.prefs.layout.as_ref() != Some(&layout) {
             self.prefs.layout = Some(layout);
