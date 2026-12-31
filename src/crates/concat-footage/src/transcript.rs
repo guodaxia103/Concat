@@ -124,13 +124,19 @@ const MOST: usize = 60;
 /// file's sound forwards, in order of time.
 pub fn clips(model: &Model, sequence: SequenceId) -> Vec<(ItemId, Source)> {
     let mut found = Vec::new();
-    for (lane, lane_of) in model.lanes.index().of(sequence) {
-        let _ = lane_of;
+    for (lane, _) in model.lanes.index().of(sequence) {
+        if model.lanes.get(lane).is_none_or(|l| l.muted) {
+            continue;
+        }
         for (id, start, _) in model.items.index().on_lane(lane) {
-            let Some(cut) = model.items.get(id).and_then(|item| cut_of(item)) else {
+            let Some(item) = model.items.get(id) else {
                 continue;
             };
-            let sounds = matches!(cut.take, Take::Whole | Take::Sound)
+            let Some(cut) = cut_of(item) else {
+                continue;
+            };
+            let sounds = !item.sound.muted
+                && matches!(cut.take, Take::Whole | Take::Sound)
                 && model.media.get(cut.media).is_some_and(|m| m.has_sound);
             if sounds {
                 found.push((start, id, (cut.media, cut.stream)));
@@ -431,6 +437,35 @@ mod tests {
                 words.join(" ")
             })
             .collect()
+    }
+
+    #[test]
+    fn muted_clips_and_lanes_do_not_repeat_cached_speech() {
+        let (mut doc, seq, facts) = talk("once");
+        let (id, (media, _)) = clips(doc.tables(), seq)[0];
+        let overlay: ItemId = run(
+            &mut doc,
+            Command::AddClipAtFirstFree {
+                media,
+                start: Tick::ZERO,
+            },
+        );
+        let lane = doc.tables().items.get(overlay).unwrap().lane;
+        for (item_mute, lane_mute) in [(true, false), (false, true), (false, false)] {
+            let mut d = doc.begin("Mix", concat_doc::Origin(0));
+            d.items
+                .update(overlay, |i| i.sound.muted = item_mute)
+                .unwrap();
+            d.lanes.update(lane, |l| l.muted = lane_mute).unwrap();
+            doc = d.commit().unwrap().into_document();
+            let heard = lines(doc.tables(), seq, &facts);
+            if item_mute || lane_mute {
+                assert_eq!(text(&heard), ["once"]);
+                assert_eq!(heard[0].words[0].spot.clip, id);
+            } else {
+                assert_eq!(text(&heard), ["once", "once"]);
+            }
+        }
     }
 
     #[test]
