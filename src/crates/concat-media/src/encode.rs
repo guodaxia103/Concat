@@ -1126,8 +1126,13 @@ fn open_video(
             implied_kbps(options.codec, options.crf, width, height, rate)
         };
         video.set_bit_rate(ceiling(kbps) as usize * 1000);
-        // Two seconds between keyframes, where MediaCodec's own default
-        // is one per second rounded from a GOP of twelve frames.
+    }
+    // Give hardware H.264 the same two-second seek points as the CPU
+    // encoders. Quick Sync's default can leave a short clip with just one.
+    if family.steered_by_bitrate()
+        || (options.codec == VideoCodec::H264
+            && matches!(family, Family::Qsv | Family::Nvenc | Family::Amf))
+    {
         video.set_gop((fps.round().max(1.0) * 2.0) as u32);
     }
     // VideoToolbox reads a quality from the context alone, as `-q:v` puts
@@ -1317,14 +1322,14 @@ fn open_video(
                 "codec_name" => component,
             },
         },
-        // Microsoft's software encoder, through Media Foundation. An
-        // average is held as a peak-constrained VBR: the target, the
-        // ceiling and the buffer on the context (above) are what it keeps
-        // to. Unconstrained VBR, the mode it had, ignores the ceiling and
-        // the buffer by definition, and holds to the target only loosely.
+        // Media Foundation's peak-constrained H.264 can spend far below
+        // the target on short clips. Low-delay VBR responds within the
+        // first GOP and still lets quiet pictures cost less.
         _ if family == Family::MediaFoundation => ffmpeg::dict! {
             "rate_control" => if cbr {
                 "cbr"
+            } else if average && options.codec == VideoCodec::H264 {
+                "ld_vbr"
             } else if average {
                 "pc_vbr"
             } else {
@@ -1414,6 +1419,13 @@ fn open_video(
             _ => {}
         }
     }
+    // On Windows, concurrent Quick Sync session creation can crash inside
+    // the Intel D3D11 driver. Only serialise the open, never encoding frames.
+    #[cfg(windows)]
+    let _qsv_open = {
+        static OPEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        (family == Family::Qsv).then(|| OPEN.lock().unwrap_or_else(|e| e.into_inner()))
+    };
     ffi::begin();
     let encoder = video
         .open_with(settings)

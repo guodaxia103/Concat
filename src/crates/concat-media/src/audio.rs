@@ -1578,8 +1578,23 @@ struct Feed<'a> {
     path: &'a Path,
     next: Option<ffmpeg::Packet>,
     done: bool,
-    /// When the packet last written stops showing, in seconds.
+    /// Furthest presentation end of any packet written, in seconds.
     end: Rational,
+}
+
+// Packets arrive in decode order. A trailing B-frame can be shown before
+// the preceding reference frame, but must never shorten the other stream.
+fn presentation_end(
+    previous: Rational,
+    packet: &ffmpeg::Packet,
+    base: ffmpeg::Rational,
+) -> Rational {
+    packet
+        .pts()
+        .or(packet.dts())
+        .and_then(|start| start.checked_add(packet.duration()))
+        .and_then(|end| ffi::seconds(end, base))
+        .map_or(previous, |end| previous.max(end))
 }
 
 impl<'a> Feed<'a> {
@@ -1644,11 +1659,7 @@ impl<'a> Feed<'a> {
         let Some(mut packet) = self.next.take() else {
             return Ok(());
         };
-        if let Some(ticks) = packet.pts().or(packet.dts())
-            && let Some(end) = ffi::seconds(ticks + packet.duration(), self.from)
-        {
-            self.end = end;
-        }
+        self.end = presentation_end(self.end, &packet, self.from);
         packet.set_stream(self.stream);
         packet.rescale_ts(self.from, self.to);
         packet.set_position(-1);
@@ -1661,6 +1672,20 @@ impl<'a> Feed<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trailing_b_frames_do_not_move_the_mux_cutoff_backwards() {
+        let base = ffmpeg::Rational::new(1, 30);
+        let mut end = Rational::ZERO;
+        let mut packet = ffmpeg::Packet::empty();
+        packet.set_duration(1);
+        for (dts, pts) in [(113, 115), (114, 119), (115, 118), (116, 117)] {
+            packet.set_dts(Some(dts));
+            packet.set_pts(Some(pts));
+            end = presentation_end(end, &packet, base);
+        }
+        assert_eq!(end, ffi::seconds(120, base).unwrap());
+    }
 
     fn clip(path: &str) -> AudioClip {
         AudioClip {

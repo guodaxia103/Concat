@@ -208,6 +208,9 @@ mod tests {
         if play == "silent" {
             std::process::exit(0);
         }
+        // With one test thread libtest prints "test ... " without a newline.
+        // Start the protocol on its own line, just as the real helper does.
+        say("");
         say(GREETING);
         for name in ["a", "b", "c"] {
             if skip.split(',').any(|skipped| skipped == name) {
