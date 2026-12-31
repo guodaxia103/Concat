@@ -4,6 +4,7 @@
 import { Theme } from "../theme/theme.slint";
 import { Fmt } from "../util.slint";
 import { NumberField } from "number-field.slint";
+import { SliderStyle, SliderThumb } from "slider.slint";
 
 // A colour picker of the kind a grading suite has, and nothing less: a
 // saturation-value square under a hue strip, an alpha strip when the colour
@@ -148,12 +149,10 @@ export component ColorPicker inherits VerticalLayout {
             #ff0000 0%, #ffff00 16.667%, #00ff00 33.333%, #00ffff 50%,
             #0000ff 66.667%, #ff00ff 83.333%, #ff0000 100%);
 
-        Rectangle {
-            x: root.hue / 360 * hue-strip.width - self.width / 2;
-            y: -2px;
-            width: 8px;
-            height: 16px;
-            border-radius: 4px;
+        SliderThumb {
+            x: SliderStyle.inset + root.hue / 360 * (parent.width - 2 * SliderStyle.inset) - self.width / 2;
+            y: (parent.height - self.height) / 2;
+            live: true;
             border-width: 2px;
             border-color: #ffffff;
             background: root.pure-hue;
@@ -164,7 +163,8 @@ export component ColorPicker inherits VerticalLayout {
             pointer-event(event) => {
                 if (event.kind == PointerEventKind.down
                     || (event.kind == PointerEventKind.move && self.pressed)) {
-                    root.hue = Fmt.clamp(self.mouse-x / self.width, 0, 0.99999) * 360;
+                    root.hue = Fmt.clamp((self.mouse-x - SliderStyle.inset)
+                        / Math.max(1px, self.width - 2 * SliderStyle.inset), 0, 0.99999) * 360;
                     root.compose();
                 }
             }
@@ -191,12 +191,10 @@ export component ColorPicker inherits VerticalLayout {
                 root.opaque.with-alpha(0) 0%, root.opaque 100%);
         }
 
-        Rectangle {
-            x: root.alpha-v * parent.width - self.width / 2;
-            y: -2px;
-            width: 8px;
-            height: 16px;
-            border-radius: 4px;
+        SliderThumb {
+            x: SliderStyle.inset + root.alpha-v * (parent.width - 2 * SliderStyle.inset) - self.width / 2;
+            y: (parent.height - self.height) / 2;
+            live: true;
             border-width: 2px;
             border-color: #ffffff;
             background: root.opaque;
@@ -207,7 +205,8 @@ export component ColorPicker inherits VerticalLayout {
             pointer-event(event) => {
                 if (event.kind == PointerEventKind.down
                     || (event.kind == PointerEventKind.move && self.pressed)) {
-                    root.alpha-v = Fmt.clamp(self.mouse-x / self.width, 0, 1);
+                    root.alpha-v = Fmt.clamp((self.mouse-x - SliderStyle.inset)
+                        / Math.max(1px, self.width - 2 * SliderStyle.inset), 0, 1);
                     root.compose();
                 }
             }

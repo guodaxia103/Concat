@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Concat contributors
+
+import { Theme } from "../theme/theme.slint";
+
+// Keep pointer travel independent of the thumb's hover animation. The
+// parameter, level and seek controls each own their value conversion.
+export global SliderStyle {
+    out property <length> inset: 6px;
+    out property <length> thickness: 2px;
+    out property <color> track: Theme.line-strong;
+    out property <color> ink: Theme.fg;
+}
+
+export component SliderThumb inherits Rectangle {
+    in property <bool> live;
+    in property <bool> pressed;
+    width: root.pressed || root.live ? 12px : 6px;
+    height: self.width;
+    border-radius: self.width / 2;
+    background: SliderStyle.ink;
+    animate width { duration: 90ms; easing: ease-out; }
+}

@@ -492,7 +492,7 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
             top + ys.next_back().expect("clipped control")
         };
         let check = center(18, [0x25, 0x49, 0xf6]);
-        let action = center(92, [0x28, 0x2b, 0x30]);
+        let action = center(92, [0x19, 0x19, 0x1b]);
         assert!(check.abs_diff(action) <= 2, "misaligned at width {width}");
         // Header ends at 44, divider at 86. Sums are twice the pixel centre.
         assert!(

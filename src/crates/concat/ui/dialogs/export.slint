@@ -6,6 +6,7 @@ import { Theme } from "../theme/theme.slint";
 import { Glyph, Icon } from "../icons.slint";
 import { Button, CopyChip, DialogRow, DialogSection, Field, Progress } from "../primitives/modal.slint";
 import { NumberField } from "../primitives/number-field.slint";
+import { SliderStyle, SliderThumb } from "../primitives/slider.slint";
 import { Select } from "../primitives/select.slint";
 import { Switch } from "../inspector/controls.slint";
 import { PaneScroll } from "../workspace/pane.slint";
@@ -185,46 +186,49 @@ component PreviewSection inherits DialogSection {
     }
 
     // The scrub strip: the playhead's share of the cut, dragged.
-    Rectangle {
+    seek-strip := Rectangle {
         height: 24px;
+        property <length> travel: Math.max(1px, self.width - 2 * SliderStyle.inset);
+        property <length> position: SliderStyle.inset + self.travel * root.share;
+        function seek-at(x: length) {
+            root.seek(Math.clamp((x - SliderStyle.inset) / self.travel, 0, 1) * root.duration);
+        }
 
         track := Rectangle {
             x: 0;
             y: (parent.height - self.height) / 2;
             width: parent.width;
-            height: 4px;
-            border-radius: 2px;
-            background: Theme.line-strong;
+            height: SliderStyle.thickness;
+            border-radius: self.height / 2;
+            background: SliderStyle.track;
 
             Rectangle {
                 x: 0;
                 y: 0;
-                width: parent.width * root.share;
+                width: seek-strip.position;
                 height: parent.height;
                 border-radius: 2px;
-                background: Theme.accent;
+                background: SliderStyle.ink;
             }
         }
 
-        Rectangle {
-            x: track.width * root.share - self.width / 2;
+        SliderThumb {
+            x: parent.position - self.width / 2;
             y: (parent.height - self.height) / 2;
-            width: 12px;
-            height: 12px;
-            border-radius: 6px;
-            background: Theme.accent;
+            live: seek-touch.has-hover;
+            pressed: seek-touch.pressed;
         }
 
-        TouchArea {
+        seek-touch := TouchArea {
             mouse-cursor: pointer;
             pointer-event(event) => {
-                if (event.kind == PointerEventKind.down) {
-                    root.seek(Math.clamp(self.mouse-x / self.width, 0, 1) * root.duration);
+                if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                    parent.seek-at(self.mouse-x);
                 }
             }
             moved => {
                 if (self.pressed) {
-                    root.seek(Math.clamp(self.mouse-x / self.width, 0, 1) * root.duration);
+                    parent.seek-at(self.mouse-x);
                 }
             }
         }

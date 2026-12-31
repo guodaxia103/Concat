@@ -21,7 +21,8 @@
 
 import { I18n } from "../i18n.slint";
 import { Theme } from "../theme/theme.slint";
-import { Fmt } from "../util.slint";
+import { Fmt, Gesture } from "../util.slint";
+import { SliderStyle, SliderThumb } from "../primitives/slider.slint";
 import { Glyph, Icon } from "../icons.slint";
 import { NumberField } from "../primitives/number-field.slint";
 import { Wave } from "../primitives/wave.slint";
@@ -144,7 +145,7 @@ export component GainFader inherits VerticalLayout {
     fader := Rectangle {
         height: 28px;
 
-        property <length> inset: 7px;
+        property <length> inset: SliderStyle.inset;
         property <length> usable: Math.max(1px, self.width - 2 * self.inset);
         property <float> at: root.place(root.value);
         property <length> unity-x: self.inset + self.usable * 0.75;
@@ -159,11 +160,9 @@ export component GainFader inherits VerticalLayout {
         Rectangle {
             y: (parent.height - self.height) / 2;
             width: parent.width;
-            height: 6px;
-            border-radius: 3px;
-            border-width: 1px;
-            border-color: Theme.line;
-            background: Theme.well;
+            height: SliderStyle.thickness;
+            border-radius: self.height / 2;
+            background: SliderStyle.track;
             clip: true;
 
             Rectangle {
@@ -200,40 +199,29 @@ export component GainFader inherits VerticalLayout {
             background: Theme.fg-muted;
         }
 
-        Rectangle {
+        SliderThumb {
             x: fader.grip-x - self.width / 2;
             y: (parent.height - self.height) / 2;
-            width: 13px;
-            height: touch.pressed ? 24px : touch.has-hover ? 22px : 20px;
-            border-radius: Theme.r-xs;
-            border-width: 1px;
-            border-color: Theme.grip-edge;
-            background: touch.pressed ? Theme.grip-active : Theme.grip;
-            drop-shadow-blur: 3px;
-            drop-shadow-offset-y: 1px;
-            drop-shadow-color: Theme.grip-edge;
-
-            animate height, background { duration: 100ms; easing: cubic-bezier(0.4, 0, 0.2, 1); }
-
-            // A centre line on the cap, as a fader's has.
-            Rectangle {
-                x: (parent.width - self.width) / 2;
-                y: 4px;
-                width: 1px;
-                height: parent.height - 8px;
-                background: Theme.grip-edge;
-            }
+            live: touch.has-hover;
+            pressed: touch.pressed;
         }
 
         touch := TouchArea {
-            mouse-cursor: ew-resize;
+            mouse-cursor: pointer;
+            property <bool> dragging;
             pointer-event(event) => {
                 if (event.kind == PointerEventKind.down
                     && event.button == PointerEventButton.left) {
+                    self.dragging = true;
+                    Gesture.held(true);
                     fader.apply-at(self.mouse-x);
+                } else if (self.dragging && (event.kind == PointerEventKind.up
+                    || event.kind == PointerEventKind.cancel)) {
+                    self.dragging = false;
+                    Gesture.held(false);
                 }
             }
-            moved => { fader.apply-at(self.mouse-x); }
+            moved => { if (self.dragging) { fader.apply-at(self.mouse-x); } }
             double-clicked => { root.settle(0); }
         }
     }

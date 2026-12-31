@@ -21,12 +21,13 @@ slint::slint! {
     export component Desktop inherits Window {
         callback font(string);
         callback size(float);
+        in property <int> canvas-height: 1920;
         in property <string> content: "剪辑一条";
         ConfigPane {
             width: parent.width;
             height: parent.height;
             selected: {present: true, kind: text, id: "caption", content: root.content,
-                frame-width: 1080, frame-height: 1920, font-family: "Arial", font-size: 80 / 1920.0, scale: 1, text-opacity: 1, line-height: 1.2, fill: #fff};
+                frame-width: 1080, frame-height: root.canvas-height, font-family: "Arial", font-size: 80.0 / root.canvas-height, scale: 1, text-opacity: 1, line-height: 1.2, fill: #fff};
             clip-set-text(field, value) => { root.font(value); }
             clip-set(field, value) => {
                 if (field == ClipField.font-size) { root.size(value); }
@@ -125,10 +126,50 @@ fn caption_inspector_switches_pages_and_applies_a_font_without_changing_the_word
     });
     draw();
     assert!((size.get() * 1920.0 - 81.0).abs() < 0.001, "{}", size.get());
-    // The slider also lands on a whole output pixel.
-    click(131., 174.);
-    assert!((0.24..0.27).contains(&size.get()));
-    assert!((size.get() * 1920.0 - (size.get() * 1920.0).round()).abs() < 0.001);
+    // 294px pane, 14px margins, 60px label, 12px gap and 68px field.
+    // The 126px rail has a 6px thumb inset at both ends.
+    let pixels = || size.get() * ui.get_canvas_height() as f32;
+    for height in [720, 1080, 3840, 1920] {
+        ui.set_canvas_height(height);
+        draw();
+        let h = height as f32;
+        let min = (h * 0.01).ceil();
+        let max = (h * 0.5).floor();
+        for expected in [min, (h * 0.09).round(), 500_f32.min(max), max] {
+            let x = 80.0 + (expected - min) / (max - min) * 114.0;
+            clock.set(clock.get() + 1000);
+            click(x, 174.);
+            assert!(
+                (pixels() - expected).abs() < 0.001,
+                "height {h}, x {x}: {}",
+                pixels()
+            );
+        }
+    }
+    // One held gesture can reach both ends. A double click restores 9% of
+    // frame height, the document default, regardless of the drag range.
+    clock.set(clock.get() + 1000);
+    let button = PointerEventButton::Left;
+    let position = LogicalPosition::new(76., 174.);
+    ui.window()
+        .dispatch_event(WindowEvent::PointerPressed { position, button });
+    assert!((pixels() - 20.).abs() < 0.001);
+    let position = LogicalPosition::new(198., 174.);
+    ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position });
+    ui.window()
+        .dispatch_event(WindowEvent::PointerReleased { position, button });
+    assert!((pixels() - 960.).abs() < 0.001);
+    let position = LogicalPosition::new(118., 174.);
+    for delay in [1000, 100] {
+        clock.set(clock.get() + delay);
+        slint::platform::update_timers_and_animations();
+        ui.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        ui.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+    }
+    assert!((pixels() - 173.).abs() < 0.001, "reset: {}", pixels());
     click(263., 639.);
     assert_eq!(scope.get(), Some(false));
     click(147., 71.);

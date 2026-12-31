@@ -28,7 +28,7 @@ export component NumberField inherits Rectangle {
     in property <Glyph> prefix-glyph: Glyph.none;
     /// appended to the displayed number, e.g. `%` or `s`
     in property <string> suffix;
-    /// The unit as a segment on the trailing edge, set apart and muted,
+    /// The unit on the trailing edge, set apart and muted,
     /// the way a search field wears its glass: `K`, `%`, `EV`. The number
     /// stays a bare number, so typing never has to fight a suffix.
     in property <string> unit;
@@ -40,8 +40,13 @@ export component NumberField inherits Rectangle {
     /// siblings where the ones that were should stand out.
     in property <bool> quiet: false;
     /// The corners, a side at a time; see Field.
-    in property <length> radius-left: Theme.r;
-    in property <length> radius-right: Theme.r;
+    in property <length> radius-left: Theme.r-sm;
+    in property <length> radius-right: Theme.r-sm;
+    in property <bool> compact: false;
+    in property <string> field-label;
+
+    callback release();
+    release => { Focus.release(); }
 
     callback changed(value: float);
     callback keyframe-toggled(on: bool);
@@ -69,18 +74,18 @@ export component NumberField inherits Rectangle {
     property <length> keyframe-slot: root.keyframe ? 27px : 0px;
 
     height: Theme.h;
-    min-width: 44px;
+    min-width: root.compact ? 38px : 44px;
     horizontal-stretch: 1;
     border-top-left-radius: root.radius-left;
     border-bottom-left-radius: root.radius-left;
     border-top-right-radius: root.radius-right;
     border-bottom-right-radius: root.radius-right;
-    // The unit segment is square-cornered; the field's own radius cuts it.
-    clip: root.unit != "";
     opacity: root.enabled ? 1.0 : 0.45;
-    background: (ti.has-focus || (scrub.has-hover && root.enabled)) ? Theme.field-hover : Theme.field;
-
-    animate background { duration: 120ms; easing: cubic-bezier(0.4, 0, 0.2, 1); }
+    background: Theme.dark ? Theme.well : Theme.field;
+    border-width: 1px;
+    border-color: ti.has-focus ? Theme.accent
+        : scrub.has-hover && root.enabled ? Theme.fg-dim : Theme.line-strong;
+    animate border-color { duration: 100ms; easing: ease-out; }
 
     // The TextInput's own `text` binding is dropped the first time it is
     // assigned, so keep it in step with the value explicitly from here on.
@@ -101,9 +106,9 @@ export component NumberField inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: 8px;
-        padding-right: root.unit != "" ? 0px : 4px;
-        spacing: 5px;
+        padding-left: root.compact ? 3px : 8px;
+        padding-right: root.compact ? 3px : root.unit != "" ? 7px : 4px;
+        spacing: 3px;
 
         if root.prefix != "": Text {
             text: root.prefix;
@@ -122,6 +127,9 @@ export component NumberField inherits Rectangle {
         }
 
         ti := TextInput {
+            accessible-label: root.field-label;
+            horizontal-alignment: root.compact ? center : left;
+            input-type: root.compact ? InputType.number : InputType.text;
             horizontal-stretch: 1;
             text: root.display;
             color: root.quiet && !self.has-focus ? Theme.fg-dim : Theme.fg;
@@ -140,20 +148,20 @@ export component NumberField inherits Rectangle {
                     self.text = root.display;
                     self.select-all();
                 } else {
-                    root.apply(root.parse(self.text), false);
+                    if (self.text != root.display) { root.apply(root.parse(self.text), false); }
                     self.text = root.display;
                 }
             }
 
             accepted => {
-                Focus.release();
+                root.release();
             }
 
             key-pressed(event) => {
                 if (event.text == Key.Escape) {
                     // put the untouched display back, so the blur commits a no-op
                     self.text = root.display;
-                    Focus.release();
+                    root.release();
                     return EventResult.accept;
                 }
                 if (event.text == Key.UpArrow || event.text == Key.DownArrow) {
@@ -210,27 +218,13 @@ export component NumberField inherits Rectangle {
             }
         }
 
-        // The unit, in its own quiet segment: a hairline, a slightly
-        // darker ground, dim text. It is not a control and does not look
-        // like one; the scrub still runs across it.
-        if root.unit != "": Rectangle {
-            width: unit-label.preferred-width + 14px;
-            background: Theme.well;
-            Rectangle {
-                x: 0;
-                width: 1px;
-                background: Theme.line;
-            }
-            unit-label := Text {
-                text: root.unit;
-                color: Theme.fg-dim;
-                font-family: Theme.font-technical;
-                font-size: Theme.fs-sm;
-                vertical-alignment: center;
-                horizontal-alignment: center;
-                width: parent.width;
-                height: parent.height;
-            }
+        if root.unit != "": Text {
+            text: root.unit;
+            color: Theme.fg-muted;
+            font-family: Theme.font-technical;
+            font-size: Theme.fs-sm;
+            vertical-alignment: center;
+            horizontal-stretch: 0;
         }
     }
 
@@ -247,31 +241,35 @@ export component NumberField inherits Rectangle {
 
         property <float> origin;
         property <bool> travelled;
+        property <bool> dragging;
         property <bool> shift;
         property <bool> alt;
 
         pointer-event(event) => {
             self.shift = event.modifiers.shift;
             self.alt = event.modifiers.alt;
-            if (event.kind == PointerEventKind.down) {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                self.dragging = true;
                 self.origin = root.value;
                 self.travelled = false;
                 Gesture.held(true);
-            } else if (event.kind == PointerEventKind.up) {
+            } else if (self.dragging && event.kind == PointerEventKind.up) {
+                self.dragging = false;
                 Gesture.held(false);
                 if (!self.travelled) {
                     ti.focus();
                 }
-            } else if (event.kind == PointerEventKind.cancel) {
+            } else if (self.dragging && event.kind == PointerEventKind.cancel) {
+                self.dragging = false;
                 Gesture.held(false);
             }
         }
 
         moved => {
-            if (Math.abs((self.mouse-x - self.pressed-x) / 1px) > 3) {
+            if (self.dragging && Math.abs((self.mouse-x - self.pressed-x) / 1px) > 3) {
                 self.travelled = true;
             }
-            if (self.travelled) {
+            if (self.dragging && self.travelled) {
                 let raw = self.origin
                     + ((self.mouse-x - self.pressed-x) / root.px-per-step)
                         * root.step * (self.shift ? 10 : self.alt ? 0.1 : 1);
@@ -282,6 +280,6 @@ export component NumberField inherits Rectangle {
 
     FocusRing {
         active: ti.has-focus;
-        radius: Theme.r;
+        radius: Theme.r-sm;
     }
 }

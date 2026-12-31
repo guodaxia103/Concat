@@ -7,6 +7,7 @@
 
 import { ListView } from "std-widgets.slint";
 import { FlickScrollbar } from "../primitives/scrollbar.slint";
+import { NumberField } from "../primitives/number-field.slint";
 import { I18n } from "../i18n.slint";
 import { Theme } from "../theme/theme.slint";
 import { Glyph, Icon } from "../icons.slint";
@@ -1375,41 +1376,18 @@ export component TranscriptPage inherits Rectangle {
                     checked: root.warn-length;
                     toggled => { resume.focus(); root.warn-length = !root.warn-length; }
                 }
-                number := Rectangle {
+                number := NumberField {
                     x: warning.x + warning.width + 5px;
                     y: warning.y + (warning.height - self.height) / 2;
-                    width: 39px; height: 24px; border-radius: 4px;
-                    background: root.warn-length ? Manuscript.rule : transparent;
-                    border-color: digits.has-focus ? #527bff : Theme.line-strong;
-                    border-width: 1px;
-                    digits := TextInput {
-                        x: 4px; width: parent.width - 8px;
-                        enabled: root.warn-length;
-                        text: "\{root.limit}";
-                        input-type: InputType.number;
-                        single-line: true;
-                        font-size: 13px;
-                        color: self.enabled ? Manuscript.ink : Theme.fg-dim;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                        accessible-label: I18n.t("transcript.lengthWarning");
-                        changed has-focus => {
-                            if (self.has-focus) { self.select-all(); }
-                            else {
-                                if (self.text.is-float()) { root.limit = Math.clamp(Math.round(self.text.to-float()), 4, 24); }
-                                self.text = "\{root.limit}";
-                            }
-                        }
-                        accepted => { resume.focus(); }
-                        key-pressed(e) => {
-                            if (e.text == Key.Escape) {
-                                self.text = "\{root.limit}";
-                                resume.focus();
-                                return accept;
-                            }
-                            return reject;
-                        }
-                    }
+                    width: 39px; height: 24px;
+                    compact: true;
+                    enabled: root.warn-length;
+                    field-label: I18n.t("transcript.lengthWarning");
+                    minimum: 4;
+                    maximum: 24;
+                    value: root.limit;
+                    changed(v) => { root.limit = round(v); }
+                    release => { resume.focus(); }
                 }
                 history-option := ReviewOption {
                     visible: options.history;

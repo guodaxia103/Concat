@@ -6,6 +6,7 @@ import { Theme } from "../theme/theme.slint";
 import { Fmt, Focus, Gesture } from "../util.slint";
 import { Glyph, Icon } from "../icons.slint";
 import { NumberField } from "../primitives/number-field.slint";
+import { SliderStyle, SliderThumb } from "../primitives/slider.slint";
 import { ColorPicker } from "../primitives/color-picker.slint";
 import { IconButton } from "../primitives/panel.slint";
 import { Tip } from "../primitives/tooltip.slint";
@@ -137,18 +138,7 @@ export global InspectorFmt {
     }
 }
 
-// The one slider: a hairline track with a raised chip you push along it.
 // Click to jump, drag to ride, double-click to reset.
-//
-// It is a *control*, not a field: mostly air, the dragger the only solid
-// thing in it, and one of them in a section says this is the setting the
-// section is about. Volume is that. A chorus's wet/dry is not - a knob
-// like that is its number field alone, which scrubs on a drag.
-//
-// The dragger is a chip and not a bead: flat sides land on a value. It is
-// light rather than accent-coloured because the fill it slides over is
-// already the accent, and a dragger in the colour of the thing behind it
-// stops being a dragger.
 export component Rail inherits Rectangle {
     in-out property <float> value;
     in property <float> minimum: 0;
@@ -170,7 +160,7 @@ export component Rail inherits Rectangle {
     property <float> span: Math.max(root.maximum - root.minimum, 0.000001);
     /// Half the dragger, so it stays inside the track at both ends and the
     /// value under the pointer is the value under the dragger's middle.
-    property <length> inset: 5.5px;
+    property <length> inset: SliderStyle.inset;
     property <length> usable: Math.max(1px, root.width - 2 * root.inset);
     property <float> percent: Fmt.clamp((root.value - root.minimum) / root.span, 0, 1);
     property <float> rest-at: Fmt.clamp((root.origin - root.minimum) / root.span, 0, 1);
@@ -191,16 +181,12 @@ export component Rail inherits Rectangle {
             + Fmt.clamp((at - root.inset) / root.usable, 0, 1) * root.span);
     }
 
-    // The track. Four pixels and a hairline: enough to read as a groove, not
-    // enough to compete with the dragger for the eye.
     track := Rectangle {
         y: (parent.height - self.height) / 2;
         width: parent.width;
-        height: 4px;
-        border-radius: 2px;
-        border-width: 1px;
-        border-color: Theme.line;
-        background: Theme.well;
+        height: SliderStyle.thickness;
+        border-radius: self.height / 2;
+        background: SliderStyle.track;
 
         // Runs to the dragger's middle rather than to its near edge, so the
         // fill and the chip meet instead of leaving a gap that grows with
@@ -212,7 +198,7 @@ export component Rail inherits Rectangle {
             width: root.centred ? Math.abs((self.to - root.rest-x) / 1px) * 1px : self.to;
             height: parent.height;
             border-radius: parent.border-radius;
-            background: Theme.accent;
+            background: SliderStyle.ink;
         }
     }
 
@@ -225,40 +211,32 @@ export component Rail inherits Rectangle {
         background: Theme.fg-dim;
     }
 
-    grip := Rectangle {
+    grip := SliderThumb {
         x: root.inset + root.usable * root.percent - self.width / 2;
         y: (parent.height - self.height) / 2;
-        width: 11px;
-        // Grows under the pointer: the chip is small enough that the target
-        // wants confirming, and the growth is the confirmation.
-        height: touch.pressed ? 22px : (root.live ? 20px : 18px);
-        border-radius: Theme.r-xs;
-        border-width: 1px;
-        border-color: Theme.grip-edge;
-        background: touch.pressed ? Theme.grip-active : Theme.grip;
-        drop-shadow-blur: 3px;
-        drop-shadow-offset-y: 1px;
-        drop-shadow-color: Theme.grip-edge;
-
-        animate height, background { duration: 100ms; easing: cubic-bezier(0.4, 0, 0.2, 1); }
+        live: root.live;
+        pressed: touch.pressed;
     }
 
     touch := TouchArea {
         enabled: root.enabled;
-        mouse-cursor: ew-resize;
+        mouse-cursor: pointer;
+        property <bool> dragging;
 
         pointer-event(event) => {
             if (event.kind == PointerEventKind.down
                 && event.button == PointerEventButton.left) {
+                self.dragging = true;
                 Gesture.held(true);
                 root.apply-at(self.mouse-x);
-            } else if (event.kind == PointerEventKind.up
-                || event.kind == PointerEventKind.cancel) {
+            } else if (self.dragging && (event.kind == PointerEventKind.up
+                || event.kind == PointerEventKind.cancel)) {
+                self.dragging = false;
                 Gesture.held(false);
             }
         }
         moved => {
-            root.apply-at(self.mouse-x);
+            if (self.dragging) { root.apply-at(self.mouse-x); }
         }
         double-clicked => {
             root.settle(root.default-value);
@@ -589,9 +567,9 @@ export component Param inherits VerticalLayout {
             vertical-alignment: center;
         }
 
-        if !root.rail: Rectangle { width: 8px; }
+        if !root.rail: Rectangle { width: root.fits-rail ? 12px : 8px; }
         if !root.rail: NumberField {
-            width: root.unit == "" ? 64px : 84px;
+            width: root.unit == "" ? 64px : root.fits-rail ? 68px : 84px;
             value <=> root.value;
             minimum: root.minimum;
             maximum: root.maximum;
