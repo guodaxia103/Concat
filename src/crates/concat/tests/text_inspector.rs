@@ -116,7 +116,7 @@ fn caption_inspector_switches_pages_and_applies_a_font_without_changing_the_word
         "the preset shelf must not displace the editor"
     );
     // One key step in the numeric field is one output pixel, not 0.5%.
-    click(222., 214.);
+    click(222., 174.);
     let key = slint::platform::Key::UpArrow.into();
     ui.window()
         .dispatch_event(WindowEvent::KeyPressed { text: key });
@@ -126,7 +126,7 @@ fn caption_inspector_switches_pages_and_applies_a_font_without_changing_the_word
     draw();
     assert!((size.get() * 1920.0 - 81.0).abs() < 0.001, "{}", size.get());
     // The slider also lands on a whole output pixel.
-    click(131., 214.);
+    click(131., 174.);
     assert!((0.24..0.27).contains(&size.get()));
     assert!((size.get() * 1920.0 - (size.get() * 1920.0).round()).abs() < 0.001);
     click(263., 639.);

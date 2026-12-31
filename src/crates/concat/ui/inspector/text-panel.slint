@@ -197,7 +197,7 @@ export component TextPanel inherits VerticalLayout {
 
             // Scrolls past its bottom and is drawn taller by its corner.
             body-box := ResizeBox {
-                box-height: 80px;
+                box-height: Look.caption-lane ? 40px : 80px;
                 min-box: 40px;
                 ground: Theme.field;
                 pad-x: 8px;

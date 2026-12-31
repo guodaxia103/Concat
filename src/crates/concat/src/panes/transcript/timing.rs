@@ -363,14 +363,18 @@ pub(super) fn sentence_breaths(
         let hz = LEVELS as f64;
         let fade = a + start as f64 / hz;
         let rise = a + attack as f64 / hz;
+        // A weak second voice can sit below the speaker-relative floor
+        // for the whole gap. Require a real dip before the next attack,
+        // even when the main voice is loud.
+        let valley = floor.saturating_sub(12).min(-54);
         if rise < b
             || quiet as f64 / hz < (settings.shortest - STEP).max(0.32)
             || !bins[attack..]
                 .get(..3)
                 .is_some_and(|run| run.iter().all(|&v| v > floor))
             || !bins[attack.saturating_sub(8)..attack]
-                .windows(6)
-                .any(|run| run.iter().all(|&v| v <= floor.saturating_sub(10)))
+                .windows(LEVELS / 20)
+                .any(|run| run.iter().all(|&v| v <= valley))
         {
             continue;
         }
@@ -437,6 +441,21 @@ pub(super) fn trim_padding(
         let extra = |bins: usize| (bins as f64 / LEVELS as f64 - guard).max(0.);
         *start = (*start - extra(head.saturating_sub(1))).max(from).max(left);
         *end = (*end + extra(tail)).min(right.start).min(to);
+
+        // A quieter speaker may be missing from the transcript. An energy
+        // minimum can extend past their VAD onset, into the first consonant.
+        // Confirm the onset acoustically so early VAD on room tone alone
+        // does not shorten a good cut. Leave at least one 30 fps frame.
+        let next_voice = sound.speech.partition_point(|&(s, _)| s <= *start);
+        if let Some(&(onset, until)) = sound.speech.get(next_voice)
+            && onset < *end + 0.04
+            && sound
+                .levels_in(onset, (onset + 0.1).min(until).min(to))
+                .windows(3)
+                .any(|w| w.iter().all(|&v| v > floor))
+        {
+            *end = (*end).min((onset - 0.04).max(*start));
+        }
     }
 }
 
@@ -616,6 +635,10 @@ mod tests {
         settings.shortest = 0.5;
         assert!(run(&sound, &said, &settings, range).is_empty());
         settings.shortest = 0.4;
+        // Low but sustained speech should not qualify as a clean valley.
+        sound.levels[87..95].fill(-51);
+        assert!(run(&sound, &said, &settings, range).is_empty());
+        sound.levels[87..95].fill(-65);
         sound.levels[74] = -30;
         assert!(run(&sound, &said, &settings, range).is_empty());
         sound.levels[74] = -46;
@@ -695,6 +718,30 @@ mod tests {
         );
         assert_eq!(cuts[0].0, 0.1);
         assert!((0.5..0.54).contains(&cuts[0].1));
+    }
+
+    #[test]
+    fn padding_stops_before_an_untranscribed_second_voice() {
+        let mut sound = Sound {
+            seconds: 2.,
+            levels: vec![-25; 200],
+            speech: vec![(0., 0.5), (0.92, 2.)],
+        };
+        sound.levels[50..97].fill(-70);
+        sound.levels[97..125].fill(-34);
+        let said = Said {
+            words: vec![word(0.1, 0.5), word(1.4, 1.7)],
+            ..Default::default()
+        };
+        let end = |s: &Sound| {
+            let mut cuts = [(0.6, 0.9)];
+            trim_padding(s, &said, &Pauses::default(), (0., 2.), &mut cuts);
+            cuts[0].1
+        };
+        assert!((end(&sound) - 0.88).abs() < 1e-6);
+        // A single click with no sustained rise is not a second speaker.
+        sound.levels[98..125].fill(-70);
+        assert!(end(&sound) > 0.94);
     }
 
     #[test]

@@ -61,6 +61,20 @@ pub(super) fn restart(
     if !hesitated && words[last].text.ends_with(['，', ',', '、', '：']) {
         return false;
     }
+    // CTC punctuation can disappear under music. A standalone phrase
+    // after a sentence break, followed by a new take that expands it,
+    // may be deliberate emphasis. Require stronger evidence than the
+    // repeated prefix alone before selecting the whole phrase for removal.
+    if !said.exact
+        && !hesitated
+        && gap >= 0.09
+        && words[last].end - words[a[0]].start >= 1.0
+        && let Some(prev) = a[0].checked_sub(1).map(|i| &words[i])
+        && prev.text.ends_with(['。', '！', '？', '!', '?', '.'])
+        && words[a[0]].start - prev.end >= 0.24 - 1e-6
+    {
+        return false;
+    }
     [a, b].iter().all(|part| {
         part.windows(2).all(|p| {
             let left = &words[p[0]];
@@ -92,6 +106,19 @@ mod tests {
         assert_eq!(ranges(Kind::Hesitation), [2..3, 5..6]);
         assert_eq!(ranges(Kind::Repeat), [0..2, 3..5]);
     }
+    #[test]
+    fn keeps_a_separate_intro_but_still_finds_mid_sentence_restarts() {
+        let (mut s, sound) = said("介 绍。 新 的 方 法 新 的 方 法 有 三 种");
+        s.exact = false;
+        for w in &mut s.words[2..] {
+            w.start += 0.3;
+            w.end += 0.3;
+        }
+        assert!(find(&s, &sound, None).is_empty());
+        s.words[1].text = "绍".into();
+        assert_eq!(find(&s, &sound, None)[0].words, 2..6);
+    }
+
     #[test]
     fn preserves_doubled_characters_and_complete_sentences() {
         for text in [
