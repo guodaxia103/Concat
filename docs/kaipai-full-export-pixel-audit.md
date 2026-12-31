@@ -4,6 +4,12 @@
 
 本报告保留 P8 基线，并追加 P9/P10/P13/P14 修正后的复测结果。工程导入、字幕边界、镜头曲线和导出链路检查通过。P14 已接入 605126314「文字快剪」包内的红色下划线贴图，并按 603093539 包内 Lottie 数据校准高斯模糊、位移和旋转曲线。像素对照显示主体画面和主要文案时序保持接近，字幕逐字曲线、场景纹理和部分转场仍有可见差异，因此当前结论是“本轮目标修复验收通过，逐像素同款验收未通过”。
 
+## 复核历史数据
+
+本报告的 SEC0054 工程、探针、统计和接触表链接相对本文档解析，指向仓库根目录下的 `.concat-local/qa5/`。这些证据未随仓库分发。原片和 P13–P15 导出片按文件名标识，复核时从各自的导出目录选取对应版本。
+
+[逐帧比较脚本](../scripts/kaipai/compare_exports.py) 的 `--offset-frames 3` 可复核历史对齐方式。开拍原片跳过开头 3 帧后剩 1,979 帧，与 Concat 的 1,978 帧逐帧配对，开拍末尾另有 1 帧未配对。此偏移仅用于诊断，严格验收需保留全部帧。核对历史 JSON 时，读取 `alignment.kaipaiFrameOffset`、`alignment.comparedFrames` 和 `fullFrameMetrics.maeMean`，按各节版本分别比较。
+
 ## P9/P10 修正与复测
 
 - 字幕基线：对 STM0213 双语字幕的首行应用 `+0.018` 画布单位校正，英文行保持原始测量值。typewriter 动画对已有 ASR 时间再按字形拆分，保留源时间区间。
@@ -12,23 +18,23 @@
 - 转场：识别 `603000300`、`603000001` 的正时长 push 转场，并保留 `603093539` 的高斯模糊入出场区间。
 - Rust 开拍导入测试：31 passed，退出码 0。
 - Python 归档与脚本测试：5 passed，退出码 0。
-- 当前适配器重新生成的工程：[qa-wide-SEC0054-p10](F:/Project_AI/Concat/.concat-local/qa5/qa-wide-SEC0054-p10/project.concat)。
-- 最新逐帧统计：[full-sec0054-p10.json](F:/Project_AI/Concat/.concat-local/qa5/pixel-compare/full-sec0054-p10.json)，[接触表](F:/Project_AI/Concat/.concat-local/qa5/pixel-compare/full-sec0054-p10-contact.jpg)，[转场接触表](F:/Project_AI/Concat/.concat-local/qa5/pixel-compare/transition-p10-contact.jpg)。
+- 当前适配器重新生成的工程：[qa-wide-SEC0054-p10](../.concat-local/qa5/qa-wide-SEC0054-p10/project.concat)。
+- 最新逐帧统计：[full-sec0054-p10.json](../.concat-local/qa5/pixel-compare/full-sec0054-p10.json)，[接触表](../.concat-local/qa5/pixel-compare/full-sec0054-p10-contact.jpg)，[转场接触表](../.concat-local/qa5/pixel-compare/transition-p10-contact.jpg)。
 
 P10 全帧结果为 `1978` 帧，最佳对齐仍为丢弃开拍前 `3` 帧。P10 的 MAE 均值 `7.9166`，中位数 `6.6163`，P95 `14.8810`。P13 使用补齐字体和标签样式的当前源码重编译二进制重新导出，MAE 均值 `7.9093`，中位数 `6.6201`，P95 `14.8687`，RMSE 均值 `22.9093`，P95 `37.1491`，差异像素比例均值 `67.55%`。相对于 P10，P13 的 MAE 均值下降约 `0.09%`，RMSE 均值下降约 `0.21%`。差异像素比例仍受编码、字幕栅格化、下划线贴图和转场实现影响，不能据此宣称同款。
 
-P13 成片使用当前适配器生成的工程，并通过补齐 LLVM 18.1.0、FFmpeg 9.0 shared 开发包和动态 Whisper/ggml 运行库后重新编译的 `concat-mcp` 完成导出。`cargo build --locked -p concat-mcp` 退出码为 `0`。MCP `export_wait` 返回 `state=done`，完整输出为 `C:/Users/gsy/concat-sec0054-p13.mp4`。进程结束时 headless MCP 提示桌面窗口未开启自动化服务，这是 MCP 进程收尾提示，不影响已完成的导出结果。
+P13 成片使用当前适配器生成的工程，并通过补齐 LLVM 18.1.0、FFmpeg 9.0 shared 开发包和动态 Whisper/ggml 运行库后重新编译的 `concat-mcp` 完成导出。`cargo build --locked -p concat-mcp` 退出码为 `0`。MCP `export_wait` 返回 `state=done`，完整输出为 `concat-sec0054-p13.mp4`。进程结束时 headless MCP 提示桌面窗口未开启自动化服务，这是 MCP 进程收尾提示，不影响已完成的导出结果。
 
 ## P13 工具链与回归证据
 
-- LLVM：`F:/toolchain/LLVM/bin/libclang.dll`，用于 `ffmpeg-sys-the-third` 和 Whisper 绑定生成。
-- FFmpeg：`F:/toolchain/ffmpeg-sdk2/include`、`lib`、`bin`，使用 MSVC shared 开发包。
+- LLVM：`libclang.dll`，用于 `ffmpeg-sys-the-third` 和 Whisper 绑定生成。
+- FFmpeg：`include`、`lib`、`bin`，使用 MSVC shared 开发包。
 - Rust 开拍导入测试：32 passed，退出码 0。
 - Python 归档测试：5 passed，退出码 0。
 - Python 脚本编译：退出码 0。
-- 完整导出：`C:/Users/gsy/concat-sec0054-p13.mp4`，1,978 帧，1918×1080，30fps。
-- 逐帧统计：[full-sec0054-p13.json](F:/Project_AI/Concat/.concat-local/qa5/pixel-compare/full-sec0054-p13.json)。
-- 接触表：[full-sec0054-p13-contact.jpg](F:/Project_AI/Concat/.concat-local/qa5/pixel-compare/full-sec0054-p13-contact.jpg)。
+- 完整导出：`concat-sec0054-p13.mp4`，1,978 帧，1918×1080，30fps。
+- 逐帧统计：[full-sec0054-p13.json](../.concat-local/qa5/pixel-compare/full-sec0054-p13.json)。
+- 接触表：[full-sec0054-p13-contact.jpg](../.concat-local/qa5/pixel-compare/full-sec0054-p13-contact.jpg)。
 
 P13 通过工程导入、完整导出、字幕边界和回归测试验收。逐像素同款验收仍未通过，接触表中 7.2 秒、7.4 秒、45.6 秒和 61.6 秒附近仍能看到转场曲线和开拍下划线贴图的差异。
 
@@ -39,10 +45,10 @@ P14 使用当前源码重新编译 `concat-mcp`，重新生成同一 SEC0054 工
 603093539 包的本地 Lottie 数据显示，入场段使用 156.1 的高斯模糊、-0.165 的横向偏移和 11 度旋转，出场段从 0 逐步移动到 -0.108 并旋转到 -8 度。P14 已把这些关键帧写入原生可编辑的图片参数，保留 125ms 出场和 167ms 入场时长，并继续限制在相邻切点内。
 
 - Rust 开拍导入测试：32 passed，退出码 0。
-- 完整导出：`C:/Users/gsy/concat-sec0054-p14.mp4`，1,978 帧，1918×1080，30fps。
-- 逐帧统计：[full-sec0054-p14.json](F:/Project_AI/Concat/.concat-local/qa5/pixel-compare/full-sec0054-p14.json)。
-- 全片接触表：[full-sec0054-p14-contact.jpg](F:/Project_AI/Concat/.concat-local/qa5/pixel-compare/full-sec0054-p14-contact.jpg)。
-- 转场窗口接触表：[transition-sec0054-p14-aligned.jpg](F:/Project_AI/Concat/.concat-local/qa5/pixel-compare/transition-sec0054-p14-aligned.jpg)。
+- 完整导出：`concat-sec0054-p14.mp4`，1,978 帧，1918×1080，30fps。
+- 逐帧统计：[full-sec0054-p14.json](../.concat-local/qa5/pixel-compare/full-sec0054-p14.json)。
+- 全片接触表：[full-sec0054-p14-contact.jpg](../.concat-local/qa5/pixel-compare/full-sec0054-p14-contact.jpg)。
+- 转场窗口接触表：[transition-sec0054-p14-aligned.jpg](../.concat-local/qa5/pixel-compare/transition-sec0054-p14-aligned.jpg)。
 
 P14 全片比较仍为 1,978 帧，最佳对齐为丢弃开拍前 3 帧。MAE 均值 `7.9175`，中位数 `6.6213`，P95 `14.8807`，RMSE 均值 `22.8839`，P95 `37.1722`。与 P13 相比，全片指标基本持平，说明本轮改动集中在局部贴图和转场窗口，未改变其他画面。局部对齐接触表显示 45.5 秒和 61.5 秒附近已经出现与开拍一致的模糊、位移和旋转阶段，文字快剪下划线也已可见。全片逐像素同款仍未通过，字幕栅格化、场景纹理和开拍导出时基差异仍需单独处理。
 
@@ -56,13 +62,13 @@ P14 全片比较仍为 1,978 帧，最佳对齐为丢弃开拍前 3 帧。MAE �
 
 ## 文件证据
 
-- 开拍完整成片：[20261222194048.mp4](C:/Users/gsy/AppData/Local/Meitu/Kaipai/UserData/KaipaiOutput/20261222194048.mp4)
-- Concat 完整成片：[concat-sec0054-wide.mp4](F:/Project_AI/Concat/.concat-local/qa5/exports/concat-sec0054-wide.mp4)
-- 开拍媒体探针：[kaipai-full-export-probe.json](F:/Project_AI/Concat/.concat-local/qa5/exports/kaipai-full-export-probe.json)
-- Concat 媒体探针：[concat-sec0054-export-probe.json](F:/Project_AI/Concat/.concat-local/qa5/exports/concat-sec0054-export-probe.json)
-- 完整逐帧统计：[full-sec0054-wide.json](F:/Project_AI/Concat/.concat-local/qa5/pixel-compare/full-sec0054-wide.json)
-- 抽样接触表：[full-sec0054-wide-contact.jpg](F:/Project_AI/Concat/.concat-local/qa5/pixel-compare/full-sec0054-wide-contact.jpg)
-- 配方审计：[recipe-audit-sec0054-wide.json](F:/Project_AI/Concat/.concat-local/qa5/pixel-compare/recipe-audit-sec0054-wide.json)
+- 开拍完整成片：`20261222194048.mp4`
+- Concat 完整成片：[concat-sec0054-wide.mp4](../.concat-local/qa5/exports/concat-sec0054-wide.mp4)
+- 开拍媒体探针：[kaipai-full-export-probe.json](../.concat-local/qa5/exports/kaipai-full-export-probe.json)
+- Concat 媒体探针：[concat-sec0054-export-probe.json](../.concat-local/qa5/exports/concat-sec0054-export-probe.json)
+- 完整逐帧统计：[full-sec0054-wide.json](../.concat-local/qa5/pixel-compare/full-sec0054-wide.json)
+- 抽样接触表：[full-sec0054-wide-contact.jpg](../.concat-local/qa5/pixel-compare/full-sec0054-wide-contact.jpg)
+- 配方审计：[recipe-audit-sec0054-wide.json](../.concat-local/qa5/pixel-compare/recipe-audit-sec0054-wide.json)
 
 ## 全帧像素结果
 
@@ -124,9 +130,9 @@ P15 核对了开拍本地 `603000300` 包的 `configuration.plist` 和 `mvar/ar/
 - Rust 开拍导入测试：32 passed，退出码 0。
 - Python 归档测试：5 passed，退出码 0。
 - 完整构建：`.codex/build-full.cmd` 成功，退出码 0。
-- 完整导出：`C:/Users/gsy/concat-sec0054-p15.mp4`，1,978 帧，1918×1080，30fps。
-- 逐帧统计：[full-sec0054-p15.json](F:/Project_AI/Concat/.concat-local/qa5/pixel-compare/full-sec0054-p15.json)。
-- 全片接触表：[full-sec0054-p15-contact.jpg](F:/Project_AI/Concat/.concat-local/qa5/pixel-compare/full-sec0054-p15-contact.jpg)。
-- 转场窗口接触表：[targeted-sec0054-p15-aligned.jpg](F:/Project_AI/Concat/.concat-local/qa5/pixel-compare/targeted-sec0054-p15-aligned.jpg)。
+- 完整导出：`concat-sec0054-p15.mp4`，1,978 帧，1918×1080，30fps。
+- 逐帧统计：[full-sec0054-p15.json](../.concat-local/qa5/pixel-compare/full-sec0054-p15.json)。
+- 全片接触表：[full-sec0054-p15-contact.jpg](../.concat-local/qa5/pixel-compare/full-sec0054-p15-contact.jpg)。
+- 转场窗口接触表：[targeted-sec0054-p15-aligned.jpg](../.concat-local/qa5/pixel-compare/targeted-sec0054-p15-aligned.jpg)。
 
 P15 全片比较仍为 1,978 帧，最佳对齐为丢弃开拍前 3 帧。MAE 均值从 P14 的 `7.9175` 降到 `7.6342`，中位数 `6.5878`，P95 `14.6890`，RMSE 均值 `22.5143`，P95 `36.6552`，差异像素比例均值 `67.20%`。MAE 超过 16 的帧从 `64` 降到 `37`，超过 32 的帧从 `20` 降到 `12`。7.2 秒和 7.4 秒的错误运动已消除，字幕边界和 604000562 放大场景未回归。全片逐像素同款仍未通过，剩余差异主要来自字幕字形与内容、开拍 FilterMix/GLSL 转场和导出时基，不能宣称已逐像素同款。

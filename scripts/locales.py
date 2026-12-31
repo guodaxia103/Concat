@@ -225,6 +225,14 @@ def main() -> int:
     for problem in problems:
         print(problem)
     if "--check" in sys.argv:
+        # KaiPai keeps paired copy in Rust, outside the generated catalogues.
+        if __package__:
+            from .kaipai.locale_check import check_catalog
+        else:
+            from kaipai.locale_check import check_catalog
+        vendor = check_catalog(CRATE)
+        for problem in vendor:
+            print(f"KaiPai: {problem}")
         apart = parity()
         for problem in apart:
             print(f"languages: {problem}")
@@ -243,7 +251,7 @@ def main() -> int:
         if apart:
             print(f"languages: the app and the READMEs part on {len(apart)}; "
                   "every locale has a README and every README a locale")
-        return 1 if apart else failed
+        return 1 if apart or vendor else failed
     write(LOCALES / "en.json", {"_": {"name": "English"}, **wanted})
     print(f"{len(wanted)} strings in {LOCALES / 'en.json'}")
     # A line for a string the interface no longer has is dropped: the
