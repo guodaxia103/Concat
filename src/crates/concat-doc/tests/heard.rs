@@ -628,6 +628,64 @@ fn a_caption_split_or_joined_in_the_list_stays_with_its_clip() {
     assert_eq!(captions(&h, lane)[0], seen(2.0, 3.0, "one two", Some(clip)));
 }
 
+#[test]
+fn split_inside_a_timed_word_keeps_both_fragments_and_their_outer_times() {
+    use concat_doc::commands::CaptionEdit;
+    for (text, cut, left, right) in [
+        ("甲乙丙丁", 2, "甲乙", "丙丁"),
+        ("waterfall", 5, "water", "fall"),
+        ("a🦀中文", 2, "a🦀", "中文"),
+        ("one  two", 5, "one", "two"),
+    ] {
+        let (mut h, _, clip) = project();
+        let mut spoken = cue(2.0, 4.0, text, Some(clip));
+        spoken.times = vec![TimedWord {
+            start: 0.2,
+            end: 1.8,
+            from: 0,
+            to: text.chars().count() as u32,
+            keyword: true,
+        }];
+        let lane = created(&exec(
+            &mut h,
+            Command::PlaceCaptions {
+                cues: vec![spoken],
+                look: CaptionLook::default(),
+                lane: None,
+            },
+        ));
+        let (id, _) = saying(&h, lane, text);
+        exec(
+            &mut h,
+            Command::EditCaptions {
+                edits: vec![CaptionEdit::SplitAt {
+                    item: id,
+                    at: secs(3.25),
+                    cut,
+                }],
+            },
+        );
+        for (fragment, times) in [(left, (0.2, 1.25)), (right, (0.0, 0.55))] {
+            let (_, part) = saying(&h, lane, fragment);
+            assert_eq!(words(&part), [times]);
+            let Content::Title(title) = part.content else {
+                panic!()
+            };
+            let word = title.words[0];
+            assert!(word.keyword);
+            assert_eq!((word.from, word.to), (0, fragment.chars().count() as u32));
+        }
+        exec(
+            &mut h,
+            Command::EditCaptions {
+                edits: vec![CaptionEdit::Merge { item: id }],
+            },
+        );
+        let (_, joined) = saying(&h, lane, &format!("{left} {right}"));
+        assert_eq!(words(&joined), [(0.2, 1.25), (1.25, 1.8)]);
+    }
+}
+
 // ----- Stretches cut out -----
 
 #[test]

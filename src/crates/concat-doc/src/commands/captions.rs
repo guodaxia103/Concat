@@ -348,23 +348,32 @@ impl Ed<'_> {
         let Some(tail) = self.split_one(id, at, TickDur::ZERO)? else {
             return refuse("That word is said outside the caption.");
         };
+        // The tail's offset is the split in the original title's content
+        // time. Keep that time base until hear_again rebases linked captions.
+        let boundary = seconds(self.item(tail)?.offset - Tick::ZERO);
         let head_len = head_text.chars().count() as u32;
-        let head_words: Vec<TimedWord> = title
-            .words
-            .iter()
-            .filter(|w| w.to <= head_len)
-            .copied()
-            .collect();
-        let tail_words: Vec<TimedWord> = title
-            .words
-            .iter()
-            .filter(|w| w.from >= cut)
-            .map(|w| TimedWord {
-                from: w.from - cut,
-                to: w.to - cut,
-                ..*w
-            })
-            .collect();
+        let mut head_words = Vec::new();
+        let mut tail_words = Vec::new();
+        for word in &title.words {
+            let mut left = *word;
+            let mut right = *word;
+            left.to = left.to.min(head_len);
+            right.from = right.from.saturating_sub(cut);
+            right.to = right.to.saturating_sub(cut);
+            if left.from < left.to && right.from < right.to {
+                // A word crossing the caret belongs to both captions.
+                // Never extend either fragment beyond the word's own span.
+                let edge = boundary.clamp(word.start, word.end);
+                left.end = edge;
+                right.start = edge;
+            }
+            if left.from < left.to {
+                head_words.push(left);
+            }
+            if right.from < right.to {
+                tail_words.push(right);
+            }
+        }
         let clip = item.heard.map(|heard| heard.clip);
         for (id, text, words, base) in [
             (id, head_text, head_words, 0),
