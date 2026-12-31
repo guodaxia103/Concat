@@ -1419,13 +1419,10 @@ fn open_video(
             _ => {}
         }
     }
-    // On Windows, concurrent Quick Sync session creation can crash inside
-    // the Intel D3D11 driver. Only serialise the open, never encoding frames.
+    // Probing a hardware codec can enter the display driver even when
+    // the codec is unavailable. Serialize discovery, not frame encoding.
     #[cfg(windows)]
-    let _qsv_open = {
-        static OPEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        (family == Family::Qsv).then(|| OPEN.lock().unwrap_or_else(|e| e.into_inner()))
-    };
+    let _device_open = family.hardware().then(concat_core::device_open_guard);
     ffi::begin();
     let encoder = video
         .open_with(settings)

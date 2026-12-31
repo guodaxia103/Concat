@@ -706,6 +706,8 @@ unsafe impl Sync for Device {}
 
 impl Device {
     fn create(kind: HwDevice) -> Result<Self, ffmpeg::Error> {
+        #[cfg(windows)]
+        let _device_open = concat_core::device_open_guard();
         let mut context: *mut sys::AVBufferRef = ptr::null_mut();
         // SAFETY: the out-pointer is a valid local; a null device name and
         // no options ask for the platform's default device, which is the

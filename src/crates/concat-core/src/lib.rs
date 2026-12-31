@@ -35,6 +35,15 @@ mod speed_curve_tests;
 pub mod time;
 pub mod timeline;
 
+/// Serialize Windows graphics device discovery across render and media.
+/// Quick Sync also enters the Intel graphics driver while opening a codec.
+/// Release before building pipelines or processing frames.
+#[cfg(windows)]
+pub fn device_open_guard() -> std::sync::MutexGuard<'static, ()> {
+    static OPEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    OPEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub use frame::Frame;
 pub use halt::Halt;
 pub use retime::SpeedCurve;
