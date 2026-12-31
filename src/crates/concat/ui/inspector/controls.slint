@@ -429,6 +429,11 @@ export component Param inherits VerticalLayout {
     /// Ride the Rail — for the one setting a section is named after, not
     /// for a list of knobs.
     in property <bool> rail: false;
+    // Compact alternative for short, non-keyed labels. Leave the number
+    // field available when there is no room for a usable drag target.
+    in property <bool> inline-rail;
+    property <bool> fits-rail: root.inline-rail && !root.rail && !root.keyable
+        && root.width - 2 * Theme.pad >= Math.max(60px, caption.preferred-width + 8px) + 154px;
     /// The value's unit, worn by the number field's trailing segment in
     /// place of the formatted readout: the number is then said once.
     in property <string> unit;
@@ -460,7 +465,7 @@ export component Param inherits VerticalLayout {
     HorizontalLayout {
         // Double-click the label to put the value back. The label rather
         // than the field, which a double-click would only start typing in.
-        Text {
+        caption := Text {
             text: root.label;
             color: Theme.fg-muted;
             font-size: Theme.fs;
@@ -478,7 +483,19 @@ export component Param inherits VerticalLayout {
         if root.help != "": Rectangle { width: 6px; }
         if root.help != "": HelpButton { text: root.help; }
 
-        Rectangle { horizontal-stretch: 1; }
+        if !root.fits-rail: Rectangle { horizontal-stretch: 1; }
+        if root.fits-rail: Rectangle { width: Math.max(8px, 60px - caption.preferred-width); }
+        if root.fits-rail: Rail {
+            horizontal-stretch: 1;
+            value <=> root.value;
+            minimum: root.minimum;
+            maximum: root.maximum;
+            origin: root.minimum < 0 && root.maximum > 0 ? 0 : root.minimum;
+            step: root.step;
+            default-value: root.default-value;
+            enabled: root.enabled;
+            changed(v) => { root.changed(v); }
+        }
 
         // The readout says what the field cannot: a unit, a word for zero.
         // A plain number is already in the field beside it, and saying it

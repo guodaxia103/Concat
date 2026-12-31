@@ -3426,7 +3426,11 @@ export component AnimatePanel inherits VerticalLayout {
         current <=> root.page;
     }
 
+    property <string> text-sample: root.selected.kind != ClipKind.text ? ""
+        : I18n.t("common.text");
+
     if root.page == 0: MotionPicker {
+        sample: root.text-sample;
         tiles: MotionTiles.enter;
         labels: root.moves;
         none-label: I18n.t("common.none");
@@ -3435,6 +3439,7 @@ export component AnimatePanel inherits VerticalLayout {
     }
 
     if root.page == 1: MotionPicker {
+        sample: root.text-sample;
         tiles: MotionTiles.exit;
         labels: root.moves;
         none-label: I18n.t("common.none");
@@ -3443,6 +3448,7 @@ export component AnimatePanel inherits VerticalLayout {
     }
 
     if root.page == 2: MotionPicker {
+        sample: root.text-sample;
         tiles: MotionTiles.cycle;
         labels: root.loops;
         none-label: I18n.t("common.none");

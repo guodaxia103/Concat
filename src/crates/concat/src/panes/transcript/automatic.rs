@@ -196,7 +196,8 @@ impl TranscriptPane {
             None
         };
         let rows = matched.as_deref().unwrap_or(&self.rows);
-        if let Some(command) = manuscript::publish(studio.committed(), p.sequence, rows)
+        if let Some(command) =
+            manuscript::publish(studio.committed(), p.sequence, rows, &self.caption_ends)
             && studio.apply(command).is_some()
         {
             p.state = PlacementState::Published;

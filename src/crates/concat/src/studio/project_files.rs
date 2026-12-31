@@ -594,6 +594,21 @@ impl Studio {
                 self.sounds = pane;
             }
             crate::panes::Msg::Transcript(msg) => {
+                use crate::panes::transcript::TranscriptMsg;
+                // An inspector edit can still be debouncing as focus moves back.
+                // Its follow_transcript must update the live pane before we take it.
+                if matches!(
+                    msg,
+                    TranscriptMsg::SeekRow(_)
+                        | TranscriptMsg::Pressed { .. }
+                        | TranscriptMsg::ToggleRow(_)
+                        | TranscriptMsg::Find(_)
+                        | TranscriptMsg::FindNext(_)
+                        | TranscriptMsg::ToolbarAction(..)
+                        | TranscriptMsg::CutSelected
+                ) {
+                    self.flush_commit();
+                }
                 let mut pane = std::mem::take(&mut self.transcript);
                 pane.update(msg, self);
                 self.transcript = pane;

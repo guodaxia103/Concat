@@ -6,6 +6,22 @@ use super::*;
 use concat_footage::sound::LEVELS;
 use concat_footage::transcript::What;
 
+/// Round the display once, before carrying into minutes and hours. Seeking
+/// and editing always use the original ticks.
+pub(crate) fn timestamp(at: Tick) -> String {
+    const UNIT: u64 = (concat_doc::TICKS_PER_SECOND / 100) as u64;
+    let hundredths = (at.get().max(0) as u64 + UNIT / 2) / UNIT;
+    let secs = hundredths / 100;
+    let fraction = hundredths % 100;
+    let minutes = secs / 60 % 60;
+    let seconds = secs % 60;
+    if secs < 3600 {
+        format!("{minutes:02}:{seconds:02}.{fraction:02}")
+    } else {
+        format!("{}:{minutes:02}:{seconds:02}.{fraction:02}", secs / 3600)
+    }
+}
+
 /// The first CTC token often starts in the blank preceding the sound. Use
 /// sustained energy, bounded by the first token. A continuous utterance
 /// has no clear attack, so use the centre of the first encoder interval.
@@ -107,6 +123,118 @@ pub(super) fn caption_starts(doc: &Model, sequence: SequenceId, facts: &Facts, r
             row.at = at;
         }
     }
+}
+
+/// Presentation only. A CTC token can finish before its vowel has decayed.
+/// Bridge brief flashes, then leave most of a real pause clear. A long
+/// final token already includes its tail, so it needs no extra reading time.
+fn reading_tail(gap: f64, token: f64) -> f64 {
+    if gap <= 0.0 || token + 1e-6 >= 0.36 {
+        return 0.0;
+    }
+    if gap <= 0.12 {
+        return gap;
+    }
+    (gap * 0.35).clamp(0.09, 0.18)
+}
+
+/// Compression of long syllables is useful for highlighting but must not
+/// turn a sustained vowel into a longer silence. Require continuous energy
+/// in the last encoder interval, not just a single peak.
+fn voiced_tail(sound: &Sound, end: f64, floor: i8) -> bool {
+    let tail = sound.levels_in(end - 0.06, end);
+    tail.len() >= 5 && tail.iter().all(|&level| level > floor)
+}
+
+/// Keep presentation ends separate from the ASR word spots used by ripple
+/// edits. A native subtitle already on the timeline owns its exact end.
+pub(super) fn caption_ends(
+    doc: &Model,
+    sequence: SequenceId,
+    rows: &[Row],
+    facts: &Facts,
+    approximate: bool,
+) -> BTreeMap<Tick, Tick> {
+    let mut ends = BTreeMap::new();
+    for (lane, _) in doc.lanes.index().of(sequence) {
+        if manuscript::review_lane(doc, lane) && doc.lanes.get(lane).is_some_and(|l| l.visible) {
+            for (_, start, end) in doc.items.index().on_lane(lane) {
+                ends.insert(start, end);
+            }
+        }
+    }
+    if !ends.is_empty() || !approximate {
+        return ends;
+    }
+    let mut floors = BTreeMap::new();
+    let mut spoken = rows
+        .iter()
+        .filter(|r| matches!(r.pieces.first(), Some(Piece::Said(_))))
+        .peekable();
+    while let Some(row) = spoken.next() {
+        let Some(Piece::Said(last)) = row.pieces.last() else {
+            continue;
+        };
+        ends.insert(row.at, last.to);
+        if last.filler.is_some() || !last.text.chars().any(|c| ('一'..='鿿').contains(&c)) {
+            continue;
+        }
+        let What::Word(i) = last.spot.what else {
+            continue;
+        };
+        let Some(item) = doc.items.get(last.spot.clip) else {
+            continue;
+        };
+        let Some(cut) = concat_footage::edits::cut_of(item) else {
+            continue;
+        };
+        let source = (cut.media, cut.stream);
+        let Some(known) = facts.get(&source) else {
+            continue;
+        };
+        let Some(word) = known
+            .said
+            .as_ref()
+            .filter(|s| !s.exact)
+            .and_then(|s| s.words.get(i))
+        else {
+            continue;
+        };
+        let Some(bound) = item.end() else { continue };
+        let stop = spoken.peek().map_or(bound, |next| next.at.min(bound));
+        if last.to >= stop {
+            continue;
+        }
+        let gap = seconds(stop - last.to);
+        if word.end - word.start >= 0.42
+            && let Some(floor) = *floors
+                .entry(source)
+                .or_insert_with(|| known.sound.speech_level().map(|v| v.saturating_sub(9)))
+            && voiced_tail(&known.sound, word.end, floor)
+            && let Some((_, end)) = concat_doc::commands::plays(
+                item,
+                doc_view::tick(word.start),
+                doc_view::tick(word.end),
+            )
+            && end > last.to
+            && seconds(end - last.to) <= 0.18
+        {
+            ends.insert(row.at, end.min(stop));
+            continue;
+        }
+        let hold = if stop == bound && gap <= 0.18 {
+            gap
+        } else {
+            reading_tail(gap, word.end - word.start)
+        };
+        if hold > 0.0 {
+            ends.insert(
+                row.at,
+                (last.to + (doc_view::tick(hold) - Tick::ZERO)).min(stop),
+            );
+        }
+    }
+    ends
 }
 
 /// A word gap alone can be a missed word. Require both a VAD gap and a
@@ -274,9 +402,9 @@ fn retake_edges(doc: &Model, facts: &Facts, first: &Piece, last: &Piece) -> Opti
     concat_doc::commands::plays(item, doc_view::tick(from), doc_view::tick(to))
 }
 
-/// Selecting a whole retake must not implicitly select the independent
+/// Deleting one sentence or a retake must not implicitly select the independent
 /// pauses next to it. Only narrow the native planner's already-safe spans.
-pub(super) fn bound_retakes(
+pub(super) fn protect_adjacent_pauses(
     doc: &Model,
     facts: &Facts,
     rows: &[Row],
@@ -288,13 +416,20 @@ pub(super) fn bound_retakes(
     };
     let rate = seq.frame.rate;
     for &i in checked {
-        let Some(row) = rows.get(i).filter(|r| r.suggestion() == Some(Kind::Repeat)) else {
+        let Some(row) = rows.get(i).filter(|r| {
+            r.suggestion() == Some(Kind::Repeat)
+                || (checked.len() == 1 && matches!(r.pieces.first(), Some(Piece::Said(_))))
+        }) else {
             continue;
         };
         let (Some(first), Some(last)) = (row.pieces.first(), row.pieces.last()) else {
             continue;
         };
-        let (a, b) = retake_edges(doc, facts, first, last).unwrap_or((first.from(), last.to()));
+        let (a, b) = if row.suggestion() == Some(Kind::Repeat) {
+            retake_edges(doc, facts, first, last).unwrap_or((first.from(), last.to()))
+        } else {
+            (first.from(), last.to())
+        };
         let Some(start) = rate.frame_at(a).and_then(|n| rate.frame_start(n)) else {
             continue;
         };
@@ -342,6 +477,43 @@ mod tests {
             keyword: false,
         }
     }
+    #[test]
+    fn timestamps_round_once_and_carry_across_boundaries() {
+        for (time, expected) in [
+            (-1., "00:00.00"),
+            (11.12, "00:11.12"),
+            (11.82, "00:11.82"),
+            (59.994, "00:59.99"),
+            (59.995, "01:00.00"),
+            (3599.999, "1:00:00.00"),
+            (36000.005, "10:00:00.01"),
+        ] {
+            assert_eq!(timestamp(doc_view::tick(time)), expected);
+        }
+    }
+
+    #[test]
+    fn silence_or_one_loud_sample_does_not_extend_a_long_syllable() {
+        let mut sound = Sound {
+            levels: vec![-65; 100],
+            ..Default::default()
+        };
+        sound.levels[99] = -18;
+        assert!(!voiced_tail(&sound, 1.0, -36));
+        sound.levels[94..].fill(-24);
+        assert!(voiced_tail(&sound, 1.0, -36));
+        assert!(!voiced_tail(&sound, 1.5, -36));
+    }
+
+    #[test]
+    fn visual_tail_is_bounded_and_leaves_long_tokens_alone() {
+        assert_eq!(reading_tail(0.2, 18.75 - 18.39), 0.0);
+        assert_eq!(reading_tail(0.06, 0.18), 0.06);
+        assert_eq!(reading_tail(1.2, 0.24), 0.18);
+        assert_eq!(reading_tail(0.4, 0.48), 0.0);
+        assert_eq!(reading_tail(-0.1, 0.2), 0.0);
+    }
+
     #[test]
     fn quiet_word_gap_needs_acoustic_and_vad_confirmation() {
         let mut sound = Sound {

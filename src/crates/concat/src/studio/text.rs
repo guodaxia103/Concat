@@ -7,6 +7,19 @@ use super::*;
 impl Studio {
     // ── fonts ──
 
+    /// Probe the actual glyphs, not English family names. Keep file access on
+    /// the same worker that already builds the font database for the picker.
+    pub(crate) fn system_font_families() -> (Vec<String>, HashSet<String>) {
+        let fonts = concat_text::Fonts::new();
+        let families = fonts.families();
+        let han = families
+            .iter()
+            .filter(|family| fonts.missing(family, 400, "字幕文字").is_empty())
+            .cloned()
+            .collect();
+        (families, han)
+    }
+
     /// The families a title can be set in, in the order the picker shows
     /// them: the bundled face; then the user's own - the project's fonts
     /// and the app's installed ones, once each, in alphabetical order; then
@@ -31,6 +44,9 @@ impl Studio {
                 out.push(family);
             }
         }
+        if i18n::current().starts_with("zh") {
+            out.sort_by_key(|family| !self.text_shelf.han_families.contains(family));
+        }
         out
     }
 
@@ -44,12 +60,14 @@ impl Studio {
             font.family.hash(&mut hasher);
         }
         self.system_fonts.hash(&mut hasher);
+        i18n::current().starts_with("zh").hash(&mut hasher);
         hasher.finish()
     }
 
     /// The machine's families have been read; see `system_fonts`.
-    pub fn system_fonts_known(&mut self, families: Vec<String>) {
+    pub fn system_fonts_known(&mut self, (families, han): (Vec<String>, HashSet<String>)) {
         self.system_fonts = families;
+        self.text_shelf.han_families = han;
     }
 
     /// Font files the user picked: each is copied to the app's own folder,
@@ -368,6 +386,7 @@ impl Studio {
             return;
         };
         let mut commands = Vec::new();
+        let mut restyled = false;
         for id in &ids {
             let Some(item) = doc_view::parse::<ItemId>(id) else {
                 continue;
@@ -378,6 +397,28 @@ impl Studio {
             ) else {
                 continue;
             };
+            let mut checked;
+            let after = if let (Some(old), Some(new)) =
+                (doc_view::title(before), doc_view::title(after))
+                && new.content != old.content
+                && crate::panes::transcript::review_lane(self.committed(), before.lane)
+            {
+                checked = after.clone();
+                let Some(title) = doc_view::title_mut(&mut checked) else {
+                    continue;
+                };
+                if !inspector::finish_caption(old, title) {
+                    self.notify(&t("transcript.invalidCaption"), true);
+                    return;
+                }
+                &checked
+            } else {
+                after
+            };
+            // Applying only motion to a whole caption lane must not
+            // overwrite each caption's individual typography and position.
+            restyled |= before.picture.offset_y != after.picture.offset_y
+                || doc_view::title(before) != doc_view::title(after);
             commands.extend(clip_edit_commands(
                 item,
                 before,
@@ -391,7 +432,8 @@ impl Studio {
         // Every caption of a caption lane restyled or moved (the batch
         // `style_targets` made of one, or all of them selected): the lane's
         // look follows, so captions laid on it later take this one.
-        if let Some(first) = ids.first()
+        if restyled
+            && let Some(first) = ids.first()
             && let Some(after) = doc_view::item_by(&echo, first)
             && let Some(lane) = doc_view::lane(self.committed(), after.lane)
             && let Some(look) = lane.captions.as_ref()

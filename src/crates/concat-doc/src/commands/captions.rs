@@ -38,6 +38,16 @@ pub enum CaptionEdit {
         /// The word the second part starts with; not the first.
         at_word: usize,
     },
+    /// Split at a known speech boundary, including inside a word or a
+    /// sentence without spaces. The first caption keeps its identity.
+    SplitAt {
+        /// The caption.
+        item: ItemId,
+        /// The split on the timeline.
+        at: Tick,
+        /// Character index of the first letter on the right.
+        cut: u32,
+    },
     /// A caption joined with the next on its lane, which goes: the one
     /// caption runs from the first's start to the second's end, its words
     /// both's with a space between.
@@ -253,6 +263,10 @@ impl Ed<'_> {
             match edit {
                 CaptionEdit::SetText { item, text } => self.set_caption_text(*item, text)?,
                 CaptionEdit::Split { item, at_word } => self.split_caption(*item, *at_word)?,
+                CaptionEdit::SplitAt { item, at, cut } => {
+                    let (clip, title) = caption(self, *item)?;
+                    self.divide_caption(*item, &clip, &title, *at, *cut)?;
+                }
                 CaptionEdit::Merge { item } => self.merge_caption(*item)?,
                 CaptionEdit::Shift { items, by } => self.shift_captions(items, *by)?,
                 CaptionEdit::SetKeyword { item, word, on } => {
@@ -309,17 +323,34 @@ impl Ed<'_> {
         let Some(at) = Tick::from_display_seconds(zero.display_seconds() + said) else {
             return refuse("That word is said past the end of time.");
         };
+        self.divide_caption(id, &item, &title, at, cut)
+    }
+
+    fn divide_caption(
+        &mut self,
+        id: ItemId,
+        item: &Item,
+        title: &Title,
+        at: Tick,
+        cut: u32,
+    ) -> Result<(), CommandError> {
+        let chars: Vec<char> = title.content.chars().collect();
+        let Some((head, tail)) = chars.split_at_checked(cut as usize) else {
+            return refuse("The split is outside the caption text.");
+        };
+        let head_text = head.iter().collect::<String>().trim_end().to_owned();
+        let tail_text = tail.iter().collect::<String>();
+        if head_text.is_empty() || tail_text.trim().is_empty() {
+            return refuse("A split needs text on both sides.");
+        }
         let Some(tail) = self.split_one(id, at, TickDur::ZERO)? else {
             return refuse("That word is said outside the caption.");
         };
-        let chars: Vec<char> = title.content.chars().collect();
-        let head_text: String = chars[..cut as usize].iter().collect();
-        let tail_text: String = chars[cut as usize..].iter().collect();
-        let (head_text, tail_text) = (head_text.trim_end().to_owned(), tail_text);
+        let head_len = head_text.chars().count() as u32;
         let head_words: Vec<TimedWord> = title
             .words
             .iter()
-            .filter(|w| w.to <= head_text.chars().count() as u32)
+            .filter(|w| w.to <= head_len)
             .copied()
             .collect();
         let tail_words: Vec<TimedWord> = title
@@ -333,12 +364,20 @@ impl Ed<'_> {
             })
             .collect();
         let clip = item.heard.map(|heard| heard.clip);
-        for (id, text, words) in [(id, head_text, head_words), (tail, tail_text, tail_words)] {
+        for (id, text, words, base) in [
+            (id, head_text, head_words, 0),
+            (tail, tail_text, tail_words, cut),
+        ] {
+            let len = text.chars().count() as u32;
             self.update(id, |item| {
                 item.name = first_line(&text);
                 if let Content::Title(title) = &mut item.content {
                     title.content = text;
-                    title.runs.clear();
+                    title.runs.retain_mut(|run| {
+                        run.start = run.start.saturating_sub(base);
+                        run.end = run.end.saturating_sub(base).min(len);
+                        run.start < run.end
+                    });
                     title.words = words;
                 }
             })?;

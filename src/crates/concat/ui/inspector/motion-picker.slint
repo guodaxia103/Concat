@@ -38,6 +38,7 @@ export global MotionTiles {
 
 component MotionCard inherits Rectangle {
     in property <MotionTile> tile;
+    in property <string> sample;
     in property <string> label;
     in property <bool> selected;
     /// The None card: no picture, a struck circle.
@@ -72,7 +73,7 @@ component MotionCard inherits Rectangle {
         clip: true;
         background: root.none ? Theme.well : #0c0c0e;
 
-        if !root.none: Image {
+        if !root.none && root.sample == "": Image {
             source: @image-url("../assets/motion-still.jpg");
             image-fit: cover;
             width: parent.width * Math.max(0, root.pose.scale * root.pose.sx);
@@ -81,6 +82,26 @@ component MotionCard inherits Rectangle {
             y: (parent.height - self.height) / 2 + parent.height * root.pose.dy;
             transform-rotation: root.pose.rotation * 1deg;
             opacity: Math.max(0, Math.min(1, root.pose.opacity));
+        }
+
+        // A caption moves as text rather than a landscape. The same engine
+        // poses drive translation, stretch, opacity and rotation for both.
+        if !root.none && root.sample != "": Text {
+            width: parent.width - 6px;
+            height: parent.height;
+            x: 3px + parent.width * root.pose.dx;
+            y: parent.height * root.pose.dy;
+            transform-scale-x: root.pose.scale * root.pose.sx;
+            transform-scale-y: root.pose.scale * root.pose.sy;
+            transform-rotation: root.pose.rotation * 1deg;
+            opacity: Math.max(0, Math.min(1, root.pose.opacity));
+            text: root.sample;
+            color: #fff;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            font-size: 16px;
+            font-weight: 600;
+            overflow: elide;
         }
 
         if root.none: Icon {
@@ -124,6 +145,7 @@ component MotionCard inherits Rectangle {
 /// the width holds, each as wide as the columns leave.
 export component MotionPicker inherits Rectangle {
     in property <[MotionTile]> tiles;
+    in property <string> sample;
     /// The moves' names, in the tiles' order, without None.
     in property <[string]> labels;
     in property <string> none-label;
@@ -144,6 +166,7 @@ export component MotionPicker inherits Rectangle {
         x: Math.mod(i, root.columns) * (root.size + root.gap);
         y: Math.floor(i / root.columns) * (root.size + 22px + root.gap);
         size: root.size;
+        sample: root.sample;
         none: i == 0;
         tile: i == 0 ? root.tiles[0] : root.tiles[i - 1];
         label: i == 0 ? root.none-label : root.labels[i - 1];

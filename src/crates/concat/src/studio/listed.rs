@@ -79,7 +79,7 @@ pub struct Listed {
     then: Option<(String, Then)>,
     bulk: Option<Bulk>,
     /// The text styles are on their way, unasked.
-    stocking: bool,
+    pub(super) stocking: bool,
     asked: Asked,
     /// Goes up when any of the above changes what a shelf shows.
     edition: u64,

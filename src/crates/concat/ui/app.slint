@@ -704,6 +704,7 @@ export component App inherits Window {
                     if (!root.start.busy) { root.start-dismiss(); }
                     return accept;
                 }
+                if (!root.on-start && Transcript.popup >= 0) { Transcript.dismiss(); return accept; }
                 // The tool cards, under the sheets: the one in front first.
                 // A floating card closes with its job running, which goes
                 // on and is there again when it is opened; a sheet that fills

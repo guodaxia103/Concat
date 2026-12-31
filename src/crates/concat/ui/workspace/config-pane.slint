@@ -18,6 +18,8 @@ import {
 import {
     CurveData, CurveGroupData, WheelData, WheelGroupData,
 } from "../inspector/grading.slint";
+import { Look } from "../inspector/look-panel.slint";
+import { SwitchRow } from "../inspector/controls.slint";
 import { TextPanel } from "../inspector/text-panel.slint";
 import { ShapePanel } from "../inspector/shape-panel.slint";
 import { CaptionList, CaptionListSection } from "../dialogs/captions.slint";
@@ -239,6 +241,7 @@ export component ConfigPane inherits Rectangle {
             root.caption-tab = 1;
             root.tab = 0;
             root.section-text = 0;
+            root.section-caption = 1;
             root.words-wanted = true;
         }
     }
@@ -426,7 +429,9 @@ export component ConfigPane inherits Rectangle {
                 : root.is-sound-layer ? ["Layer", "AudioEffects"]
                 : ["Sound", "AudioEffects"])
         : root.heading == "Effects" ? ["Effects"]
-        : root.heading == "Text" ? ["Text", "Animate"]
+        : root.heading == "Text" ? (Look.caption-lane
+            ? ["Settings", "Text", "Font", "Styles", "Animate"]
+            : ["Text", "Font", "Styles", "Settings", "Animate"])
         : ["Layer", "Adjust", "Effects"];
     /// A mark for each section, in the same order: where the clip sits,
     /// what makes it better, its colour's knobs; its level and its sound's
@@ -444,7 +449,7 @@ export component ConfigPane inherits Rectangle {
                 : root.is-sound-layer ? [Glyph.filter, Glyph.waveform]
                 : [Glyph.volume, Glyph.waveform])
         : root.heading == "Effects" ? [Glyph.sparkle]
-        : root.heading == "Text" ? [Glyph.text-mark, Glyph.circle-play]
+        : root.heading == "Text" ? []
         : [Glyph.filter, Glyph.sliders, Glyph.sparkle];
     }
     /// The sections as the strip shows them. Held, not bound (#768): see
@@ -461,10 +466,15 @@ export component ConfigPane inherits Rectangle {
                 : root.is-sound-layer ? [I18n.t("common.layer"), I18n.t("configPane.audioEffects")]
                 : [I18n.t("configPane.basic"), I18n.t("configPane.audioEffects")])
         : root.heading == "Effects" ? [I18n.t("common.effects")]
-        : root.heading == "Text" ? [I18n.t("common.text"), I18n.t("motion.animate")]
+        : root.heading == "Text" ? (Look.caption-lane
+            ? [I18n.t("common.settings"), I18n.t("titleBar.edit"), I18n.t("textPanel.font"),
+                I18n.t("textPanel.flowerStyle"), I18n.t("textPanel.captionMotion")]
+            : [I18n.t("titleBar.edit"), I18n.t("textPanel.font"), I18n.t("textPanel.flowerStyle"),
+                I18n.t("common.settings"), I18n.t("motion.animate")])
         : [I18n.t("common.layer"), I18n.t("common.adjust"), I18n.t("common.effects")];
     }
     property <string> sections-key: root.heading + ":"
+        + (root.is-text && Look.caption-lane ? "captions" : "") + ":"
         + (root.is-shape ? "shape" : "") + ":"
         + (root.is-sound-layer ? "sound-layer" : "") + ":"
         + (root.selected.level-only ? "batch" : "") + ":"
@@ -481,18 +491,27 @@ export component ConfigPane inherits Rectangle {
     property <int> section-audio;
     property <int> section-effects;
     property <int> section-text;
+    // The caption inspector starts on Edit, one place after Settings.
+    property <int> section-caption: 1;
     property <int> section-layer;
     property <int> section: root.heading == "Video" ? root.section-video
         : root.heading == "Audio" ? root.section-audio
         : root.heading == "Effects" ? root.section-effects
-        : root.heading == "Text" ? root.section-text
+        : root.heading == "Text" ? (Look.caption-lane ? root.section-caption : root.section-text)
         : root.heading == "Filter" ? root.section-layer
         : 0;
     function pick-section(index: int) {
         if (root.heading == "Video") { root.section-video = index; }
         else if (root.heading == "Audio") { root.section-audio = index; }
         else if (root.heading == "Effects") { root.section-effects = index; }
-        else if (root.heading == "Text") { root.section-text = index; }
+        else if (root.heading == "Text") {
+            // Do not let a hidden range silently change the target of a preset.
+            if (root.sections[index] != "Text" && root.selected.styling-words) {
+                root.clip-select-words(0, 0);
+            }
+            if (Look.caption-lane) { root.section-caption = index; }
+            else { root.section-text = index; }
+        }
         else if (root.heading == "Filter") { root.section-layer = index; }
     }
 
@@ -521,7 +540,8 @@ export component ConfigPane inherits Rectangle {
         else if (root.jump-tab == "Effects") { root.tab = root.tabs.length - 1; }
         // Enhance sits second in the Video tab for a video and a still
         // alike, and Audio effects second in the Audio tab.
-        root.pick-section(root.jump-section == "Enhance" || root.jump-section == "AudioEffects"
+        root.pick-section(root.heading == "Text" && Look.caption-lane ? 1
+            : root.jump-section == "Enhance" || root.jump-section == "AudioEffects"
             ? 1 : 0);
     }
     changed jump-token => { root.jump(); }
@@ -888,6 +908,7 @@ export component ConfigPane inherits Rectangle {
             padding: 0px;
 
             PaneScroll {
+                page: root.tab * 10 + root.section;
                 // Basic, with the clip's speed under it: one knob is not a
                 // page of its own.
                 if root.showing == "Basic": VerticalLayout {
@@ -963,7 +984,8 @@ export component ConfigPane inherits Rectangle {
                     commit => { root.clip-commit(); }
                 }
 
-                if root.showing == "Text": TextPanel {
+                if root.heading == "Text" && root.showing != "Animate": TextPanel {
+                    page: root.showing;
                     selected: root.selected;
                     families: root.font-families;
                     focus-wanted: root.words-wanted;
@@ -1089,6 +1111,19 @@ export component ConfigPane inherits Rectangle {
                     }
                     commit => { root.clip-commit(); }
                 }
+            }
+        }
+
+        if root.has-selection && !root.caption-list-shown && root.heading == "Text"
+                && Look.caption-lane && !root.selected.styling-words: Rectangle {
+            height: 42px;
+            background: Theme.panel;
+            Rectangle { height: 1px; background: Theme.line; }
+            SwitchRow {
+                height: parent.height;
+                label: I18n.t("textPanel.allCaptions");
+                checked: Look.all-captions;
+                toggled(on) => { Look.caption-scope(on); }
             }
         }
     }

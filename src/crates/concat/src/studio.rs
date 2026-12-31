@@ -76,8 +76,9 @@ mod copy_tests;
 mod edit;
 mod gestures;
 mod inspector;
-mod keyboard;
+pub(crate) use inspector::set_words;
 pub(crate) mod kaipai;
+mod keyboard;
 mod keyframes;
 mod listed;
 mod look_panel;
@@ -1890,6 +1891,9 @@ fn commit_key(commands: &[Command]) -> String {
                 }
                 if patch.title.is_some() {
                     fields.push("title");
+                }
+                if patch.motion.is_some() {
+                    fields.push("motion");
                 }
                 if patch.effects.is_some() {
                     fields.push("effects");

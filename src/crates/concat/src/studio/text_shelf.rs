@@ -17,6 +17,8 @@ const BATCH: usize = 24;
 /// The cards' pictures.
 #[derive(Default)]
 pub struct TextShelf {
+    /// System faces with glyphs for the Chinese picker sample.
+    pub(super) han_families: HashSet<String>,
     /// By preset id. One painted again takes the place of the one before.
     pictures: HashMap<String, slint::Image>,
     /// The page was opened this launch: nothing is painted before it is.
@@ -38,7 +40,19 @@ impl TextShelf {
 
 type Pixels = slint::SharedPixelBuffer<slint::Rgb8Pixel>;
 
+// A uniform specimen makes outlines, shadows and colours comparable across
+// styles. Keep saved examples and runs whose offsets refer to specific words.
+fn sample_in_chinese(preset: &TextPreset) -> bool {
+    preset.category != presets::OWN_SHELF && preset.style.runs.is_empty()
+}
+
 impl Studio {
+    /// Repaint on a language change even when the shelf has already been opened.
+    pub(crate) fn refresh_text_samples(&mut self) {
+        self.text_shelf.pictures.clear();
+        self.paint_text_cards();
+    }
+
     /// The Text page came up: its cards are painted, the first time.
     pub fn show_text_shelf(&mut self) {
         if !self.text_shelf.shown {
@@ -49,8 +63,8 @@ impl Studio {
         self.ask_library_again();
     }
 
-    /// Paints the card of every preset the library has no picture of - the
-    /// user's own, mostly - on a thread of its own, a batch at a
+    /// Paints missing cards and localized samples of installed presets
+    /// on a thread of its own, a batch at a
     /// time. One painted before is read back from the previews folder, so
     /// it is only the first time that takes a moment.
     pub(super) fn paint_text_cards(&mut self) {
@@ -61,19 +75,26 @@ impl Studio {
             self.text_shelf.again = true;
             return;
         }
+        let language = i18n::current();
+        let chinese = language.starts_with("zh");
         let looks: Vec<(String, Title, Option<std::path::PathBuf>)> = self
             .text_presets
             .iter()
-            .filter(|preset| {
-                self.listed.picture(&preset.id).is_none()
-                    && (self.text_shelf.pictured || !self.listed.draws(&preset.id))
-            })
-            .map(|preset| {
-                (
-                    preset.id.clone(),
-                    self.title_of_preset(preset),
-                    preset.font.clone(),
-                )
+            .filter_map(|preset| {
+                // Use the actual renderer and its fallback fonts for Chinese previews.
+                // Keep user-authored samples, styled runs and the preset itself intact.
+                let localize = chinese && sample_in_chinese(preset);
+                if !localize
+                    && (self.listed.picture(&preset.id).is_some()
+                        || (!self.text_shelf.pictured && self.listed.draws(&preset.id)))
+                {
+                    return None;
+                }
+                let mut style = self.title_of_preset(preset);
+                if localize {
+                    style.content = "文字".to_owned();
+                }
+                Some((preset.id.clone(), style, preset.font.clone()))
             })
             .collect();
         if looks.is_empty() {
@@ -100,7 +121,13 @@ impl Studio {
                             }
                         })
                         .collect();
+                    let painted_language = language.clone();
                     crate::host::on_ui(move |studio, _, _| {
+                        // A language switch queues another pass. Don't put
+                        // samples from this pass back in the cleared cache.
+                        if painted_language != i18n::current() {
+                            return;
+                        }
                         let painted = painted
                             .into_iter()
                             .map(|(id, pixels)| (id, slint::Image::from_rgb8(pixels)));
@@ -192,16 +219,35 @@ impl Studio {
             Look::Here(preset) => (&preset.id, &preset.name, CardState::Here),
             Look::Away(item, state) => (&item.id, &item.name, *state),
         };
+        let art = self.text_shelf.pictures.get(id).cloned();
+        // While the Chinese cards are being painted, the catalogue's
+        // English thumbnail would flash up in this exact same slot.
+        let painting = art.is_none()
+            && i18n::current().starts_with("zh")
+            && match look {
+                Look::Here(preset) => {
+                    (!self.text_shelf.shown || self.text_shelf.painting)
+                        && sample_in_chinese(preset)
+                }
+                // On a clean profile the catalogue can arrive before its
+                // styles. Keep the real preview if sync is disabled or failed.
+                Look::Away(..) => {
+                    self.prefs.syncs_library()
+                        && (!self.text_shelf.pictured || self.listed.stocking)
+                }
+            };
         TextCardData {
             id: id.as_str().into(),
-            name: name.as_str().into(),
-            art: self
-                .text_shelf
-                .pictures
-                .get(id)
-                .cloned()
-                .or_else(|| self.listed.picture(id))
-                .unwrap_or_default(),
+            name: if painting {
+                t("phoneCommon.loading").into()
+            } else {
+                name.as_str().into()
+            },
+            art: if painting {
+                slint::Image::default()
+            } else {
+                art.or_else(|| self.listed.picture(id)).unwrap_or_default()
+            },
             own: look.category() == presets::OWN_SHELF,
             state,
         }
@@ -263,6 +309,30 @@ pub(super) fn pixels_at(path: &std::path::Path) -> Result<Pixels, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chinese_style_samples_preserve_saved_examples_and_styled_words() {
+        let mut preset = presets::parse(
+            r#"
+            id = "t.two"
+            name = "Two colours"
+            [style]
+            content = "One two"
+            [[style.runs]]
+            start = 4
+            end = 7
+            italic = true
+            "#,
+            None,
+        )
+        .expect("valid preset");
+        assert!(!sample_in_chinese(&preset));
+        preset.style.runs.clear();
+        assert!(sample_in_chinese(&preset));
+        preset.category = presets::OWN_SHELF.to_owned();
+        assert!(!sample_in_chinese(&preset));
+        assert_eq!(preset.style.content, "One two");
+    }
 
     #[test]
     fn a_search_reads_a_presets_name_shelf_words_tags_and_font() {

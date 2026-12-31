@@ -8,14 +8,14 @@ import { Glyph } from "../icons.slint";
 import { IconButton, Row, Section, SectionBody, SectionHeader } from "../primitives/panel.slint";
 import { SegmentedControl } from "../primitives/segmented-control.slint";
 import { Select } from "../primitives/select.slint";
-import { FontPicker } from "font-picker.slint";
+import { FontGrid } from "font-picker.slint";
 import { NumberField } from "../primitives/number-field.slint";
 import { Button } from "../primitives/modal.slint";
 import {
     ColourField, HelpButton, InspectorFmt, Param, ParamFormat, SwitchRow,
 } from "controls.slint";
 import {
-    DepthSection, FillSection, OutlineSection, PlateCutRows, ShadowSection, StyleSection,
+    DepthSection, FillSection, Look, LookFill, OutlineSection, PlateCutRows, ShadowSection, StyleSection,
 } from "look-panel.slint";
 import {
     ClipField, ClipTextField, SelectedClipData, TextAlignment,
@@ -27,10 +27,9 @@ import {
 // own inspector and nothing else: no volume, no speed, no audio filters.
 // Offering those tabs would be offering panels that can only say "nothing
 // here", which is why the tab strip drops them rather than disabling them.
-//
-// The drawers are in the order a title is made: the words, a style to start
-// from, their typography, the parts of the look - see look-panel.slint -
-// the box they sit in, and where the box goes.
+// Edit starts with the words and the controls used for caption cleanup.
+// Font, style presets and advanced box/paint controls live on separate
+// pages. A range selection only exposes operations supported by RunStyle.
 //
 // The document keeps sizes as fractions of the output frame, never points
 // or pixels, so a title dialled in at 1080p does not move when the project
@@ -40,6 +39,7 @@ import {
 // fraction is what is stored, still.
 export component TextPanel inherits VerticalLayout {
     in property <SelectedClipData> selected;
+    in property <string> page: "Text";
     /// The faces this build bundles.
     in property <[string]> families: ["Hanken Grotesk"];
 
@@ -72,6 +72,7 @@ export component TextPanel inherits VerticalLayout {
     // Local editing state, seeded rather than bound — see the note on
     // AdjustPanel, which has the same problem for the same reason.
     property <float> size;
+    property <float> scale;
     property <float> alpha;
     property <float> plate-alpha;
     property <float> plate-radius;
@@ -103,8 +104,14 @@ export component TextPanel inherits VerticalLayout {
     property <float> frame-w: Math.max(1, root.selected.frame-width);
     property <float> frame-h: Math.max(1, root.selected.frame-height);
 
+    // Work in whole output pixels for captions, so typing 80 on a tall
+    // canvas never rounds through a three-decimal fractional control.
+    property <bool> pixels: Look.caption-lane && root.selected.frame-height >= 2;
+    changed pixels => { root.seed(); }
     function seed() {
-        root.size = root.selected.font-size;
+        root.size = root.pixels ? Math.round(root.selected.font-size * root.frame-h)
+            : root.selected.font-size;
+        root.scale = root.selected.scale;
         root.alpha = root.selected.text-opacity;
         root.plate-alpha = root.selected.plate-opacity;
         root.plate-radius = root.selected.plate-radius;
@@ -181,33 +188,16 @@ export component TextPanel inherits VerticalLayout {
     }
 
     // ── content ──────────────────────────────────────────────────────────
-    if !root.batch: Section {
+    if root.page == "Text" && !root.batch: Section {
         first: true;
-        // The field cannot take the caret folded away.
-        property <bool> wanted: root.focus-wanted;
-        changed wanted => {
-            if (self.wanted) {
-                content.open = true;
-            }
-        }
-        init => {
-            if (root.focus-wanted) {
-                content.open = true;
-            }
-        }
-        content := SectionHeader {
-            title: I18n.t("textPanel.content");
-            collapsible: true;
-            summary: root.selected.content == "" ? "Empty" : root.selected.content;
-        }
-
-        if content.open: SectionBody {
+        SectionBody {
+            padding-top: 12px;
             padding-left: Theme.pad;
             padding-right: Theme.pad;
 
             // Scrolls past its bottom and is drawn taller by its corner.
             body-box := ResizeBox {
-                box-height: 64px;
+                box-height: 80px;
                 min-box: 40px;
                 ground: Theme.field;
                 pad-x: 8px;
@@ -216,6 +206,7 @@ export component TextPanel inherits VerticalLayout {
                 focused: body.has-focus;
 
                 body := TextInput {
+                    accessible-label: I18n.t("textPanel.content");
                     x: 0;
                     y: body-box.pad-y;
                     width: body-box.view-width;
@@ -242,6 +233,9 @@ export component TextPanel inherits VerticalLayout {
                     property <string> clip-id: root.selected.id;
                     property <string> typed-for;
                     changed clip-id => {
+                        self.typed-for = "";
+                        self.held-anchor = 0;
+                        self.held-cursor = 0;
                         self.text = root.selected.content;
                         self.clear-selection();
                     }
@@ -345,28 +339,22 @@ export component TextPanel inherits VerticalLayout {
                 }
             }
 
-            // What the typography below is aimed at, said where the words
-            // are selected: a person who dragged over a word should not
-            // have to guess whether the colour goes on it or on the lot.
-            HorizontalLayout {
-                padding-top: 6px;
+            if root.selected.styling-words: HorizontalLayout {
                 spacing: 6px;
                 Text {
-                    text: root.selected.styling-words
-                        ? I18n.t("textPanel.stylingWords")
-                        : I18n.t("textPanel.stylingTitle");
-                    color: root.selected.styling-words ? Theme.accent : Theme.fg-muted;
-                    font-size: Theme.fs-prose;
+                    text: I18n.t("textPanel.stylingWords");
+                    color: Theme.accent;
+                    font-size: Theme.fs-sm;
                     wrap: word-wrap;
                     vertical-alignment: center;
                     horizontal-stretch: 1;
                 }
-                if root.selected.styling-words && root.selected.words-styled: Button {
+                if root.selected.words-styled: Button {
                     label: I18n.t("textPanel.resetWords");
                     ghost: true;
                     clicked => { root.reset-words(); }
                 }
-                if root.selected.styling-words: Button {
+                Button {
                     label: I18n.t("textPanel.wholeTitle");
                     ghost: true;
                     clicked => { root.select-words(0, 0); }
@@ -375,96 +363,30 @@ export component TextPanel inherits VerticalLayout {
         }
     }
 
-    // A style is the whole title's, so there is none to pick for some of
-    // its words.
-    if !root.selected.styling-words: StyleSection { }
-
-    // ── typography ───────────────────────────────────────────────────────
-    // The face, its weight, its size and its case.
-    Section {
-        typography := SectionHeader {
-            title: I18n.t("textPanel.typography");
-            collapsible: true;
-            summary: root.selected.font-family;
-        }
-
-        if typography.open: SectionBody {
-        // Folded away, the box above cannot show its selection; this says
-        // the controls here still style those words, and lets them go.
-        if root.selected.styling-words: HorizontalLayout {
-            padding-bottom: 4px;
-            spacing: 6px;
-            Text {
-                text: I18n.t("textPanel.stylingWords");
-                color: Theme.accent;
-                font-size: Theme.fs-sm;
-                vertical-alignment: center;
-                horizontal-stretch: 1;
-            }
-            Button {
-                label: I18n.t("textPanel.wholeTitle");
-                ghost: true;
-                clicked => { root.select-words(0, 0); }
-            }
-        }
-        Row {
-            label: I18n.t("textPanel.font");
-            label-width: root.label-w;
-            // Searchable, each family in its own face; red when the title
-            // names one this machine does not have.
-            FontPicker {
-                family: root.selected.font-family;
-                missing: root.selected.font-missing;
-                picked(family) => {
-                    root.set-text(ClipTextField.font-family, family);
-                    root.commit();
-                }
-            }
-            // A font of your own, from a file: it joins the list for good
-            // and the title is set in it.
-            IconButton {
-                glyph: Glyph.import;
-                label: I18n.t("textPanel.importFont");
-                clicked => { root.import-font(); }
-            }
-        }
-
-        // This look, kept: what new titles and generated captions start
-        // from. The words stay this title's own.
-        Row {
-            label: "";
-            label-width: root.label-w;
-            Button {
-                label: I18n.t("textPanel.useForNewTitles");
-                ghost: true;
-                clicked => { root.set-default(); }
-            }
-        }
-
-        Row {
-            label: I18n.t("textPanel.fontWeight");
-            label-width: root.label-w;
-            Select {
-                options: [I18n.t("textPanel.regular"), I18n.t("common.medium"), I18n.t("textPanel.semibold"), I18n.t("textPanel.bold")];
-                current <=> root.weight-index;
-                changed(index) => {
-                    root.set(ClipField.font-weight, root.weights[index]);
-                    root.commit();
-                }
-            }
-        }
-
+    if root.page == "Text": SectionBody {
         Param {
-            label: I18n.t("common.size");
+            inline-rail: true;
+            label: I18n.t("textPanel.fontSize");
             value <=> root.size;
-            minimum: 0.01;
-            maximum: 0.5;
-            step: 0.005;
-            default-value: 0.09;
+            minimum: root.pixels ? Math.ceil(root.frame-h * 0.01) : 0.01;
+            maximum: root.pixels ? Math.floor(root.frame-h * 0.5) : 0.5;
+            step: root.pixels ? 1 : 0.005;
+            default-value: root.pixels ? Math.round(root.frame-h * 0.09) : 0.09;
             fmt: ParamFormat.height;
-            unit: "%";
-            unit-scale: 100;
-            changed(v) => { root.set(ClipField.font-size, v); root.commit(); }
+            unit: root.pixels ? "px" : "%";
+            unit-scale: root.pixels ? 1 : 100;
+            changed(v) => {
+                root.set(ClipField.font-size, root.pixels ? v / root.frame-h : v);
+                root.commit();
+            }
+        }
+
+        // A complex fill must keep its stops. Its controls live in Settings.
+        if root.selected.styling-words || Look.fill == LookFill.colour: ColourField {
+            label: I18n.t("common.color");
+            value: root.selected.fill;
+            alpha: false;
+            changed(colour) => { root.set-colour(ClipTextField.color, colour); root.commit(); }
         }
 
         // Each caption shows what it does: a bold B, a slanted I, a U and
@@ -514,6 +436,176 @@ export component TextPanel inherits VerticalLayout {
             }
         }
 
+        if !root.selected.styling-words: Param {
+            inline-rail: true;
+            label: I18n.t("common.opacity");
+            value <=> root.alpha;
+            minimum: 0;
+            maximum: 1;
+            step: 0.01;
+            default-value: 1;
+            fmt: ParamFormat.fraction;
+            unit: "%";
+            unit-scale: 100;
+            changed(v) => { root.set(ClipField.text-opacity, v); root.commit(); }
+        }
+    }
+
+    if root.page == "Text" && !root.selected.styling-words: SectionBody {
+        Row {
+            label: I18n.t("textPanel.textAlign");
+            label-width: root.label-w;
+            SegmentedControl {
+                options: [I18n.t("common.left"), I18n.t("textPanel.center"), I18n.t("common.right")];
+                icons: [Glyph.align-left, Glyph.align-center-x, Glyph.align-right];
+                current: root.selected.align == TextAlignment.right ? 2
+                    : root.selected.align == TextAlignment.center ? 1 : 0;
+                changed(index) => { root.set(ClipField.align, index); root.commit(); }
+            }
+        }
+
+        Param {
+            inline-rail: true;
+            label: I18n.t("textPanel.tracking");
+            value <=> root.tracking;
+            minimum: -0.05;
+            maximum: 0.3;
+            step: 0.005;
+            default-value: 0;
+            fmt: ParamFormat.outline;
+            unit: "%";
+            unit-scale: 100;
+            changed(v) => { root.set(ClipField.tracking, v); root.commit(); }
+        }
+
+        Param {
+            inline-rail: true;
+            label: I18n.t("textPanel.lineHeight");
+            value <=> root.line-height;
+            minimum: 0.7;
+            maximum: 2.5;
+            step: 0.05;
+            default-value: 1.2;
+            fmt: ParamFormat.rate;
+            unit: "x";
+            changed(v) => { root.set(ClipField.line-height, v); root.commit(); }
+        }
+    }
+
+    if root.page == "Settings" && Look.caption-lane: SectionHeader {
+        title: I18n.t("textPanel.captionPosition");
+    }
+
+    if (root.page == "Text" && !root.selected.styling-words)
+        || (root.page == "Settings" && Look.caption-lane): SectionBody {
+        Param {
+            inline-rail: true;
+            label: I18n.t("textPanel.horizontal");
+            value <=> root.offset-x;
+            minimum: -0.5;
+            maximum: 0.5;
+            step: 0.005;
+            default-value: 0;
+            fmt: ParamFormat.centred;
+            unit: "%";
+            unit-scale: 100;
+            changed(v) => { root.set(ClipField.offset-x, v); root.commit(); }
+        }
+
+        Param {
+            inline-rail: true;
+            label: I18n.t("textPanel.verticalPosition");
+            value <=> root.offset-y;
+            minimum: -0.5;
+            maximum: 0.5;
+            step: 0.005;
+            default-value: 0;
+            fmt: ParamFormat.centred;
+            unit: "%";
+            unit-scale: 100;
+            changed(v) => { root.set(ClipField.offset-y, v); root.commit(); }
+        }
+        Param {
+            inline-rail: true;
+            label: I18n.t("common.scale");
+            value <=> root.scale;
+            minimum: 0.05;
+            maximum: 8;
+            step: 0.01;
+            default-value: 1;
+            fmt: ParamFormat.fraction;
+            unit: "%";
+            unit-scale: 100;
+            changed(v) => { root.set(ClipField.scale, v); root.commit(); }
+        }
+    }
+
+    // Keep finer weight choices in Settings for captions, but make them
+    // directly accessible when styling only a selected word.
+    if (root.page == "Text" && (!Look.caption-lane || root.selected.styling-words))
+        || (root.page == "Settings" && Look.caption-lane): SectionBody {
+        Row {
+            label: I18n.t("textPanel.fontWeight");
+            label-width: root.label-w;
+            Select {
+                options: [I18n.t("textPanel.regular"), I18n.t("common.medium"), I18n.t("textPanel.semibold"), I18n.t("textPanel.bold")];
+                current <=> root.weight-index;
+                changed(index) => {
+                    root.set(ClipField.font-weight, root.weights[index]);
+                    root.commit();
+                }
+            }
+        }
+    }
+
+    if root.page == "Font": SectionBody {
+        padding-top: 12px;
+        Row {
+            label: I18n.t("textPanel.font");
+            label-width: root.label-w;
+            Text {
+                horizontal-stretch: 1;
+                text: root.selected.font-missing
+                    ? I18n.t("textPanel.fontNotFound") + " · " + root.selected.font-family
+                    : root.selected.font-family;
+                color: root.selected.font-missing ? Theme.danger : Theme.fg;
+                font-size: Theme.fs;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            // A font of your own, from a file: it joins the list for good
+            // and the title is set in it.
+            IconButton {
+                glyph: Glyph.import;
+                label: I18n.t("textPanel.importFont");
+                clicked => { root.import-font(); }
+            }
+        }
+
+        FontGrid {
+            family: root.selected.font-family;
+            picked(family) => {
+                root.set-text(ClipTextField.font-family, family);
+                root.commit();
+            }
+        }
+    }
+
+    if root.page == "Styles": StyleSection { first: true; }
+
+    if root.page == "Settings": SectionBody {
+        // This look, kept: what new titles and generated captions start
+        // from. The words stay this title's own.
+        if !Look.caption-lane: Row {
+            label: "";
+            label-width: root.label-w;
+            Button {
+                label: I18n.t("textPanel.useForNewTitles");
+                ghost: true;
+                clicked => { root.set-default(); }
+            }
+        }
+
         // The lit case clicked again goes back to the words as typed.
         Row {
             label: I18n.t("textPanel.letterCase");
@@ -546,47 +638,24 @@ export component TextPanel inherits VerticalLayout {
                 }
             }
         }
-
-        // The selected words' own colour. The whole title's is in the fill's
-        // drawer, which has more than one colour to offer.
-        if root.selected.styling-words: ColourField {
-            label: I18n.t("common.color");
-            value: root.selected.fill;
-            alpha: false;
-            changed(colour) => { root.set-colour(ClipTextField.color, colour); root.commit(); }
-        }
-
-        Param {
-            label: I18n.t("common.opacity");
-            value <=> root.alpha;
-            minimum: 0;
-            maximum: 1;
-            step: 0.01;
-            default-value: 1;
-            fmt: ParamFormat.fraction;
-            unit: "%";
-            unit-scale: 100;
-            changed(v) => { root.set(ClipField.text-opacity, v); root.commit(); }
-        }
-        }
     }
 
-    if !root.selected.styling-words: FillSection {
+    if root.page == "Settings": FillSection {
         colour: root.selected.fill;
         changed-colour(value) => {
             root.set-colour(ClipTextField.color, value);
             root.commit();
         }
     }
-    OutlineSection { }
-    ShadowSection { }
-    DepthSection { }
+    if root.page == "Settings": OutlineSection { }
+    if root.page == "Settings": ShadowSection { }
+    if root.page == "Settings": DepthSection { }
 
     // ── background ───────────────────────────────────────────────────────
     // The plate, to the painter and the document. A colour, not a flag -
     // turning it off is clearing it, and fully transparent is what "none"
     // is stored as.
-    Section {
+    if root.page == "Settings": Section {
         background := SectionHeader {
             title: I18n.t("textPanel.background");
             collapsible: true;
@@ -697,7 +766,7 @@ export component TextPanel inherits VerticalLayout {
 
     // ── layout ───────────────────────────────────────────────────────────
     // How the words fill their box, and how big the box is.
-    Section {
+    if root.page == "Settings": Section {
         layout := SectionHeader {
             title: I18n.t("textPanel.layout");
             collapsible: true;
@@ -707,18 +776,6 @@ export component TextPanel inherits VerticalLayout {
         }
 
         if layout.open: SectionBody {
-        Row {
-            label: I18n.t("textPanel.textAlign");
-            label-width: root.label-w;
-            SegmentedControl {
-                options: [I18n.t("common.left"), I18n.t("textPanel.center"), I18n.t("common.right")];
-                icons: [Glyph.align-left, Glyph.align-center-x, Glyph.align-right];
-                current: root.selected.align == TextAlignment.right ? 2
-                    : root.selected.align == TextAlignment.center ? 1 : 0;
-                changed(index) => { root.set(ClipField.align, index); root.commit(); }
-            }
-        }
-
         // The box, in pixels of the frame, or Auto: that side is sized by
         // the words, with the background's padding round them, so a title
         // whose words change - a caption made from a transcript - keeps
@@ -777,69 +834,6 @@ export component TextPanel inherits VerticalLayout {
                     changed(index) => { root.size-mode(false, index == 1); }
                 }
             }
-        }
-
-        Param {
-            label: I18n.t("textPanel.lineHeight");
-            value <=> root.line-height;
-            minimum: 0.7;
-            maximum: 2.5;
-            step: 0.05;
-            default-value: 1.2;
-            fmt: ParamFormat.rate;
-            unit: "x";
-            changed(v) => { root.set(ClipField.line-height, v); root.commit(); }
-        }
-
-        Param {
-            label: I18n.t("textPanel.tracking");
-            value <=> root.tracking;
-            minimum: -0.05;
-            maximum: 0.3;
-            step: 0.005;
-            default-value: 0;
-            fmt: ParamFormat.outline;
-            unit: "%";
-            unit-scale: 100;
-            changed(v) => { root.set(ClipField.tracking, v); root.commit(); }
-        }
-        }
-    }
-
-    // ── position ─────────────────────────────────────────────────────────
-    Section {
-        position := SectionHeader {
-            title: I18n.t("textPanel.position");
-            collapsible: true;
-            summary: InspectorFmt.format(ParamFormat.centred, root.offset-x)
-                + " · " + InspectorFmt.format(ParamFormat.centred, root.offset-y);
-        }
-
-        if position.open: SectionBody {
-        Param {
-            label: I18n.t("textPanel.horizontal");
-            value <=> root.offset-x;
-            minimum: -0.5;
-            maximum: 0.5;
-            step: 0.005;
-            default-value: 0;
-            fmt: ParamFormat.centred;
-            unit: "%";
-            unit-scale: 100;
-            changed(v) => { root.set(ClipField.offset-x, v); root.commit(); }
-        }
-
-        Param {
-            label: I18n.t("textPanel.vertical");
-            value <=> root.offset-y;
-            minimum: -0.5;
-            maximum: 0.5;
-            step: 0.005;
-            default-value: 0;
-            fmt: ParamFormat.centred;
-            unit: "%";
-            unit-scale: 100;
-            changed(v) => { root.set(ClipField.offset-y, v); root.commit(); }
         }
         }
     }

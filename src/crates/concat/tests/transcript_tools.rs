@@ -65,7 +65,7 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
     page.set_lines(slint::ModelRc::new(slint::VecModel::from(vec![
         TranscriptLineData {
             text: "字幕测试".into(),
-            time: "00:01".into(),
+            time: "00:11.82".into(),
             ..Default::default()
         },
     ])));
@@ -129,7 +129,7 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
         true, false,
     ])));
     draw();
-    click(112., 125.);
+    click(125., 125.);
     press(slint::platform::Key::Return.into());
     assert!(matches!(caret.get(), 3 | 6 | 9), "caret {}", caret.get());
     let hover = |y| {
@@ -153,6 +153,10 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
     hover(151.);
     click(162., 161.);
     assert_eq!(actions.borrow().as_slice(), &[23, 5]);
+    // The hover trash action targets one row, not the batch at the bottom.
+    hover(125.);
+    click(302., 125.);
+    assert_eq!(actions.borrow().as_slice(), &[23, 5, 24]);
     actions.borrow_mut().clear();
     let thumb = || {
         let pixels = draw();
@@ -297,8 +301,68 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
     }
     click(284., 74.);
     press("字".into());
+    assert_eq!(searches.borrow().last().unwrap(), "字");
+    let navigation = Rc::new(RefCell::new(Vec::new()));
+    let steps = navigation.clone();
+    page.on_find_next(move |forward| steps.borrow_mut().push(forward));
+    page.set_find(1);
+    page.set_finds(2);
+    page.set_exact_count(2);
+    page.set_match_starts(slint::ModelRc::from([3]));
+    page.set_match_length(3);
+    page.set_current_hit(0);
+    let pixels = draw();
+    let highlighted = |color: [u8; 3]| {
+        pixels.chunks_exact(1024).take(170).skip(100).any(|row| {
+            row[90..300]
+                .iter()
+                .filter(|p| [p.r, p.g, p.b] == color)
+                .count()
+                > 3
+        })
+    };
+    assert!(
+        highlighted([255, 172, 36]),
+        "show the active match in the caption"
+    );
+    page.set_current_hit(-1);
+    page.set_match_starts(slint::ModelRc::default());
+    page.set_match_length(0);
     press(slint::platform::Key::Return.into());
-    assert!(searches.borrow().iter().any(|s| s == "字"));
+    assert!(
+        navigation.borrow().is_empty(),
+        "Enter skipped the live match"
+    );
+    press(slint::platform::Key::Return.into());
+    click(380., 210.);
+    assert_eq!(navigation.borrow().as_slice(), &[true, true]);
+    ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: slint::platform::Key::Shift.into(),
+    });
+    press(slint::platform::Key::Return.into());
+    ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: slint::platform::Key::Shift.into(),
+    });
+    assert_eq!(navigation.borrow().as_slice(), &[true, true, false]);
+    // Tab edits the replacement without restarting the search. White space
+    // alone can't enable either edit, matching the Rust replacement rules.
+    press(slint::platform::Key::Tab.into());
+    press("　".into());
+    click(548., 210.);
+    click(624., 210.);
+    assert!(actions.borrow().is_empty());
+    press("文".into());
+    assert_eq!(searches.borrow().last().unwrap(), "字");
+    click(548., 210.);
+    click(624., 210.);
+    assert_eq!(actions.borrow().as_slice(), &[3, 7]);
+    actions.borrow_mut().clear();
+    press(slint::platform::Key::Tab.into());
+    press("幕".into());
+    assert_eq!(searches.borrow().last().unwrap(), "字幕");
+    page.set_find(-1);
+    page.set_finds(0);
+    page.set_exact_count(0);
     press(slint::platform::Key::Escape.into());
     assert_eq!(page.get_popup(), -1);
     assert!(searches.borrow().last().unwrap().is_empty());
@@ -391,14 +455,18 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
     // or by seeking to the row using the time column.
     let edits = Rc::new(RefCell::new(Vec::new()));
     let record = edits.clone();
+    let seeks = Rc::new(RefCell::new(Vec::new()));
+    let jumped = seeks.clone();
     page.on_toolbar_action(move |action, line, _, text| {
+        if action == 22 {
+            jumped.borrow_mut().push(line);
+        }
         if action == 1 {
             record.borrow_mut().push((line, text.to_string()));
         }
     });
     ui.set_pane_width(276.);
     draw();
-    click(209., 28.);
     // Compare rendered centers. A 16px checkbox placed at the top of a
     // 28px limit control row still accepts clicks, but is visibly off by 6px.
     let limit = Rc::new(Cell::new(0));
@@ -407,7 +475,9 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
         observed.set(n);
         0
     });
-    click(48., 63.);
+    click(209., 28.);
+    // Already enabled when the manuscript opens, without a first click.
+    draw();
     assert_eq!(limit.get(), 8);
     for width in [240, 276, 297, 332, 408] {
         ui.set_pane_width(width as f32);
@@ -423,6 +493,11 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
         let check = center(18, [0x25, 0x49, 0xf6]);
         let action = center(92, [0x28, 0x2b, 0x30]);
         assert!(check.abs_diff(action) <= 2, "misaligned at width {width}");
+        // Header ends at 44, divider at 86. Sums are twice the pixel centre.
+        assert!(
+            check.abs_diff(129) <= 2,
+            "off-centre between dividers: {check}"
+        );
     }
     ui.set_pane_width(276.);
     draw();
@@ -440,7 +515,7 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
     let live = slint::Model::row_data(&page.get_lines(), 0).unwrap();
     let removed = |source_index, text: &str| TranscriptLineData {
         text: text.into(),
-        time: "00:00".into(),
+        time: "00:00.00".into(),
         removed: true,
         source_index,
         ..Default::default()
@@ -450,8 +525,15 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
     for (width, top) in [(200., 120), (276., 90), (332., 90)] {
         ui.set_pane_width(width);
         draw();
-        click(18., 63.);
+        let (hx, hy) = if width == 200. {
+            (18., 95.)
+        } else {
+            (144., 65.)
+        };
+        click(hx, hy);
         let pixels = draw();
+        let check = pixels[61 * 1024 + 18];
+        assert_eq!([check.r, check.g, check.b], [0x25, 0x49, 0xf6]);
         let red = |start: usize| {
             (start..start + 30)
                 .map(|y| {
@@ -471,8 +553,11 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
         );
         assert_eq!(red(top + 40), 0);
         click(110., (top + 15) as f32);
+        click(85., (top + 95) as f32);
+        assert_eq!(*seeks.borrow(), [0, 1], "jump to both cut edges at {width}");
+        seeks.borrow_mut().clear();
         assert!(edits.borrow().is_empty());
-        click(18., 63.);
+        click(hx, hy);
     }
     page.set_review_rows(Default::default());
     ui.set_pane_width(276.);

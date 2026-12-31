@@ -20,6 +20,9 @@ mod review;
 mod sentences;
 mod timing;
 
+pub(crate) use manuscript::review_lane;
+pub(crate) use timing::timestamp;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 use std::path::Path;
@@ -296,6 +299,7 @@ pub struct TranscriptPane {
     // Only reinstate suggested checks on a return to the exact uncut rows.
     before_cut: Option<review::CutReview>,
     hints: Vec<sentences::Hint>,
+    caption_ends: BTreeMap<Tick, Tick>,
     pub match_script: bool,
     /// The file each fact is of: a clip linked to another file is looked
     /// at again.
@@ -360,6 +364,7 @@ impl Default for TranscriptPane {
             review: review::Review::default(),
             before_cut: None,
             hints: Vec::new(),
+            caption_ends: BTreeMap::new(),
             match_script: true,
             paths: BTreeMap::new(),
             failed: BTreeSet::new(),
@@ -515,7 +520,10 @@ impl TranscriptPane {
                 let Some(piece) = self.piece((line, word)) else {
                     return;
                 };
-                let at = doc_view::secs(piece.from()) as f32;
+                let at = doc_view::secs(match piece {
+                    Piece::Pause(_) => self.display_start(&self.rows[line]),
+                    Piece::Said(_) => piece.from(),
+                }) as f32;
                 match &mut self.selected {
                     Some((_, head)) if extend => *head = (line, word),
                     _ => {
@@ -533,7 +541,7 @@ impl TranscriptPane {
             }
             TranscriptMsg::SeekRow(index) => {
                 if let Some(row) = self.rows.get(index) {
-                    self.show_caption(studio, row, row.at);
+                    self.show_caption(studio, row, row.at, None);
                 }
             }
             TranscriptMsg::ToggleRow(index) => {
@@ -569,21 +577,7 @@ impl TranscriptPane {
                 }
             }
             TranscriptMsg::Find(query) => {
-                // The first from the playhead on; typed further, from the one
-                // it is on, which may still be it.
-                let now = self
-                    .finds
-                    .get(self.find)
-                    .and_then(|(from, _)| self.piece(*from))
-                    .map_or_else(|| doc_view::tick(f64::from(studio.playhead)), Piece::from);
-                self.review.checking = false;
-                self.query = query;
-                self.finds = self.matches();
-                self.find = self
-                    .finds
-                    .iter()
-                    .position(|(from, _)| self.piece(*from).is_some_and(|p| p.from() >= now))
-                    .unwrap_or(0);
+                self.start_search(query);
                 self.go_to_find(studio);
             }
             TranscriptMsg::FindNext(forward) => {
@@ -1170,6 +1164,18 @@ impl TranscriptPane {
         if self.match_script {
             manuscript::restore(doc, sequence, &mut rows);
         }
+        let caption_ends = timing::caption_ends(
+            doc,
+            sequence,
+            &rows,
+            &self.aligned,
+            sensevoice && self.hints.is_empty(),
+        );
+        if self.caption_ends != caption_ends {
+            self.caption_ends = caption_ends;
+            // Undo can change a cue end without changing any ASR word.
+            self.laid += 1;
+        }
         for (count, kind) in self.counts.iter_mut().zip(KINDS) {
             let spots = transcript::fillers(&self.lines, &[kind]);
             // Count a continuous restart once, even when each Han character
@@ -1219,7 +1225,7 @@ impl TranscriptPane {
                         .iter()
                         .any(|r| matches!(r.pieces.first(), Some(Piece::Said(_))));
             // Undoing a caption edit can renumber every following row.
-            // Carry only identical checked suggestions in this timeline.
+            // Carry only checked rows with identical audio in this timeline.
             self.checked = if switched {
                 BTreeSet::new()
             } else {
@@ -1257,7 +1263,7 @@ impl TranscriptPane {
             studio.notify(&t("transcript.nothingToCut"), true);
             return false;
         };
-        self.before_cut = if let Command::CutOut { spans, .. } = &command {
+        let review = if let Command::CutOut { spans, .. } = &command {
             log::info!(
                 "transcript: {} stretches cut, {saved:.2} s in all",
                 spans.len()
@@ -1266,10 +1272,27 @@ impl TranscriptPane {
         } else {
             None
         };
+        let _told = crate::studio::Asked::told();
+        studio.flush_commit();
+        let Some(before) = studio.session.as_ref().map(|session| session.document()) else {
+            return false;
+        };
+        let command = if review.is_some() {
+            self.cut_command(studio.committed(), command)
+        } else {
+            command
+        };
+        studio.apply(command);
+        if studio
+            .session
+            .as_ref()
+            .is_none_or(|session| Document::ptr_eq(&before, &session.document()))
+        {
+            return false;
+        }
+        self.before_cut = review;
         self.selected = None;
         self.checked.clear();
-        let _told = crate::studio::Asked::told();
-        studio.apply(command);
         // The pieces left are the whole video: selected, the next Delete
         // would take all of it.
         studio.selection.clear();
@@ -1309,7 +1332,13 @@ impl TranscriptPane {
         let followers = invalid::matching_captions(doc, &self.rows, &self.checked);
         let mut plan = transcript::strike_with_captions(doc, &self.aligned, &words, &followers);
         if self.selected.is_none() && self.hints.is_empty() {
-            timing::bound_retakes(doc, &self.aligned, &self.rows, &self.checked, &mut plan);
+            timing::protect_adjacent_pauses(
+                doc,
+                &self.aligned,
+                &self.rows,
+                &self.checked,
+                &mut plan,
+            );
         }
         if !quiet.is_empty()
             && let Some(sequence) = doc_view::showing(doc)
@@ -1412,7 +1441,7 @@ impl TranscriptPane {
     /// Search navigation must not arm the Delete key for a word or clip.
     /// Seek inside the first visible frame. A fractional ASR timestamp
     /// rounded down to a video frame can otherwise show the previous cue.
-    fn show_caption(&self, studio: &mut Studio, row: &Row, at: Tick) {
+    fn show_caption(&self, studio: &mut Studio, row: &Row, mut at: Tick, glyph: Option<usize>) {
         let spoken = matches!(row.pieces.first(), Some(Piece::Said(_)));
         if spoken {
             studio.flush_commit();
@@ -1430,14 +1459,27 @@ impl TranscriptPane {
                             .index()
                             .on_lane(lane)
                             .find(|(_, start, _)| *start == row.at)
-                            .map(|(id, _, _)| id.to_string())
+                            .map(|(id, _, _)| id)
                     })
             });
             if let Some(id) = caption {
-                studio.selection = vec![id];
+                // Seek the marked glyph using the committed cue, including
+                // manual splits, instead of jumping back to the first word.
+                if let Some(index) = glyph
+                    && let Some((start, _)) = row.glyphs().get(index)
+                    && let Some(title) = doc.items.get(id).and_then(|item| doc_view::title(item))
+                    && let Some(word) = title.words.iter().find(|w| w.from as usize == *start)
+                {
+                    at = row.at + (doc_view::tick(word.start) - Tick::ZERO);
+                }
+                studio.selection = vec![id.to_string()];
             }
         }
-        let time = doc_view::secs(at.max(row.at));
+        let time = doc_view::secs(if spoken {
+            at.max(row.at)
+        } else {
+            self.display_start(row)
+        });
         let fps = f64::from(studio.frame_rate().max(1.0));
         let target = if spoken {
             ((time * fps - 1e-6).ceil() + 0.01) / fps
@@ -1453,14 +1495,14 @@ impl TranscriptPane {
         if let Some((from, _)) = hit
             && let Some(piece) = self.piece(from)
         {
-            self.show_caption(studio, &self.rows[from.0], piece.from());
+            self.show_caption(studio, &self.rows[from.0], piece.from(), None);
         }
     }
 
     /// Where the words looked for are: the one it is on, from one, of how
     /// many. None when nothing is looked for.
     pub fn find_of(&self) -> Option<(usize, usize)> {
-        (!plain(&self.query).is_empty()).then(|| {
+        (!self.query.trim().is_empty()).then(|| {
             let count = self.finds.len();
             ((self.find + 1).min(count), count)
         })
@@ -1472,13 +1514,18 @@ impl TranscriptPane {
             return None;
         }
         let at = doc_view::tick(f64::from(playhead));
+        // Compare in the playhead's own precision so that clicking a pause
+        // at e.g. 2.10 s cannot round just below the boundary and stay behind.
         let line = self
             .rows
-            .partition_point(|row| row.at <= at)
+            .partition_point(|row| doc_view::secs(self.display_start(row)) as f32 <= playhead)
             .checked_sub(1)?;
         let pieces = &self.rows[line].pieces;
+        if let [Piece::Pause((from, to))] = pieces.as_slice() {
+            return (at < self.pause_span(*from, *to).1).then_some((line, 0));
+        }
         let word = pieces
-            .partition_point(|piece| piece.from() <= at)
+            .partition_point(|piece| doc_view::secs(piece.from()) as f32 <= playhead)
             .saturating_sub(1);
         let linger = TickDur::from_millis(400)?;
         (at < pieces[word].to() + linger).then_some((line, word))
@@ -1489,15 +1536,46 @@ impl TranscriptPane {
         self.settings.shortest
     }
 
-    /// The measured speech gap, distinct from the safely removable frames.
+    /// A pause label, playback highlight and click all use the same visible
+    /// interval. Keep the safer, padded cut bounds in Piece::Pause untouched.
+    pub(crate) fn display_start(&self, row: &Row) -> Tick {
+        match row.pieces.as_slice() {
+            [Piece::Pause((from, to))] => self.pause_span(*from, *to).0,
+            _ => row.at,
+        }
+    }
+
     pub fn pause_length(&self, from: Tick, to: Tick) -> f64 {
-        if let Some(gap) = alignment::gap(&self.hints, (from, to)) {
-            return gap;
+        let (start, end) = self.pause_span(from, to);
+        seconds(end - start)
+    }
+
+    fn pause_span(&self, from: Tick, to: Tick) -> (Tick, Tick) {
+        if alignment::gap(&self.hints, (from, to)).is_some() {
+            let i = self.hints.partition_point(|hint| hint.start <= from);
+            let left = i.checked_sub(1).map_or(Tick::ZERO, |n| self.hints[n].end);
+            return (left, self.hints[i].start);
         }
         // Describe the heard pause, not just the part left after padding.
         let i = self.rows.partition_point(|row| row.at < from);
-        let before = i.checked_sub(1).and_then(|n| self.rows[n].pieces.last());
-        let after = self.rows.get(i + 1).and_then(|r| r.pieces.first());
+        let previous = i.checked_sub(1).and_then(|n| self.rows.get(n));
+        let next = self.rows.get(i + 1);
+        // Show the same gap the reader sees on the caption track. Never
+        // feed presentation padding back to the acoustic cut planner.
+        if !self.caption_ends.is_empty()
+            && let Some(right) = next.filter(|r| matches!(r.pieces.first(), Some(Piece::Said(_))))
+            && let Some(left) =
+                previous.map_or(Some(Tick::ZERO), |r| self.caption_ends.get(&r.at).copied())
+            && left < right.at
+            && left <= to
+            && right.at >= to
+            && seconds(right.at - to) <= 0.6
+            && (doc_view::secs(left) - doc_view::secs(from)).abs() <= 0.45
+        {
+            return (left, right.at);
+        }
+        let before = previous.and_then(|row| row.pieces.last());
+        let after = next.and_then(|r| r.pieces.first());
         let start = before.map(Piece::to).unwrap_or(Tick::ZERO);
         if let Some(Piece::Said(right)) = after
             && start <= from
@@ -1505,9 +1583,9 @@ impl TranscriptPane {
             && seconds(from - start) <= 0.45
             && seconds(right.from - to) <= 0.6
         {
-            return seconds(right.from - start);
+            return (start, right.from);
         }
-        seconds(to - from)
+        (from, to)
     }
 
     /// How many pauses there are, and the seconds they take.
@@ -1987,6 +2065,26 @@ mod tests {
     }
 
     #[test]
+    fn visible_pause_start_and_playback_follow_caption_without_moving_cut() {
+        let mut pane = TranscriptPane {
+            rows: rows(),
+            shown: true,
+            ..Default::default()
+        };
+        pane.caption_ends
+            .insert(pane.rows[1].at, doc_view::tick(2.13));
+        let row = &pane.rows[2];
+        assert_eq!(pane.display_start(row), doc_view::tick(2.13));
+        assert_eq!(row.at, doc_view::tick(2.0));
+        assert!((pane.pause_length(row.at, doc_view::tick(4.9)) - 2.87).abs() < 1e-6);
+        assert_eq!(pane.playing(2.08).unwrap().0, 1);
+        assert_eq!(pane.playing(2.15).unwrap().0, 2);
+        pane.caption_ends
+            .insert(pane.rows[1].at, doc_view::tick(2.1));
+        assert_eq!(pane.playing(2.1), Some((2, 0)));
+    }
+
+    #[test]
     fn disjoint_checks_do_not_include_intervening_speech() {
         let mut pane = TranscriptPane {
             rows: rows(),
@@ -2095,6 +2193,13 @@ mod tests {
             facts,
             ..TranscriptPane::default()
         };
+        pane.caption_ends = timing::caption_ends(
+            doc,
+            sequence,
+            &pane.rows,
+            &pane.aligned,
+            sv && pane.hints.is_empty(),
+        );
         let actual: Vec<_> = pane.said().map(|(_, w)| w.spot).collect();
         assert_eq!(actual, expected);
         pane.checked = pane.invalid_indices();
@@ -2138,6 +2243,13 @@ mod tests {
             pane.checked
                 .retain(|&idx| pane.rows[idx].suggestion() == Some(Kind::Repeat));
             let repeat = pane.strike(doc);
+            for &(a, b) in &repeat.spans {
+                println!(
+                    "repeat-span {:.4} {:.4}",
+                    doc_view::secs(a),
+                    doc_view::secs(b)
+                );
+            }
             println!("repeat-only {:.3}", seconds(repeat.saved()));
             assert!((1.4..1.85).contains(&seconds(repeat.saved())));
             pane.checked = all;
@@ -2157,6 +2269,105 @@ mod tests {
                 .collect();
             println!("{:.2}\t{text}", doc_view::secs(row.at));
         }
+        // Optional local comparison fixture. Never replace a user's project.
+        if let Some(path) = std::env::var_os("CONCAT_TEST_OUTPUT") {
+            use std::io::Write;
+            let publish =
+                manuscript::publish(doc, sequence, &pane.rows, &pane.caption_ends).unwrap();
+            let (original, _) = made(&opened.document, &publish).unwrap();
+            if sv && pane.hints.is_empty() {
+                let index = pane
+                    .rows
+                    .iter()
+                    .position(|r| r.text() == "剪辑一条高质量的口播视频")
+                    .unwrap();
+                let line = &pane.rows[index];
+                let parts = line.split(4).unwrap();
+                let mut rows = pane.rows.clone();
+                rows.splice(index..=index, parts.clone());
+                let split = manuscript::sync(
+                    original.tables(),
+                    sequence,
+                    &pane.rows,
+                    &rows,
+                    &pane.caption_ends,
+                )
+                .unwrap();
+                let (divided, _) = made(&original, &split).unwrap();
+                let ends =
+                    timing::caption_ends(divided.tables(), sequence, &rows, &pane.aligned, false);
+                assert_eq!(ends[&line.at], parts[1].at);
+                assert_eq!(ends[&parts[1].at], pane.caption_ends[&line.at]);
+                let mut restored = pane.rows.clone();
+                manuscript::restore(divided.tables(), sequence, &mut restored);
+                assert_eq!(restored, rows);
+                let merge =
+                    manuscript::sync(divided.tables(), sequence, &rows, &pane.rows, &ends).unwrap();
+                let (joined, _) = made(&divided, &merge).unwrap();
+                assert_eq!(
+                    timing::caption_ends(
+                        joined.tables(),
+                        sequence,
+                        &pane.rows,
+                        &pane.aligned,
+                        false
+                    ),
+                    pane.caption_ends
+                );
+                println!(
+                    "split-merge {} {} {}",
+                    timestamp(line.at),
+                    timestamp(parts[1].at),
+                    timestamp(ends[&parts[1].at])
+                );
+                let prior = std::mem::replace(&mut pane.checked, BTreeSet::from([index]));
+                let single = pane.strike(original.tables());
+                let command = pane.cut_command(original.tables(), single.command().unwrap());
+                let (cut, _) = made(&original, &command).unwrap();
+                let remaining: Vec<_> = cut
+                    .tables()
+                    .items
+                    .iter()
+                    .filter_map(|(_, item)| doc_view::title(item).map(|v| v.content.clone()))
+                    .collect();
+                assert_eq!(remaining.len() + 1, pane.caption_ends.len());
+                assert!(!remaining.contains(&line.text()));
+                println!("single cut retained {} titles", remaining.len());
+                // A normal sentence after a long silence is not a retake. The native
+                // word planner can otherwise consume the preceding unchecked pause.
+                let step = pane.rows.iter().position(|r| r.text() == "第二步").unwrap();
+                let [Piece::Pause((_, end))] = pane.rows[step - 1].pieces.as_slice() else {
+                    panic!("expected the separate pause before the second step");
+                };
+                pane.checked = BTreeSet::from([step]);
+                let plan = pane.strike(original.tables());
+                assert!(plan.spans.first().is_some_and(|(a, _)| a >= end));
+                assert!(seconds(plan.saved()) < 1.0);
+                let mut history = pane.capture_cut(&plan.spans).unwrap();
+                history.checked = prior.clone();
+                let spans = plan.spans.clone();
+                let command = pane.cut_command(original.tables(), plan.command().unwrap());
+                let (after, _) = made(&original, &command).unwrap();
+                let doc = after.tables();
+                let (_, _, mut after_rows) =
+                    review_rows(doc, sequence, &pane.aligned, &settings, &[], sv, true);
+                manuscript::restore(doc, sequence, &mut after_rows);
+                let kept = history.remaining_checks(&after_rows, &spans);
+                assert!(prior.contains(&(step - 1)));
+                assert_eq!(
+                    kept.len(),
+                    prior.len(),
+                    "lost a pending suggestion: {prior:?} -> {kept:?}"
+                );
+                assert!(kept.contains(&(step - 1)));
+                assert!(after_rows[step - 1].text().is_empty());
+                pane.checked = prior;
+            }
+            let mut output = std::fs::File::create_new(path).unwrap();
+            output
+                .write_all(concat_doc::file::write(&original).as_bytes())
+                .unwrap();
+        }
         let mut edited = pane.rows.clone();
         let row = edited
             .iter_mut()
@@ -2164,12 +2375,29 @@ mod tests {
             .unwrap();
         *row = row.corrected("大家早").unwrap();
         row.marks.insert(2);
-        let command =
-            manuscript::publish(doc, sequence, &edited).expect("can publish the reviewed video");
+        let command = manuscript::publish(doc, sequence, &edited, &pane.caption_ends)
+            .expect("can publish the reviewed video");
         let (updated, _) = made(&opened.document, &command).expect("valid native captions");
         let saved = concat_doc::file::write(&updated);
         let reopened = concat_doc::file::read(saved.as_bytes()).unwrap();
         let active = reopened.document.tables();
+        let mut last_end = Tick::ZERO;
+        for (lane, _) in active
+            .lanes
+            .index()
+            .of(sequence)
+            .filter(|(lane, _)| manuscript::review_lane(active, *lane))
+        {
+            for (_, start, end) in active.items.index().on_lane(lane) {
+                assert!(last_end <= start && start < end && end <= doc_view::duration(active));
+                println!(
+                    "cue {:.4} {:.4}",
+                    doc_view::secs(start),
+                    doc_view::secs(end)
+                );
+                last_end = end;
+            }
+        }
         let mut projected = pane.rows.clone();
         manuscript::restore(active, sequence, &mut projected);
         assert_eq!(
@@ -2190,8 +2418,9 @@ mod tests {
             1
         );
         if pane.hints.is_empty() {
-            let correction = manuscript::sync(active, sequence, &edited, &pane.rows)
-                .expect("sync proofreading in place");
+            let correction =
+                manuscript::sync(active, sequence, &edited, &pane.rows, &pane.caption_ends)
+                    .expect("sync proofreading in place");
             let (synced, _) = made(&reopened.document, &correction).expect("native in-place edit");
             let mut reloaded = pane.rows.clone();
             manuscript::restore(synced.tables(), sequence, &mut reloaded);
@@ -2207,7 +2436,11 @@ mod tests {
                     .flat_map(|(lane, _)| doc.items.index().on_lane(lane).map(|(id, _, _)| id))
                     .collect::<BTreeSet<_>>()
             };
-            assert_eq!(same(active).difference(&same(synced.tables())).count(), 1);
+            assert_eq!(
+                same(active),
+                same(synced.tables()),
+                "proofreading keeps clip IDs"
+            );
             let (trimmed, _) = made(&synced, &pane.strike(synced.tables()).command().unwrap())
                 .expect("trim with captions");
             let doc = trimmed.tables();
@@ -2230,7 +2463,7 @@ mod tests {
             let first = changed.iter_mut().find(|r| !r.text().is_empty()).unwrap();
             *first = first.corrected("new").unwrap();
             assert!(
-                manuscript::sync(doc, sequence, &rows, &changed).is_some(),
+                manuscript::sync(doc, sequence, &rows, &changed, &BTreeMap::new()).is_some(),
                 "must still be able to edit after a cut"
             );
         }

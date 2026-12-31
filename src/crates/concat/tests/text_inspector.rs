@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+
+//! Exercise the real desktop text inspector in a narrow pane.
+#![recursion_limit = "1024"]
+
+use slint::platform::software_renderer::MinimalSoftwareWindow;
+use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
+use slint::{ComponentHandle, LogicalPosition, PhysicalSize, Rgb8Pixel};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+slint::slint! {
+    #[edition = "1.19"]
+    import { ClipField } from "../ui/timeline/model.slint";
+    import { ConfigPane } from "../ui/workspace/config-pane.slint";
+    import { Look } from "../ui/inspector/look-panel.slint";
+    import { FontSearch } from "../ui/inspector/font-picker.slint";
+    import { I18n } from "../ui/i18n.slint";
+    export { Look, FontSearch, I18n }
+    export component Desktop inherits Window {
+        callback font(string);
+        callback size(float);
+        in property <string> content: "剪辑一条";
+        ConfigPane {
+            width: parent.width;
+            height: parent.height;
+            selected: {present: true, kind: text, id: "caption", content: root.content,
+                frame-width: 1080, frame-height: 1920, font-family: "Arial", font-size: 80 / 1920.0, scale: 1, text-opacity: 1, line-height: 1.2, fill: #fff};
+            clip-set-text(field, value) => { root.font(value); }
+            clip-set(field, value) => {
+                if (field == ClipField.font-size) { root.size(value); }
+            }
+        }
+    }
+}
+
+struct Headless(Rc<MinimalSoftwareWindow>, Rc<Cell<u64>>);
+
+impl Platform for Headless {
+    fn duration_since_start(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.1.get())
+    }
+
+    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+        Ok(self.0.clone())
+    }
+}
+
+#[test]
+fn caption_inspector_switches_pages_and_applies_a_font_without_changing_the_words() {
+    let window = MinimalSoftwareWindow::new(Default::default());
+    let clock = Rc::new(Cell::new(1000));
+    slint::platform::set_platform(Box::new(Headless(window.clone(), clock.clone()))).unwrap();
+    let ui = Desktop::new().unwrap();
+    let labels: serde_json::Value =
+        serde_json::from_str(include_str!("../locales/zh-Hans.json")).unwrap();
+    let plain = labels.clone();
+    ui.global::<I18n>()
+        .on_lookup(move |_, key| plain[key.as_str()].as_str().unwrap_or("").into());
+    ui.global::<I18n>().on_lookup1(move |_, key, arg| {
+        labels[key.as_str()]
+            .as_str()
+            .unwrap_or("")
+            .replace("{0}", &arg)
+            .into()
+    });
+    let look = ui.global::<Look>();
+    look.set_caption_lane(true);
+    look.set_all_captions(true);
+    let scope = Rc::new(Cell::new(None));
+    let changed = scope.clone();
+    look.on_caption_scope(move |all| changed.set(Some(all)));
+    let size = Rc::new(Cell::new(0.08));
+    let resized = size.clone();
+    ui.on_size(move |value| resized.set(value));
+    let font = Rc::new(RefCell::new(String::new()));
+    let picked = font.clone();
+    ui.on_font(move |family| *picked.borrow_mut() = family.to_string());
+    ui.global::<FontSearch>()
+        .set_matches(slint::ModelRc::new(slint::VecModel::from(vec![
+            "Arial".into(),
+            "Microsoft YaHei".into(),
+            "SimSun".into(),
+        ])));
+    let opened = Rc::new(Cell::new(false));
+    let styled = opened.clone();
+    look.on_shown(move || styled.set(true));
+    ui.show().unwrap();
+    window.set_size(PhysicalSize::new(294, 660));
+    let draw = || {
+        let mut pixels = vec![Rgb8Pixel::default(); 294 * 660];
+        slint::platform::update_timers_and_animations();
+        ui.window().request_redraw();
+        window.draw_if_needed(|renderer| {
+            renderer.render(&mut pixels, 294);
+        });
+        pixels
+    };
+    let click = |x, y| {
+        let position = LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        for event in [
+            WindowEvent::PointerMoved { position },
+            WindowEvent::PointerPressed { position, button },
+            WindowEvent::PointerReleased { position, button },
+            WindowEvent::PointerExited,
+        ] {
+            ui.window().dispatch_event(event);
+        }
+        draw();
+    };
+    draw();
+    assert!(
+        !opened.get(),
+        "the preset shelf must not displace the editor"
+    );
+    // One key step in the numeric field is one output pixel, not 0.5%.
+    click(222., 214.);
+    let key = slint::platform::Key::UpArrow.into();
+    ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: key });
+    ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: slint::platform::Key::UpArrow.into(),
+    });
+    draw();
+    assert!((size.get() * 1920.0 - 81.0).abs() < 0.001, "{}", size.get());
+    // The slider also lands on a whole output pixel.
+    click(131., 214.);
+    assert!((0.24..0.27).contains(&size.get()));
+    assert!((size.get() * 1920.0 - (size.get() * 1920.0).round()).abs() < 0.001);
+    click(263., 639.);
+    assert_eq!(scope.get(), Some(false));
+    click(147., 71.);
+    click(145., 207.);
+    assert_eq!(font.borrow().as_str(), "Microsoft YaHei");
+    click(205., 71.);
+    assert!(opened.get());
+    click(33., 71.);
+    click(262., 71.);
+    scope.set(None);
+    click(263., 639.);
+    assert_eq!(scope.get(), Some(false), "motion also supports lane scope");
+    click(90., 71.);
+    assert_eq!(ui.get_content(), "剪辑一条");
+}

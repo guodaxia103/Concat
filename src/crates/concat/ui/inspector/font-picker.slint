@@ -7,7 +7,7 @@
 // or a project shared from one that did - turns the trigger red and says
 // so, rather than quietly showing the face it fell back to.
 
-import { FlickScrollbar } from "../primitives/scrollbar.slint";
+import { ThinScrollbar, FlickScrollbar } from "../primitives/scrollbar.slint";
 import { I18n } from "../i18n.slint";
 import { Theme } from "../theme/theme.slint";
 import { Glyph, Icon } from "../icons.slint";
@@ -154,6 +154,106 @@ export component FontPicker inherits Rectangle {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Search the installed families in the same model used by the compact picker.
+/// Only visible tiles request a face, even on systems with hundreds of fonts.
+export component FontGrid inherits VerticalLayout {
+    in property <string> family;
+    callback picked(family: string);
+
+    padding-left: Theme.pad;
+    padding-right: Theme.pad;
+    spacing: 8px;
+    init => { FontSearch.query-changed(""); }
+    SearchField {
+        placeholder: I18n.t("textPanel.searchFonts");
+        edited(text) => {
+            bar.stop();
+            grid.offset = 0px;
+            FontSearch.query-changed(text);
+        }
+    }
+
+    grid := Rectangle {
+        property <bool> chinese: I18n.lang.starts-with("zh");
+        property <length> gap: 6px;
+        property <int> columns: self.chinese ? (self.width >= 216px ? 3 : 2)
+            : Math.max(2, Math.floor((self.width + self.gap) / 82px));
+        property <length> tile: (self.width + self.gap) / self.columns;
+        property <length> line: self.chinese ? Math.clamp(self.tile, 72px, 120px) : 66px;
+        property <length> content: Math.ceil(FontSearch.matches.length / self.columns) * self.line;
+        property <length> offset;
+        property <length> end: Math.max(0px, self.content - self.height);
+        changed end => { self.offset = Math.min(self.offset, self.end); }
+        height: Math.max(self.line, Math.min(self.content, self.chinese ? 480px : 7.5 * self.line));
+        clip: true;
+
+        if FontSearch.matches.length == 0: Text {
+            text: I18n.t("textPanel.noFontsMatch");
+            color: Theme.fg-dim;
+            font-size: Theme.fs;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        TouchArea {
+            scroll-event(event) => { return bar.wheel(event.delta-y); }
+            for family[index] in FontSearch.matches: Rectangle {
+                x: Math.mod(index, grid.columns) * grid.tile;
+                y: Math.floor(index / grid.columns) * grid.line - grid.offset;
+                width: grid.tile - grid.gap;
+                height: grid.line - grid.gap;
+
+                if self.y > -grid.line && self.y < grid.height: Rectangle {
+                    property <bool> chosen: root.family == family;
+                    border-radius: Theme.r-sm;
+                    border-width: 1px;
+                    border-color: self.chosen ? Theme.accent : Theme.line;
+                    background: target.has-hover ? Theme.field-hover : Theme.sample-ground;
+                    accessible-role: button;
+                    accessible-label: family;
+                    accessible-action-default => { root.picked(family); }
+                    VerticalLayout {
+                        padding: 5px;
+                        Text {
+                            // A Latin face may borrow the Chinese characters. Show
+                            // its own capitals and lowercase alongside them.
+                            text: grid.chinese ? I18n.t("captions.captions") + " Aa" : I18n.t("studio.newTitle");
+                            font-family: family;
+                            font-size: grid.chinese ? Math.clamp((grid.tile - 16px) / 4, 12px, 22px) : 17px;
+                            vertical-stretch: grid.chinese ? 1 : 0;
+                            color: Theme.fg;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: family;
+                            font-size: Theme.fs-sm;
+                            color: root.family == family ? Theme.accent : Theme.fg-muted;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                    target := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.picked(family); }
+                    }
+                    Tip { text: family; active: target.has-hover; }
+                }
+            }
+        }
+        bar := ThinScrollbar {
+            x: parent.width - self.width;
+            height: grid.height;
+            content: grid.content;
+            viewport: grid.height;
+            offset: grid.offset;
+            wheel-step: grid.line;
+            scrolled(to) => { grid.offset = to; }
         }
     }
 }

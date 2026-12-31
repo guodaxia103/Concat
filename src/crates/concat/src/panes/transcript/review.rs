@@ -13,6 +13,62 @@ pub(super) struct CutReview {
     removed: Vec<(Tick, String)>,
 }
 
+impl CutReview {
+    /// A row's index and clip ID can both change on a ripple. Preserve a
+    /// pending checkbox only for the same remaining words or acoustic pause.
+    pub(super) fn remaining_checks(&self, rows: &[Row], spans: &[(Tick, Tick)]) -> BTreeSet<usize> {
+        self.checked
+            .iter()
+            .filter_map(|&index| {
+                let old = self.original.get(index)?;
+                let from = old.pieces.first()?.from();
+                let to = old.pieces.last()?.to();
+                let mut shift = TickDur::ZERO;
+                for &(start, end) in spans {
+                    if start >= to {
+                        break;
+                    }
+                    if end > from {
+                        return None;
+                    }
+                    shift = shift + (end - start);
+                }
+                if matches!(old.pieces.as_slice(), [Piece::Pause(_)]) {
+                    // A new clip boundary can change both silence guards. Require
+                    // a strict majority of each interval to overlap, so a nearby
+                    // spoken token or a different gap cannot inherit this check.
+                    let (a, b) = (from - shift, to - shift);
+                    let first = rows.partition_point(|row| row.pieces[0].from() < a);
+                    return rows
+                        .iter()
+                        .enumerate()
+                        .skip(first.saturating_sub(1))
+                        .take_while(|(_, row)| row.pieces[0].from() < b)
+                        .find_map(|(i, row)| {
+                            let [Piece::Pause((start, end))] = row.pieces.as_slice() else {
+                                return None;
+                            };
+                            let left = a.max(*start);
+                            let right = b.min(*end);
+                            if left >= right {
+                                return None;
+                            }
+                            let overlap = right - left;
+                            (overlap + overlap > (b - a).max(*end - *start)).then_some(i)
+                        });
+                }
+                let i = rows.partition_point(|r| r.pieces[0].from() < from - shift);
+                let new = rows.get(i)?;
+                (new.pieces.first()?.from() == from - shift
+                    && new.pieces.last()?.to() == to - shift
+                    && old.invalid() == new.invalid()
+                    && old.text() == new.text())
+                .then_some(i)
+            })
+            .collect()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Review {
     // One snapshot before the first edit. Discard if the source rows change.
@@ -231,6 +287,17 @@ impl Row {
         Some(vec![left, right])
     }
 
+    /// A rewritten phrase occupies its original source slots even when all
+    /// but the first are blank. Both karaoke and Enter need its full span.
+    pub(super) fn word_end(&self, index: usize) -> Tick {
+        self.pieces[index + 1..]
+            .iter()
+            .take_while(|piece| matches!(piece, Piece::Said(w) if w.text.trim().is_empty()))
+            .last()
+            .unwrap_or(&self.pieces[index])
+            .to()
+    }
+
     /// The native Slint caret counts UTF-8 bytes, whereas highlights count
     /// characters. Prefer the recognizer's boundary. Only interpolate when
     /// the caret falls inside a timed token (or a corrected phrase).
@@ -262,24 +329,35 @@ impl Row {
                 return None;
             }
             let from = self.at.max(word.from);
-            let duration = word.to.checked_since(from)?.get();
+            let end = self.word_end(i);
+            let duration = end.checked_since(from)?.get();
             let offset =
                 duration.checked_mul(prefix.chars().count() as i64)? / token.chars().count() as i64;
-            let at = from + TickDur::new(offset);
-            if at <= from || at >= word.to {
+            let mut at = from + TickDur::new(offset);
+            if at <= from || at >= end {
                 return None;
             }
+            // Retain each source spot on its own side. Only the slot
+            // straddling the caret may be shared by both captions.
+            let boundary = i + self.pieces[i..].iter().position(|part| part.to() > at)?;
             let mut left = self.clone();
-            let mut right = left.pieces.split_off(i);
-            let mut first = word.clone();
-            first.text = prefix.trim_end().into();
-            first.to = at;
+            let mut right = left.pieces.split_off(boundary);
             let Piece::Said(next) = &mut right[0] else {
                 return None;
             };
+            if at > next.from {
+                let mut first = next.clone();
+                first.to = at;
+                left.pieces.push(Piece::Said(first));
+                next.from = at;
+            } else {
+                at = next.from;
+            }
+            let Piece::Said(first) = left.pieces.get_mut(i)? else {
+                return None;
+            };
+            first.text = prefix.trim_end().into();
             next.text = suffix.trim_start().into();
-            next.from = at;
-            left.pieces.push(Piece::Said(first));
             let keep = head.trim_end().chars().count();
             let shift = text.chars().count() - tail.trim_start().chars().count();
             left.marks.retain(|n| *n < keep);
@@ -315,8 +393,18 @@ impl Row {
             && a.spot == b.spot
             && a.to == b.from
         {
-            a.text.push_str(&b.text);
             a.to = b.to;
+            // A corrected phrase can end in blank source slots. Append to
+            // the visible token so re-splitting it uses the same duration.
+            let Piece::Said(token) = row
+                .pieces
+                .iter_mut()
+                .rev()
+                .find(|p| matches!(p, Piece::Said(word) if !word.text.trim().is_empty()))?
+            else {
+                return None;
+            };
+            token.text.push_str(&b.text);
             row.pieces.extend_from_slice(&other.pieces[1..]);
         } else {
             row.pieces.extend_from_slice(&other.pieces);
@@ -472,6 +560,14 @@ fn suggestion_kind(row: &Row) -> Option<usize> {
 }
 
 impl TranscriptPane {
+    // Search the manuscript in reading order, independent of seeking and previous matches.
+    pub(super) fn start_search(&mut self, query: String) {
+        self.review.checking = false;
+        self.query = query;
+        self.finds = self.matches();
+        self.find = 0;
+    }
+
     pub(crate) fn split_pending(&self) -> bool {
         self.review
             .segmentation
@@ -541,9 +637,10 @@ impl TranscriptPane {
         self.checked
             .iter()
             .filter_map(|&old| {
-                let row = self.rows.get(old).filter(|r| r.invalid())?;
+                let row = self.rows.get(old)?;
                 let index = rows.partition_point(|r| r.at < row.at);
-                (rows.get(index) == Some(row)).then_some(index)
+                let next = rows.get(index)?;
+                (next.at == row.at && next.pieces == row.pieces).then_some(index)
             })
             .collect()
     }
@@ -559,7 +656,7 @@ impl TranscriptPane {
         let mut spans = spans.iter().copied().peekable();
         for &index in &self.checked {
             let row = self.rows.get(index)?;
-            if !row.invalid() {
+            if !row.invalid() && self.checked.len() != 1 {
                 return None;
             }
             let start = row.pieces.first()?.from();
@@ -604,14 +701,35 @@ impl TranscriptPane {
             .join("\n")
     }
 
-    pub(crate) fn exact_matches(&self) -> usize {
+    /// Native TextInput selects one UTF-8 range per row. Show the active
+    /// occurrence on its line and the first occurrence on each other line.
+    /// Fuzzy or cross-line hits may seek but must never enable replacement.
+    pub(crate) fn search_spans(&self) -> (Vec<i32>, usize, i32, usize) {
         if self.query.trim().is_empty() || self.review.checking {
-            return 0;
+            return (Vec::new(), 0, -1, 0);
         }
-        self.rows
+        let mut active = -1;
+        let mut count = 0;
+        let starts = self
+            .rows
             .iter()
-            .map(|row| occurrences(&row.text(), &self.query).len())
-            .sum()
+            .enumerate()
+            .map(|(i, row)| {
+                let matches = occurrences(&row.text(), &self.query);
+                let current = self
+                    .find
+                    .checked_sub(count)
+                    .and_then(|index| matches.get(index));
+                if current.is_some() {
+                    active = i as i32;
+                }
+                count += matches.len();
+                current
+                    .or(matches.first())
+                    .map_or(-1, |offset| *offset as i32)
+            })
+            .collect();
+        (starts, self.query.len(), active, count)
     }
     pub(crate) fn can_undo_review(&self) -> bool {
         !self.review.undo.is_empty()
@@ -653,6 +771,100 @@ impl TranscriptPane {
             found(&self.rows, &self.query)
         }
     }
+    // Row trash never adds to the user's pending batch. The undo snapshot
+    // remembers the checkboxes that were visible before pressing the button.
+    fn cut_row(&mut self, line: usize, input: &str, studio: &mut Studio) {
+        if self.review.segmentation.is_some()
+            || !self.rows.get(line).is_some_and(|row| row.text() == input)
+        {
+            return;
+        }
+        let checked = std::mem::replace(&mut self.checked, BTreeSet::from([line]));
+        let selected = self.selected.take();
+        let plan = self.strike(studio.committed());
+        let spans = plan.spans.clone();
+        if self.make(Some(plan), studio) {
+            if let Some(cut) = self.before_cut.as_mut() {
+                cut.checked = checked;
+                self.checked = cut.remaining_checks(&self.rows, &spans);
+                self.saving = seconds(self.strike(studio.committed()).saved());
+            }
+            if let Some(&(edge, _)) = spans.first() {
+                studio.seek(doc_view::secs(edge) as f32);
+            }
+        } else {
+            self.checked = checked;
+            self.selected = selected;
+        }
+    }
+
+    /// A reading tail can outlast the audio cut by a fraction of a second.
+    /// Remove only a matching, generated cue whose entire speech is cut.
+    pub(super) fn cut_command(&self, doc: &Model, command: Command) -> Command {
+        let Command::CutOut { spans, .. } = &command else {
+            return command;
+        };
+        if self.selected.is_some() || self.checked.len() != 1 {
+            return command;
+        }
+        let Some(row) = self.checked.first().and_then(|&i| self.rows.get(i)) else {
+            return command;
+        };
+        let Some(first) = row.speech() else {
+            return command;
+        };
+        let Some(seq) = doc_view::showing(doc) else {
+            return command;
+        };
+        let mut matches = doc
+            .lanes
+            .index()
+            .of(seq)
+            .filter(|(lane, _)| {
+                manuscript::review_lane(doc, *lane)
+                    && doc.lanes.get(*lane).is_some_and(|l| l.visible)
+            })
+            .flat_map(|(lane, _)| doc.items.index().on_lane(lane))
+            .filter(|(_, start, _)| *start == row.at);
+        let Some((id, start, _)) = matches.next() else {
+            return command;
+        };
+        if matches.next().is_some() {
+            return command;
+        }
+        let Some(item) = doc.items.get(id) else {
+            return command;
+        };
+        if !item
+            .heard
+            .is_some_and(|heard| heard.clip == first.spot.clip)
+            || item.offset != Tick::ZERO
+        {
+            return command;
+        }
+        let Some(title) = doc_view::title(item) else {
+            return command;
+        };
+        if title.content != row.text()
+            || title.words.is_empty()
+            || !title.words.iter().all(|word| {
+                let mid = start + (doc_view::tick((word.start + word.end) * 0.5) - Tick::ZERO);
+                spans.iter().any(|&(a, b)| a <= mid && mid < b)
+            })
+        {
+            return command;
+        }
+        Command::Batch {
+            commands: vec![
+                Command::RemoveClips {
+                    items: vec![id],
+                    ripple: false,
+                },
+                command,
+            ],
+        }
+    }
+
     pub(super) fn review_action(
         &mut self,
         action: usize,
@@ -661,18 +873,24 @@ impl TranscriptPane {
         input: String,
         studio: &mut Studio,
     ) {
-        let suggestions: BTreeSet<_> = self
+        let checked_slots: BTreeSet<_> = self
             .checked
             .iter()
             .filter_map(|&i| self.rows.get(i))
-            .filter(|row| row.invalid())
-            .flat_map(|row| &row.pieces)
-            .map(Piece::from)
+            .flat_map(|row| {
+                row.pieces
+                    .iter()
+                    .map(move |p| (p.from(), p.to(), row.invalid()))
+            })
             .collect();
         match action {
+            24 => return self.cut_row(line, &input, studio),
             22 => {
-                if let Some((edge, _)) = self.removed_rows().get(line) {
-                    studio.seek(doc_view::secs(*edge) as f32);
+                if let Some(&(edge, _)) = self.removed_rows().get(line) {
+                    // A removed cue has no editable title at the ripple point.
+                    self.selected = None;
+                    studio.selection.clear();
+                    studio.seek(doc_view::secs(edge) as f32);
                 }
                 return;
             }
@@ -840,17 +1058,43 @@ impl TranscriptPane {
             && let Some(before) = self.review.original.take()
         {
             self.review.undo.clear();
-            let command = self
-                .of
-                .and_then(|seq| manuscript::sync(studio.committed(), seq, &before, &self.rows));
+            studio.flush_commit();
+            let command = self.of.and_then(|seq| {
+                manuscript::sync(
+                    studio.committed(),
+                    seq,
+                    &before,
+                    &self.rows,
+                    &self.caption_ends,
+                )
+            });
             if let Some(command) = command {
-                if studio.apply(command).is_some() {
+                // In-place title edits do not create an item ID. The
+                // committed document is authoritative for all command types.
+                // A glyph can be clicked in another row without selecting it first.
+                // Capture that caption in the undo step, not the previous inspector target.
+                if action == 10
+                    && let Some(row) = before.get(line)
+                {
+                    self.show_caption(studio, row, row.at, Some(word));
+                }
+                let prior = studio.session.as_ref().map(|s| s.document());
+                studio.apply(command);
+                if prior.is_some_and(|prior| {
+                    studio
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| !Document::ptr_eq(&prior, &s.document()))
+                }) {
                     self.match_script = true;
                     self.lay(studio);
-                    if matches!(action, 1 | 5 | 10 | 23)
-                        && let Some(row) = self.rows.get(line)
+                    // Enter leaves the caret's suffix selected. Follow its
+                    // committed time and title, as on the reference timeline.
+                    let focus = line + usize::from(action == 23);
+                    if matches!(action, 1 | 5 | 23)
+                        && let Some(row) = self.rows.get(focus)
                     {
-                        self.show_caption(studio, row, row.at);
+                        self.show_caption(studio, row, row.at, None);
                     }
                 } else {
                     self.rows = before;
@@ -863,13 +1107,14 @@ impl TranscriptPane {
         self.laid += 1;
         self.selected = None;
         self.checked = self
-            .invalid_indices()
-            .into_iter()
-            .filter(|i| {
-                self.rows[*i]
-                    .pieces
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| {
+                row.pieces
                     .iter()
-                    .all(|p| suggestions.contains(&p.from()))
+                    .all(|p| checked_slots.contains(&(p.from(), p.to(), row.invalid())))
+                    .then_some(i)
             })
             .collect();
         self.saving = seconds(self.strike(studio.committed()).saved());
@@ -915,6 +1160,34 @@ fn is_cjk(ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn search_spans_follow_the_active_occurrence_in_utf8_bytes() {
+        let mut pane = TranscriptPane {
+            rows: super::super::tests::rows(),
+            query: "今天".into(),
+            find: 1,
+            ..Default::default()
+        };
+        pane.rows[1] = pane.rows[1].corrected("今天今天").unwrap();
+        pane.rows[3] = pane.rows[3].corrected("AI今天").unwrap();
+        let (starts, len, line, count) = pane.search_spans();
+        assert_eq!((len, line, count), (6, 1, 3));
+        assert_eq!((starts[1], starts[2], starts[3]), (6, -1, 2));
+        pane.find = 2;
+        assert_eq!(pane.search_spans().0[1], 0);
+        pane.start_search("今天".into());
+        assert_eq!(pane.find_of(), Some((1, 3)));
+        assert_eq!(pane.search_spans().0[1], 0);
+        pane.query = "，".into();
+        pane.rows[1] = pane.rows[1].corrected("今天，今天").unwrap();
+        pane.find = 0;
+        pane.finds = pane.matches();
+        assert_eq!(pane.find_of(), Some((1, 1)));
+        assert_eq!(pane.search_spans().0[1], 6);
+        pane.review.checking = true;
+        assert!(pane.search_spans().0.is_empty());
+    }
+
     #[test]
     fn replacement_is_per_occurrence_or_one_atomic_batch() {
         let mut rows = super::super::tests::rows();
@@ -1089,6 +1362,29 @@ mod tests {
     }
 
     #[test]
+    fn edited_phrase_splits_across_original_audio_slots_and_keeps_marks() {
+        let mut row = super::super::tests::rows()[1]
+            .corrected("新的文稿")
+            .unwrap();
+        row.marks.insert(3);
+        assert_eq!(row.word_end(0), doc_view::tick(1.9));
+        let split = row.split_at_caret("新的文".len()).unwrap();
+        assert_eq!(split[0].text(), "新的文");
+        assert_eq!(split[1].text(), "稿");
+        assert_eq!(split[1].marks, BTreeSet::from([0]));
+        assert_eq!(split[1].at, doc_view::tick(1.675));
+        assert_eq!(split[0].pieces.last().unwrap().to(), split[1].at);
+        assert_eq!(split[1].pieces[0].to(), doc_view::tick(1.9));
+        let again = split[0].split_at_caret("新".len()).unwrap();
+        assert_eq!(again[1].at, doc_view::tick(1.225));
+        let rejoined = again[0].join(&again[1]).unwrap().join(&split[1]).unwrap();
+        assert_eq!(rejoined, row);
+        assert_eq!(rejoined.split_at_caret("新的文".len()).unwrap(), split);
+        let gap = row.split_at_caret("新的".len()).unwrap();
+        assert_eq!(gap[1].at, row.pieces[1].from());
+    }
+
+    #[test]
     fn split_word_survives_native_save_and_only_selected_half_is_cut() {
         let project = br#"{"concat-project":1,"mint":{"0":10},
           "view":{"showing":"tl1","tabs":["tl1"]},
@@ -1108,7 +1404,39 @@ mod tests {
         }
         row.marks.insert(2);
         let split = row.split_at_caret(3).unwrap();
-        let command = manuscript::publish(doc, seq, &split).unwrap();
+        let original = std::slice::from_ref(&row);
+        let end = row.pieces.last().unwrap().to() + TickDur::from_millis(180).unwrap();
+        let spans = BTreeMap::from([(row.at, end)]);
+        let publish = manuscript::publish(doc, seq, original, &spans).unwrap();
+        let (native, _) = made(&opened.document, &publish).unwrap();
+        let mut history: concat_doc::History<Model, Command, ()> =
+            concat_doc::History::new(native, Default::default());
+        let bounds = |d: &Document<Model>| {
+            let saved = concat_doc::file::write(d);
+            let reopened = concat_doc::file::read(saved.as_bytes()).unwrap();
+            timing::caption_ends(reopened.document.tables(), seq, &[], &Facts::new(), false)
+        };
+        let divided = BTreeMap::from([(row.at, split[1].at), (split[1].at, end)]);
+        let mut apply = |before: &[Row], after: &[Row]| {
+            let doc = history.current();
+            let command = manuscript::sync(doc.tables(), seq, before, after, &bounds(doc)).unwrap();
+            let outcome = concat_doc::commands::run(doc, &command, concat_doc::Origin(0)).unwrap();
+            history
+                .record(
+                    outcome.commit.unwrap(),
+                    concat_doc::Entry::new(vec![command], (), ()),
+                )
+                .unwrap();
+            bounds(history.current())
+        };
+        assert_eq!(apply(original, &split), divided);
+        let merged = split[0].join(&split[1]).unwrap();
+        assert_eq!(apply(&split, &[merged]), spans);
+        assert_eq!(bounds(&history.undo().unwrap().document), divided);
+        assert_eq!(bounds(&history.undo().unwrap().document), spans);
+        assert_eq!(bounds(&history.redo().unwrap().document), divided);
+        assert_eq!(bounds(&history.redo().unwrap().document), spans);
+        let command = manuscript::publish(doc, seq, &split, &BTreeMap::new()).unwrap();
         let (updated, _) = made(&opened.document, &command).unwrap();
         let saved = concat_doc::file::write(&updated);
         let reopened = concat_doc::file::read(saved.as_bytes()).unwrap();
@@ -1127,6 +1455,57 @@ mod tests {
         assert_eq!(
             doc_view::duration(active) - doc_view::duration(cut.tables()),
             split[1].at - split[0].at
+        );
+    }
+
+    #[test]
+    fn unchecked_neighbour_cut_keeps_the_same_pause_with_a_new_safety_margin() {
+        let original = super::super::tests::rows();
+        let mut remaining = original.clone();
+        let cut = CutReview {
+            original,
+            checked: BTreeSet::from([0]),
+            removed: Vec::new(),
+        };
+        let edge = [(doc_view::tick(1.), doc_view::tick(2.))];
+        remaining[0].pieces = vec![Piece::Pause((Tick::ZERO, doc_view::tick(0.8)))];
+        assert_eq!(cut.remaining_checks(&remaining, &edge), BTreeSet::from([0]));
+        remaining[0].pieces = vec![Piece::Pause((doc_view::tick(0.22), doc_view::tick(0.87)))];
+        assert_eq!(cut.remaining_checks(&remaining, &edge), BTreeSet::from([0]));
+        remaining[0].pieces = vec![Piece::Pause((Tick::ZERO, doc_view::tick(0.3)))];
+        assert!(cut.remaining_checks(&remaining, &edge).is_empty());
+        assert!(
+            cut.remaining_checks(&remaining, &[(Tick::ZERO, doc_view::tick(1.))])
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn row_trash_preserves_checked_speech_and_pause_after_ripple_only_if_unchanged() {
+        let original = super::super::tests::rows();
+        let mut remaining = original.clone();
+        remaining.remove(2);
+        let shift = doc_view::tick(4.9) - doc_view::tick(2.0);
+        remaining[2].at = remaining[2].at - shift;
+        for part in &mut remaining[2].pieces {
+            let Piece::Said(word) = part else { panic!() };
+            word.from = word.from - shift;
+            word.to = word.to - shift;
+        }
+        let cut = CutReview {
+            original,
+            checked: BTreeSet::from([0, 2, 3]),
+            removed: Vec::new(),
+        };
+        let spans = [(doc_view::tick(2.0), doc_view::tick(4.9))];
+        assert_eq!(
+            cut.remaining_checks(&remaining, &spans),
+            BTreeSet::from([0, 2])
+        );
+        remaining[2] = remaining[2].corrected("different take").unwrap();
+        assert_eq!(
+            cut.remaining_checks(&remaining, &spans),
+            BTreeSet::from([0])
         );
     }
 

@@ -78,6 +78,10 @@ export enum LookLayer { fill-colour, outline, shadow, glow, depth, plate-edge }
 
 /// The selected title's look, and what is done to it.
 export global Look {
+    in property <bool> caption-lane;
+    in property <bool> all-captions;
+    callback caption-scope(all: bool);
+
     /// The styles the search and the part let through.
     in property <[TextCardData]> cards;
     in property <string> query;
@@ -241,7 +245,9 @@ component StyleCard inherits Rectangle {
         width: parent.width;
         height: parent.height;
         source: root.card.art;
-        image-fit: cover;
+        // The title renderer returns a 16:9 image. Never crop long words or
+        // the outside edges of an outline on the squarer Chinese tiles.
+        image-fit: I18n.lang.starts-with("zh") ? contain : cover;
     }
     if root.card.art.width == 0: Text {
         x: 4px;
@@ -277,18 +283,24 @@ component StyleCard inherits Rectangle {
 /// in sight are made: there are hundreds, and the panel comes and goes with
 /// every title selected.
 component StyleGrid inherits Rectangle {
+    property <bool> chinese: I18n.lang.starts-with("zh");
     property <length> gap: 6px;
-    property <int> cols: Math.max(2, Math.floor((root.width + root.gap) / (84px + root.gap)));
+    property <int> cols: root.chinese ? (root.width >= 216px ? 3 : 2)
+        : Math.max(2, Math.floor((root.width + root.gap) / (76px + root.gap)));
     property <length> card-w: (root.width - (root.cols - 1) * root.gap) / root.cols;
-    property <length> card-h: root.card-w * 9 / 16;
+    property <length> card-h: root.chinese ? Math.min(root.card-w, 114px) : root.card-w * 9 / 16;
     property <length> line: root.card-h + root.gap;
     property <length> content: Math.ceil(Look.cards.length / root.cols) * root.line - root.gap;
     property <length> overflow: Math.max(0px, root.content - root.height);
     property <length> offset;
     property <length> at: Math.min(root.overflow, Math.max(0px, root.offset));
     changed overflow => { root.offset = root.at; }
+    property <string> query: Look.query;
+    property <int> part: Look.part;
+    changed query => { bar.stop(); root.offset = 0px; }
+    changed part => { bar.stop(); root.offset = 0px; }
 
-    height: Math.min(Math.max(root.card-h, root.content), root.line * 3.5);
+    height: Math.min(Math.max(root.card-h, root.content), root.chinese ? 480px : root.line * 6.5);
     clip: true;
 
     init => { Look.shown(); }
@@ -322,7 +334,7 @@ component StyleGrid inherits Rectangle {
     }
 
     bar := ThinScrollbar {
-        wheel-step: 60px;
+        wheel-step: root.chinese ? root.line : 60px;
         x: parent.width - self.width;
         y: 0;
         height: root.height;

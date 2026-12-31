@@ -21,6 +21,32 @@ impl Studio {
         if self.mask_set(field, f64::from(value)) {
             return;
         }
+        if matches!(
+            field,
+            ClipField::MotionIn
+                | ClipField::MotionInSeconds
+                | ClipField::MotionOut
+                | ClipField::MotionOutSeconds
+                | ClipField::MotionLoop
+                | ClipField::MotionLoopSeconds
+                | ClipField::MotionLoopAmount
+        ) && let Some(only) = self.sole_selection()
+            && let Some(ids) =
+                placing::caption_targets(self.doc(), &only, !self.look_panel.single_caption)
+            && let Some(selected) = self.clip(&only)
+        {
+            if self.lane_locked(selected.lane) {
+                return;
+            }
+            let mut motion = selected.picture.motion.clone();
+            set_motion(&mut motion, field, f64::from(value));
+            self.begin_echo();
+            for id in &ids {
+                self.echo_edit(id, |clip| apply_caption_motion(clip, field, &motion));
+            }
+            self.commit_targets = ids;
+            return;
+        }
         // A title's look on a caption is every caption's on its lane.
         let mut ids = if text_style_field(field) {
             self.style_targets()
@@ -173,12 +199,15 @@ impl Studio {
     }
 }
 
-/// Whether `field` is part of a title's look - what a caption shares with
-/// every caption on its lane - rather than its placement, timing or chain.
+/// Typography and placement follow the caption scope switch. The targets
+/// of video and ordinary title transforms are unchanged by `style_targets`.
 fn text_style_field(field: ClipField) -> bool {
     matches!(
         field,
-        ClipField::FontSize
+        ClipField::Scale
+            | ClipField::OffsetX
+            | ClipField::OffsetY
+            | ClipField::FontSize
             | ClipField::FontWeight
             | ClipField::Italic
             | ClipField::Underline
@@ -418,6 +447,27 @@ fn tidy_crop(mut crop: model::Crop) -> Option<model::Crop> {
     (!none).then_some(crop)
 }
 
+/// Only the active page follows the selected caption. An entrance or exit
+/// must fit its own cue; a loop's lap is a speed, not a clip duration.
+fn apply_caption_motion(clip: &mut Item, field: ClipField, motion: &model::Motion) {
+    let fit = |mut effect: model::Move| {
+        effect.len = effect.len.min(clip.len);
+        effect
+    };
+    match field {
+        ClipField::MotionIn | ClipField::MotionInSeconds => {
+            clip.picture.motion.enter = motion.enter.clone().map(fit);
+        }
+        ClipField::MotionOut | ClipField::MotionOutSeconds => {
+            clip.picture.motion.exit = motion.exit.clone().map(fit);
+        }
+        ClipField::MotionLoop | ClipField::MotionLoopSeconds | ClipField::MotionLoopAmount => {
+            clip.picture.motion.repeat.clone_from(&motion.repeat);
+        }
+        _ => {}
+    }
+}
+
 /// One of the Animate cards' fields onto an item's motion: a move or a loop
 /// picked by its place in the card's list - none past it - or its length,
 /// or a loop's amount.
@@ -547,7 +597,10 @@ fn set_title(text: &mut Title, field: ClipField, value: f64) {
 /// stretch are its own - the way typing on from styled words goes on in
 /// their style - unless the caret, a character into the new words, says
 /// they were put down in front of it instead.
-fn set_words(text: &mut Title, words: String, caret: Option<usize>) {
+pub(crate) fn set_words(text: &mut Title, words: String, caret: Option<usize>) {
+    if text.content == words {
+        return;
+    }
     let old: Vec<char> = text.content.chars().collect();
     let new: Vec<char> = words.chars().collect();
     let head = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
@@ -566,7 +619,7 @@ fn set_words(text: &mut Title, words: String, caret: Option<usize>) {
     // Letters put down between two others, nothing taken away.
     let inserted = cut_end == head && typed > 0;
     let moved = |at: usize, end: bool| -> usize {
-        if at < head {
+        if at < head || (at == head && !inserted) {
             at
         } else if at == head && inserted {
             // An end there takes the letters, a start goes on past them.
@@ -589,7 +642,76 @@ fn set_words(text: &mut Title, words: String, caret: Option<usize>) {
         })
         .collect();
     text.runs = crate::presets::tidy_runs(runs, &words);
+    if !text.words.is_empty() {
+        // A transcript times individual characters, including those in a
+        // Latin word. Keep the exact time and emphasis of untouched letters.
+        // Only the changed span shares the timing of what it replaced.
+        text.words = if text.words.iter().all(|w| w.to == w.from + 1) {
+            let before = text.words.partition_point(|w| (w.from as usize) < head);
+            let after = text.words.partition_point(|w| (w.from as usize) < cut_end);
+            let (left, right) = (&text.words[..before], &text.words[after..]);
+            let changed = &text.words[before..after];
+            let start = changed
+                .first()
+                .map_or_else(|| left.last().map_or(0.0, |w| w.end), |w| w.start);
+            let end = changed
+                .last()
+                .map(|w| w.end)
+                .or_else(|| right.first().map(|w| w.start))
+                .unwrap_or(start)
+                .max(start);
+            let mut times = left.to_vec();
+            let at = |i: usize| start + (end - start) * i as f64 / typed.max(1) as f64;
+            for (i, ch) in new[head..typed_end].iter().enumerate() {
+                if !ch.is_whitespace() {
+                    let from = (head + i) as u32;
+                    times.push(model::TimedWord {
+                        from,
+                        to: from + 1,
+                        start: at(i),
+                        end: at(i + 1),
+                        keyword: false,
+                    });
+                }
+            }
+            times.extend(right.iter().map(|w| {
+                let from = (w.from as usize - cut_end + typed_end) as u32;
+                model::TimedWord {
+                    from,
+                    to: from + 1,
+                    ..*w
+                }
+            }));
+            times
+        } else {
+            model::realign_words(&text.content, &text.words, &words)
+        };
+    }
     text.content = words;
+}
+
+/// Check only when leaving the editor. A temporary empty string during
+/// replacement (including IME composition) is valid on the preview.
+pub(super) fn finish_caption(before: &Title, after: &mut Title) -> bool {
+    let trimmed = after.content.trim().to_owned();
+    if trimmed.is_empty() || trimmed.chars().count() > 256 {
+        return false;
+    }
+    if after.words.is_empty() && !before.words.is_empty() {
+        // Selecting all, deleting, then retyping has lost the time base.
+        // Reapply the final edit to the committed text once.
+        let mut restored = before.clone();
+        set_words(&mut restored, trimmed, None);
+        after.content = restored.content;
+        after.words = restored.words;
+        after.runs = restored.runs;
+    } else {
+        // Trim one side at a time to retain all unchanged word positions.
+        let leading_trimmed = after.content.trim_start().to_owned();
+        set_words(after, leading_trimmed, None);
+        set_words(after, trimmed, None);
+    }
+    true
 }
 
 /// One of the Shape section's numbers onto `shape`. A switch turned on
@@ -748,6 +870,163 @@ mod tests {
         let mut text = titled("a big", &[(2, 5)]);
         set_words(&mut text, "a xbig".to_owned(), Some(3));
         assert_eq!(spans(&text), vec![(3, 6)]);
+    }
+
+    #[test]
+    fn caption_motion_scope_fits_each_cue_and_undo_restores_the_lane() {
+        use concat_doc::commands::Cue;
+        let mut bench = doc_view::bench::Bench::new();
+        let cue = |start, len, words: &str| Cue {
+            start: doc_view::tick(start),
+            len: doc_view::len(len),
+            words: words.into(),
+            times: vec![model::TimedWord {
+                from: 0,
+                to: 1,
+                start: 0.0,
+                end: 0.1,
+                keyword: true,
+            }],
+            heard: None,
+        };
+        let lane = bench.lane(0);
+        let other = bench.lane(1);
+        for (lane, cues) in [
+            (lane, vec![cue(0.0, 0.2, "短"), cue(1.0, 2.0, "长句")]),
+            (other, vec![cue(0.0, 1.0, "译文")]),
+        ] {
+            bench.apply(&Command::PlaceCaptions {
+                lane: Some(lane),
+                look: model::CaptionLook::default(),
+                cues,
+            });
+        }
+        let doc = bench.doc();
+        let mut ids = doc_view::on_lane(doc, lane).map(|(id, _)| id);
+        let short = ids.next().unwrap();
+        let long = ids.next().unwrap();
+        let translation = doc_view::on_lane(doc, other).next().unwrap().0;
+        let chosen = long.to_string();
+        let single = placing::caption_targets(doc, &chosen, false).unwrap();
+        assert_eq!(single, [chosen.clone()]);
+        let all = placing::caption_targets(doc, &chosen, true).unwrap();
+        assert_eq!(all, [chosen, short.to_string()]);
+
+        let mut picked = model::Motion::default();
+        set_motion(&mut picked, ClipField::MotionIn, 0.0);
+        set_motion(&mut picked, ClipField::MotionInSeconds, 0.8);
+        let mut commands = Vec::new();
+        for id in all {
+            let item = doc_view::parse::<ItemId>(&id).unwrap();
+            let before = doc_view::item(doc, item).unwrap();
+            let mut after = before.clone();
+            apply_caption_motion(&mut after, ClipField::MotionInSeconds, &picked);
+            commands.extend(clip_edit_commands(item, before, &after, false));
+        }
+        let batch = Command::Batch { commands };
+        let mut history: concat_doc::History<Doc, Command, ()> =
+            concat_doc::History::new(bench.document.clone(), Default::default());
+        let edited =
+            concat_doc::commands::run(history.current(), &batch, concat_doc::Origin(0)).unwrap();
+        history
+            .record(
+                edited.commit.unwrap(),
+                concat_doc::Entry::new(vec![batch], (), ()),
+            )
+            .unwrap();
+        for (id, duration) in [(short, 0.2), (long, 0.8)] {
+            let before = doc_view::item(doc, id).unwrap();
+            let after = doc_view::item(history.current(), id).unwrap();
+            assert_eq!(after.start, before.start);
+            assert_eq!(after.len, before.len);
+            assert_eq!(after.content, before.content);
+            assert_eq!(
+                after.picture.motion.enter.as_ref().unwrap().len,
+                doc_view::len(duration)
+            );
+        }
+        assert_eq!(
+            doc_view::item(history.current(), translation),
+            doc_view::item(doc, translation)
+        );
+        let restored = history.undo().unwrap().document;
+        for id in [short, long, translation] {
+            assert_eq!(doc_view::item(&restored, id), doc_view::item(doc, id));
+        }
+
+        let mut clip = doc_view::item(doc, short).unwrap().clone();
+        set_motion(&mut picked, ClipField::MotionOut, 0.0);
+        set_motion(&mut picked, ClipField::MotionLoop, 0.0);
+        set_motion(&mut picked, ClipField::MotionLoopAmount, 0.75);
+        apply_caption_motion(&mut clip, ClipField::MotionOut, &picked);
+        apply_caption_motion(&mut clip, ClipField::MotionLoopAmount, &picked);
+        assert_eq!(clip.picture.motion.exit.as_ref().unwrap().len, clip.len);
+        assert_eq!(clip.picture.motion.repeat.as_ref().unwrap().amount, 0.75);
+        set_motion(&mut picked, ClipField::MotionOut, -1.0);
+        apply_caption_motion(&mut clip, ClipField::MotionOut, &picked);
+        assert!(clip.picture.motion.exit.is_none());
+        assert_eq!(clip.picture.motion.repeat, picked.repeat);
+        assert!(clip.picture.motion.enter.is_none());
+    }
+
+    #[test]
+    fn character_times_and_keywords_follow_text_insertions_and_deletions() {
+        let mut text = titled("学AI剪辑", &[(3, 5)]);
+        text.words = (0..5)
+            .map(|from| model::TimedWord {
+                from,
+                to: from + 1,
+                start: f64::from(from),
+                end: f64::from(from) + 0.5,
+                keyword: from >= 3,
+            })
+            .collect();
+        set_words(&mut text, "学AI快剪辑".into(), Some(4));
+        assert_eq!(spans(&text), vec![(4, 6)]);
+        assert_eq!(text.words.len(), 6);
+        assert_eq!((text.words[3].start, text.words[3].end), (2.5, 3.0));
+        assert!(!text.words[3].keyword);
+        assert!(text.words[4].keyword);
+        assert_eq!(text.words[4].start, 3.0);
+        set_words(&mut text, "学剪辑".into(), Some(1));
+        assert_eq!(spans(&text), vec![(1, 3)]);
+        assert_eq!(text.words.len(), 3);
+        assert_eq!(text.words[1].from, 1);
+        assert_eq!(text.words[1].start, 3.0);
+        assert!(text.words[1].keyword);
+    }
+
+    #[test]
+    fn review_caption_commit_checks_final_text_and_recovers_after_retyping() {
+        let mut original = titled("剪辑", &[(1, 2)]);
+        original.words = vec![
+            model::TimedWord {
+                from: 0,
+                to: 1,
+                start: 0.0,
+                end: 0.4,
+                keyword: false,
+            },
+            model::TimedWord {
+                from: 1,
+                to: 2,
+                start: 0.4,
+                end: 0.8,
+                keyword: true,
+            },
+        ];
+        let mut next = original.clone();
+        set_words(&mut next, String::new(), Some(0));
+        assert!(!finish_caption(&original, &mut next));
+        set_words(&mut next, "字".repeat(257), None);
+        assert!(!finish_caption(&original, &mut next));
+        set_words(&mut next, "  快剪辑  ".into(), None);
+        assert!(finish_caption(&original, &mut next));
+        assert_eq!(next.content, "快剪辑");
+        assert_eq!(spans(&next), vec![(2, 3)]);
+        assert_eq!(next.words.len(), 3);
+        assert_eq!(next.words[2].start, 0.4);
+        assert!(next.words[2].keyword);
     }
 
     #[test]

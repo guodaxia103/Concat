@@ -85,15 +85,7 @@ impl Studio {
             return;
         }
         let length = |seconds: f64| SharedString::from(format!("{seconds:.1} s"));
-        let clock = |at: concat_doc::Tick| -> SharedString {
-            let at = doc_view::secs(at).max(0.0) as u64;
-            if at >= 3600 {
-                format!("{}:{:02}:{:02}", at / 3600, at / 60 % 60, at % 60)
-            } else {
-                format!("{:02}:{:02}", at / 60, at % 60)
-            }
-            .into()
-        };
+        let clock = |at| SharedString::from(crate::panes::transcript::timestamp(at));
         let held = &mut *models.transcript_rows.borrow_mut();
         if held.0 != pane.laid {
             let display = |text: &str| text.trim().to_string();
@@ -138,7 +130,7 @@ impl Studio {
                     wide,
                     glyphs: ModelRc::from(Rc::new(VecModel::from(glyphs))),
                     marked: ModelRc::from(Rc::new(VecModel::from(marked))),
-                    time: clock(row.at),
+                    time: clock(pane.display_start(row)),
                     text: row.text().into(),
                     words: ModelRc::from(Rc::new(VecModel::from(words))),
                 }
@@ -310,7 +302,13 @@ impl Studio {
         let (find, finds) = pane
             .find_of()
             .map_or((-1, 0), |(at, count)| (at as i32, count as i32));
-        page.set_exact_count(pane.exact_matches() as i32);
+        let (starts, length, active, count) = pane.search_spans();
+        if !page.get_match_starts().iter().eq(starts.iter().copied()) {
+            page.set_match_starts(ModelRc::from(Rc::new(VecModel::from(starts))));
+        }
+        page.set_match_length(length as i32);
+        page.set_current_hit(active);
+        page.set_exact_count(count as i32);
         page.set_find(find);
         page.set_finds(finds);
     }

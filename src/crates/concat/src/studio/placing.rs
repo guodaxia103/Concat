@@ -6,6 +6,24 @@ use concat_doc::model::{CutIn, FolderId, MediaKind};
 
 use super::*;
 
+/// A single caption represents only its own lane, with the selected item
+/// first because its controls supply the reference values for this edit.
+pub(super) fn caption_targets(doc: &Doc, selected: &str, all: bool) -> Option<Vec<String>> {
+    let clip = doc_view::item_by(doc, selected)?;
+    doc_view::title(clip)?;
+    doc_view::lane(doc, clip.lane)?.captions.as_ref()?;
+    let mut ids = vec![selected.to_owned()];
+    if all {
+        ids.extend(
+            doc_view::on_lane(doc, clip.lane)
+                .filter(|(_, other)| doc_view::title(other).is_some())
+                .map(|(id, _)| id.to_string())
+                .filter(|id| id != selected),
+        );
+    }
+    Some(ids)
+}
+
 /// The library package or style a plan lays down, where it lays one: a
 /// file's id, a shape's and a sound's are none of the library's.
 fn package_in(plan: &DropPlan) -> &str {
@@ -488,7 +506,7 @@ impl Studio {
     }
 
     /// The titles a change to a title's look writes to: [`Self::edit_targets`],
-    /// except that a caption selected alone stands for every title on its
+    /// except that by default a caption selected alone stands for every title on its
     /// caption lane - a caption lane has one look, so restyling a caption
     /// restyles them all, as one undo step. Its words, effects, masks and
     /// keys stay its own; only the look is shared.
@@ -500,21 +518,10 @@ impl Studio {
         let Some(clip) = self.clip(only) else {
             return ids;
         };
-        let lane = clip.lane;
-        let caption_lane = self.kind(clip) == Kind::Text
-            && !self.lane_locked(lane)
-            && doc_view::lane(self.doc(), lane).is_some_and(|lane| lane.captions.is_some());
-        if !caption_lane {
+        if self.lane_locked(clip.lane) {
             return ids;
         }
-        let mut lane_titles: Vec<String> = doc_view::on_lane(self.doc(), lane)
-            .filter(|(_, other)| self.kind(other) == Kind::Text)
-            .map(|(id, _)| id.to_string())
-            .collect();
-        // The selected one first: a batch's knobs read the first clip.
-        lane_titles.retain(|id| id != only);
-        lane_titles.insert(0, only.clone());
-        lane_titles
+        caption_targets(self.doc(), only, !self.look_panel.single_caption).unwrap_or(ids)
     }
 
     /// The clips a batch's level writes to: two or more selected that all

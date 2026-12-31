@@ -4,6 +4,7 @@
 //! Publish a proofread transcript as ordinary, undoable Concat captions.
 //! The source titles (including bilingual and animated layers) stay intact.
 use super::*;
+use concat_doc::commands::{CaptionEdit, ItemPatch};
 use concat_doc::model::{Color, LaneId, TimedWord, Title, WordLook, WordLooks};
 
 fn emphasis() -> WordLook {
@@ -17,7 +18,7 @@ fn emphasis() -> WordLook {
 // A single visible lane with per-character timings can supply the reviewed
 // text. Require the same word look AND a complete match to source boundaries
 // before reading it back. Never modify or delete a lane based on this test.
-pub(super) fn review_lane(doc: &Model, lane: LaneId) -> bool {
+pub(crate) fn review_lane(doc: &Model, lane: LaneId) -> bool {
     doc.lanes
         .get(lane)
         .and_then(|l| l.captions.as_ref())
@@ -170,7 +171,7 @@ fn cue(row: &Row, stop: Tick, aligned_end: Option<Tick>) -> Option<Cue> {
     let duration = seconds(end - row.at);
     let mut times = Vec::new();
     let mut cursor = 0;
-    for piece in &row.pieces {
+    for (index, piece) in row.pieces.iter().enumerate() {
         let Piece::Said(word) = piece else {
             return None;
         };
@@ -182,10 +183,11 @@ fn cue(row: &Row, stop: Tick, aligned_end: Option<Tick>) -> Option<Cue> {
         let first_char = words[..start].chars().count();
         cursor = start + text.len();
         let t0 = seconds(word.from - row.at).clamp(0.0, duration);
-        let t1 = if cursor == words.len() {
+        let word_end = row.word_end(index);
+        let t1 = if cursor == words.len() && word_end <= row.at {
             duration
         } else {
-            seconds(word.to - row.at).clamp(t0, duration)
+            seconds(word_end - row.at).clamp(t0, duration)
         };
         let count = text.chars().count();
         let at = |i: usize| t0 + (t1 - t0) * i as f64 / count as f64;
@@ -212,8 +214,13 @@ fn cue(row: &Row, stop: Tick, aligned_end: Option<Tick>) -> Option<Cue> {
     })
 }
 
-pub(super) fn publish(doc: &Model, seq: SequenceId, rows: &[Row]) -> Option<Command> {
-    sync(doc, seq, &[], rows)
+pub(super) fn publish(
+    doc: &Model,
+    seq: SequenceId,
+    rows: &[Row],
+    caption_ends: &BTreeMap<Tick, Tick>,
+) -> Option<Command> {
+    sync(doc, seq, &[], rows, caption_ends)
 }
 
 /// Change just the affected cues, keeping the lane, other clips and their styling.
@@ -224,10 +231,11 @@ pub(super) fn sync(
     seq: SequenceId,
     previous: &[Row],
     rows: &[Row],
+    caption_ends: &BTreeMap<Tick, Tick>,
 ) -> Option<Command> {
-    let mut commands = Vec::new();
     let mut target = None;
     let mut existing = BTreeMap::new();
+    let mut native_ends = BTreeMap::new();
     let old: BTreeMap<_, _> = previous
         .iter()
         .filter(|r| !r.text().is_empty())
@@ -242,7 +250,8 @@ pub(super) fn sync(
             return None;
         }
         target = Some(lane);
-        for (id, start, _) in doc.items.index().on_lane(lane) {
+        for (id, start, end) in doc.items.index().on_lane(lane) {
+            native_ends.insert(start, end);
             let title = doc_view::title(doc.items.get(id)?)?;
             let before = old.get(&start)?;
             if title.content != before.text()
@@ -259,15 +268,17 @@ pub(super) fn sync(
             return None;
         }
     }
-    // Leave room for a full spoken line on portrait canvases.
+    // Portrait reference: 80 px type at 1080 wide, centred 480 px below
+    // the midpoint of a 1920 px canvas. Scale in project units, never UI pixels.
     let (width, height) = doc_view::frame_size(doc);
     let mut look = CaptionLook::of(
         &Title {
-            font_size: (0.070 * f64::from(width) / f64::from(height.max(1))).clamp(0.032, 0.055),
+            font_size: (80.0 / 1080.0 * f64::from(width) / f64::from(height.max(1)))
+                .clamp(0.032, 0.055),
             stroke_width: 0.002,
             ..Default::default()
         },
-        0.30,
+        if width < height { 0.25 } else { 0.30 },
     );
     look.title.max_width = 0.9;
     look.title.word_looks = Some(Box::new(WordLooks {
@@ -284,26 +295,152 @@ pub(super) fn sync(
             existing.remove(&row.at);
             continue;
         }
-        cues.push(cue(
-            row,
-            spoken.peek().map_or(end, |r| r.at),
-            ends.get(&row.at).copied(),
-        )?);
+        let stop = spoken.peek().map_or(end, |r| r.at);
+        // A split creates a new start, while a merge keeps the first one.
+        // In both cases the last old cue before the next boundary owns
+        // the tail. Read it from the committed lane, never the ASR cache.
+        if target.is_some() {
+            let (_, &tail) = native_ends.range(..stop).next_back()?;
+            let until = tail.min(stop);
+            if until <= row.at {
+                return None;
+            }
+            cues.push(cue(row, until, Some(until))?);
+        } else {
+            let tail = caption_ends.get(&row.at).or_else(|| ends.get(&row.at));
+            cues.push(cue(row, stop, tail.copied())?);
+        }
     }
     if cues.is_empty() {
         return None;
     }
-    if !existing.is_empty() {
-        commands.push(Command::RemoveClips {
-            items: existing.into_values().collect(),
-            ripple: false,
+    if target.is_some() {
+        return revise(doc, existing, &cues);
+    }
+    Some(Command::Batch {
+        commands: vec![Command::PlaceCaptions {
+            cues,
+            look,
+            lane: target,
+        }],
+    })
+}
+
+/// Group edits between unchanged starts. Never remove and place the same
+/// caption again: doing so loses the selection, runs, transform and motion.
+fn revise(doc: &Model, mut existing: BTreeMap<Tick, ItemId>, mut cues: &[Cue]) -> Option<Command> {
+    let mut commands = Vec::new();
+    while let Some(first) = cues.first() {
+        let (start, item) = existing.pop_first()?;
+        if start != first.start {
+            return None;
+        }
+        let n = cues[1..]
+            .iter()
+            .position(|c| existing.contains_key(&c.start))
+            .map_or(cues.len(), |i| i + 1);
+        let (group, rest) = cues.split_at(n);
+        cues = rest;
+        let clip = doc.items.get(item)?;
+        let mut title = doc_view::title(clip)?.clone();
+        let mut motion = None;
+        let merging = existing
+            .first_key_value()
+            .is_some_and(|(&at, _)| rest.first().is_none_or(|cue| at < cue.start));
+        if merging {
+            // A merge takes the first entrance and the last exit. Refuse
+            // to discard conflicting per-clip looks or secondary effects.
+            let (second, other) = existing.pop_first()?;
+            let next = doc.items.get(other)?;
+            let then = doc_view::title(next)?;
+            let mut picture = next.picture.clone();
+            let exit = picture.motion.exit.take();
+            let enter = picture.motion.enter.take();
+            let mut base = clip.picture.clone();
+            let first_exit = base.motion.exit.take();
+            let first_enter = base.motion.enter.take();
+            if n != 1
+                || picture != base
+                || (enter.is_some() && enter != first_enter)
+                || (first_exit.is_some() && first_exit != exit)
+                || CaptionLook::of(&title, 0.0) != CaptionLook::of(then, 0.0)
+                || !next.effects.is_empty()
+                || !next.filters.is_empty()
+                || !next.masks.is_empty()
+                || !next.markers.is_empty()
+                || next.cut_in.is_some()
+                || next.link.is_some()
+                || next.end()? != first.start + first.len
+                || doc
+                    .items
+                    .index()
+                    .on_lane(clip.lane)
+                    .find(|(_, at, _)| *at > start)?
+                    .1
+                    != second
+                || !first.words.starts_with(&title.content)
+                || !first.words.ends_with(&then.content)
+            {
+                return None;
+            }
+            let shift = (first.words.chars().count() - then.content.chars().count()) as u32;
+            title.runs.extend(then.runs.iter().cloned().map(|mut run| {
+                run.start += shift;
+                run.end += shift;
+                run
+            }));
+            title.content.clone_from(&first.words);
+            title.runs = crate::presets::tidy_runs(title.runs, &title.content);
+            title.words.clone_from(&first.times);
+            base.motion.enter = first_enter;
+            base.motion.exit = exit;
+            motion = Some(base.motion);
+            commands.push(Command::EditCaptions {
+                edits: vec![CaptionEdit::Merge { item }],
+            });
+        } else if n > 1 {
+            // Cut from the right so each subsequent edit still addresses
+            // the original item, even when shortening many lines at once.
+            let mut remainder = title.content.as_str();
+            let len = remainder.chars().count();
+            let mut edits = Vec::new();
+            for (i, cue) in group.iter().enumerate() {
+                if i > 0 {
+                    edits.push(CaptionEdit::SplitAt {
+                        item,
+                        at: cue.start,
+                        cut: (len - remainder.chars().count()) as u32,
+                    });
+                }
+                remainder = remainder.strip_prefix(&cue.words)?.trim_start();
+            }
+            if !remainder.is_empty() {
+                return None;
+            }
+            edits.reverse();
+            commands.push(Command::EditCaptions { edits });
+            continue;
+        } else {
+            crate::studio::set_words(&mut title, first.words.clone(), None);
+            for word in &mut title.words {
+                word.keyword = first
+                    .times
+                    .binary_search_by_key(&word.from, |w| w.from)
+                    .is_ok_and(|i| first.times[i].keyword);
+            }
+        }
+        commands.push(Command::UpdateClip {
+            item,
+            patch: ItemPatch {
+                title: Some(title),
+                motion,
+                ..Default::default()
+            },
         });
     }
-    commands.push(Command::PlaceCaptions {
-        cues,
-        look,
-        lane: target,
-    });
+    if !existing.is_empty() {
+        return None;
+    }
     Some(Command::Batch { commands })
 }
 
@@ -389,6 +526,122 @@ pub(super) fn align(rows: &[Row], script: &str) -> Option<Vec<Row>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proofreading_keeps_the_selected_caption_and_splits_and_joins_its_look() {
+        use concat_doc::model::{Motion, Move, TextRun};
+        let opened = concat_doc::file::read(br#"{"concat-project":1,"mint":{"0":10},
+          "view":{"showing":"tl1","tabs":["tl1"]},
+          "media":{"m8":{"path":"source.mp4","name":"source.mp4","length":46530086400,
+          "rate":{"num":30,"den":1},"size":{"width":1080,"height":1920},"has_sound":true}},
+          "sequences":{"tl1":{"name":"test","frame":{"width":1080,"height":1920,"rate":{"num":30,"den":1}}}},
+          "lanes":{"t2":{"sequence":"tl1","order":"i"}},
+          "items":{"c9":{"lane":"t2","start":0,"len":46530086400,"content":{"media":{"media":"m8"}},"name":"source.mp4"}}}"#).unwrap();
+        let doc = opened.document.tables();
+        let seq = doc_view::showing(doc).unwrap();
+        let mut row = super::super::tests::rows()[1].clone();
+        for (part, token) in row.pieces.iter_mut().zip(["字幕", "测试"]) {
+            let Piece::Said(w) = part else { panic!() };
+            w.spot.clip = transcript::clips(doc, seq)[0].0;
+            w.text = token.into();
+        }
+        let rows = std::slice::from_ref(&row);
+        let command = publish(doc, seq, rows, &BTreeMap::new()).unwrap();
+        let (native, _) = made(&opened.document, &command).unwrap();
+        let (item, clip) = native
+            .tables()
+            .items
+            .iter()
+            .find(|(_, clip)| doc_view::title(clip).is_some())
+            .unwrap();
+        let mut title = doc_view::title(clip).unwrap().clone();
+        assert!((title.font_size * 1920.0 - 80.0).abs() < 1e-6);
+        assert_eq!(clip.picture.offset_y.value, 0.25);
+        title.runs.push(TextRun {
+            start: 1,
+            end: 3,
+            italic: Some(true),
+            ..Default::default()
+        });
+        let fade = Move {
+            name: "fade".into(),
+            len: clip.len,
+        };
+        let motion = Motion {
+            enter: Some(fade.clone()),
+            exit: Some(fade),
+            ..Default::default()
+        };
+        let style = Command::UpdateClip {
+            item,
+            patch: ItemPatch {
+                title: Some(title),
+                motion: Some(motion.clone()),
+                ..Default::default()
+            },
+        };
+        let (styled, _) = made(&native, &style).unwrap();
+        let apply = |doc: &Document<Model>, before: &[Row], after: &[Row]| {
+            let cmd = sync(doc.tables(), seq, before, after, &BTreeMap::new()).unwrap();
+            made(doc, &cmd).unwrap().0
+        };
+        let mut marked = [row.corrected("字幕测验").unwrap()];
+        marked[0].marks.insert(2);
+        let changed = apply(&styled, rows, &marked);
+        let changed_clip = changed.tables().items.get(item).unwrap();
+        assert_eq!(changed_clip.picture.motion, motion);
+        assert!(doc_view::title(changed_clip).unwrap().words[2].keyword);
+        let halves = marked[0].split(1).unwrap();
+        let divided = apply(&changed, &marked, &halves);
+        let saved = concat_doc::file::write(&divided);
+        let reopened = concat_doc::file::read(saved.as_bytes()).unwrap();
+        let split = reopened.document.tables();
+        let (right, _, _) = split.items.index().on_lane(clip.lane).last().unwrap();
+        let head = split.items.get(item).unwrap();
+        let tail = split.items.get(right).unwrap();
+        assert_eq!(head.picture.motion.enter, motion.enter);
+        assert_eq!(tail.picture.motion.exit, motion.exit);
+        assert_eq!(doc_view::title(head).unwrap().runs[0].end, 2);
+        assert_eq!(doc_view::title(tail).unwrap().runs[0].start, 0);
+        assert!(doc_view::title(tail).unwrap().words[0].keyword);
+        let joined = apply(&reopened.document, &halves, &marked);
+        let joined_clip = joined.tables().items.get(item).unwrap();
+        assert_eq!(joined_clip.picture.motion, motion);
+        let joined_title = doc_view::title(joined_clip).unwrap();
+        assert_eq!(joined_title.content, "字幕测验");
+        assert_eq!(joined_title.runs[1].start, 2);
+        assert_eq!(joined_title.runs[1].end, 3);
+        assert!(joined_title.words[2].keyword);
+        let conflict = Command::UpdateClip {
+            item: right,
+            patch: ItemPatch {
+                opacity: Some(0.5),
+                ..Default::default()
+            },
+        };
+        let (conflicting, _) = made(&reopened.document, &conflict).unwrap();
+        assert!(
+            sync(
+                conflicting.tables(),
+                seq,
+                &halves,
+                &marked,
+                &BTreeMap::new()
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn rewritten_phrase_times_cover_the_whole_spoken_range() {
+        let row = super::super::tests::rows()[1]
+            .corrected("新的文稿")
+            .unwrap();
+        let title = cue(&row, doc_view::tick(2.0), None).unwrap();
+        assert_eq!(title.times.len(), 4);
+        assert!((title.times[2].start - 0.45).abs() < 1e-6);
+        assert!((title.times[3].end - 0.9).abs() < 1e-6);
+    }
 
     #[test]
     fn joining_preserves_the_last_word_but_never_overlaps_the_next_cue() {

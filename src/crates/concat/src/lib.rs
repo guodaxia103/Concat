@@ -637,10 +637,9 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     // worker: on a machine with a few thousand faces it is a moment, and
     // the window should not open a moment late for a list nobody is
     // looking at yet.
-    host::spawn(
-        || concat_text::Fonts::new().families(),
-        |studio, _, _, families| studio.system_fonts_known(families),
-    );
+    host::spawn_long(Studio::system_font_families, |studio, _, _, families| {
+        studio.system_fonts_known(families)
+    });
 
     // Which codecs can be written here, and which by the chip: a machine
     // finds out only by opening its encoders, two seconds or so on some,
@@ -1711,6 +1710,9 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         }));
         look.on_search(on_window!(|state, text: SharedString| {
             state.look_search(&text);
+        }));
+        look.on_caption_scope(on_window!(|state, all: bool| {
+            state.set_caption_scope(all);
         }));
         look.on_take(on_window!(|state, part: i32| {
             state.look_part(part);
@@ -2820,6 +2822,7 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     }));
     app.on_settings_language_changed(on_window!(|state, index: i32| {
         state.handle(Msg::Settings(SettingsMsg::LanguageChanged(index)));
+        state.refresh_text_samples();
     }));
     app.on_settings_log_level_changed(on_window!(|state, index: i32| {
         state.handle(Msg::Settings(SettingsMsg::LogLevelChanged(index)));
