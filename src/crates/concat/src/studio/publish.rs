@@ -146,14 +146,10 @@ impl Studio {
                     removed: false,
                     source_index: 0,
                     suggestion: match row.suggestion() {
-                        _ if pane.needs_listening(row) => {
-                            crate::i18n::t("transcript.listenFirst").into()
-                        }
-                        Some(concat_footage::fillers::Kind::Repeat) => {
-                            crate::i18n::t("transcript.repeats").into()
-                        }
+                        _ if pane.needs_listening(row) => "transcript.listenFirst".into(),
+                        Some(concat_footage::fillers::Kind::Repeat) => "transcript.repeats".into(),
                         Some(concat_footage::fillers::Kind::Hesitation) => {
-                            crate::i18n::t("transcript.hesitations").into()
+                            "transcript.hesitations".into()
                         }
                         _ => SharedString::default(),
                     },
@@ -376,6 +372,7 @@ impl Studio {
         editor.set_layout_preset(self.layout_preset.index());
         editor.set_layout_available(!self.compact);
         let mut out = self.dock_layout();
+        editor.set_media_available(out.seats.iter().any(|seat| seat.kind == PaneKind::Media));
         // Slint reuses the repeater's children by row. Keep a view in the
         // same row when only its position changes, so the active tool, its
         // scroll position and the preview survive switching presets. The

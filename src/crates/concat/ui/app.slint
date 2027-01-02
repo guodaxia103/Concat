@@ -299,6 +299,19 @@ export component App inherits Window {
     }
     property <bool> preview-full-shown: Editor.preview-full && !root.on-start;
 
+    // Removing the last media seat destroys its tabs without a tab change.
+    // Release the gallery and stop routing events to those hidden pages.
+    property <bool> media-mounted: !root.on-start && Editor.media-available;
+    changed media-mounted => {
+        if (!root.media-mounted) {
+            KaiPai.view-covers([], 0, 0);
+            Sounds.shown(false);
+            Editor.captions-shown(false);
+            Transcript.shown(false);
+            if (Transcript.popup >= 0) { Transcript.dismiss(); }
+        }
+    }
+
     // The editor's own state and actions live on the Editor global rather
     // than here — see editor.slint. What is left on the window is the window:
     // its title bar, its menus, and the two sheets that cover everything.

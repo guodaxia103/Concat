@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Fork-specific copy. Keep both languages paired and follow the active
 //! editor language without adding vendor keys to every upstream catalogue.
-pub(super) fn asset_text(key: &str) -> String {
+pub(crate) fn asset_text(key: &str) -> String {
     translate(&crate::i18n::current(), key).to_owned()
 }
 
 pub(super) fn translate<'a>(lang: &str, key: &'a str) -> &'a str {
     let (en, zh) = match key {
         "kaipai.source" => ("KaiPai", "开拍"),
+        "kaipai.imported" => (
+            "KaiPai project imported. See kaipai-import.json for compatibility details.",
+            "开拍工程已导入，兼容性详情见 kaipai-import.json",
+        ),
         "kaipai.rays" => ("Light rays", "放射光线"),
         "kaipai.window" => ("Inset", "背景小窗"),
         "kaipai.shrink" => ("Zoom out", "缩小"),

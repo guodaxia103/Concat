@@ -2,6 +2,7 @@
 //! Import a standalone copy without holding the window or the preview lane.
 use super::*;
 use crate::host::{project_epoch, spawn_long};
+use crate::studio::kaipai::asset_text;
 use std::sync::{Arc, Weak};
 
 // The callback owns the guard. Even a refused job releases the slot when
@@ -46,9 +47,7 @@ impl Import {
                         );
                     }
                     Ok(project) => match studio.open_project(project) {
-                        Ok(()) => {
-                            studio.notify("开拍工程已导入，兼容性详情见 kaipai-import.json", false)
-                        }
+                        Ok(()) => studio.notify(&asset_text("kaipai.imported"), false),
                         Err(error) => studio.notify(&error, true),
                     },
                 }

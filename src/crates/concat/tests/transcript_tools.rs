@@ -56,9 +56,21 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
     let ui = Desktop::new().unwrap();
     let labels: serde_json::Value =
         serde_json::from_str(include_str!("../locales/zh-Hans.json")).unwrap();
+    let english: serde_json::Value =
+        serde_json::from_str(include_str!("../locales/en.json")).unwrap();
     let plain = labels.clone();
-    ui.global::<I18n>()
-        .on_lookup(move |_, key| plain[key.as_str()].as_str().unwrap_or("").into());
+    let i18n = ui.global::<I18n>();
+    i18n.set_lang("zh-Hans".into());
+    let badge = Rc::new(RefCell::new(String::new()));
+    let shown = badge.clone();
+    i18n.on_lookup(move |lang, key| {
+        let words = if lang == "en" { &english } else { &plain };
+        let text = words[key.as_str()].as_str().unwrap_or("");
+        if key == "transcript.listenFirst" {
+            text.clone_into(&mut shown.borrow_mut());
+        }
+        text.into()
+    });
     ui.global::<I18n>().on_lookup1(move |_, key, arg| {
         labels[key.as_str()]
             .as_str()
@@ -133,10 +145,21 @@ fn quick_cut_opens_the_correct_surface_and_cancels_only_pending_splits() {
             .dispatch_event(WindowEvent::KeyReleased { text });
         draw();
     };
-    // Measure the rendered thumb on the real virtual list. A zero-height
-    // delegate root used to move a whole page even for a 5px wheel delta.
     let original = page.get_lines();
     let line = slint::Model::row_data(&original, 0).unwrap();
+    // A language switch must translate an existing badge without a row edit.
+    let mut suggested = line.clone();
+    suggested.suggestion = "transcript.listenFirst".into();
+    page.set_lines(slint::ModelRc::new(slint::VecModel::from(vec![suggested])));
+    draw();
+    let chinese = badge.borrow().clone();
+    assert!(!chinese.is_empty());
+    i18n.set_lang("en".into());
+    draw();
+    assert_ne!(*badge.borrow(), chinese);
+    i18n.set_lang("zh-Hans".into());
+    // Measure the rendered thumb on the real virtual list. A zero-height
+    // delegate root used to move a whole page even for a 5px wheel delta.
     page.set_lines(slint::ModelRc::new(slint::VecModel::from(vec![line; 46])));
     page.set_invalid_count(9);
     draw();

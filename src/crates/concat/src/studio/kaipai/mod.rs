@@ -12,7 +12,7 @@ mod gallery;
 mod index;
 mod locale;
 mod previews;
-use locale::asset_text;
+pub(crate) use locale::asset_text;
 #[cfg(test)]
 mod tests;
 

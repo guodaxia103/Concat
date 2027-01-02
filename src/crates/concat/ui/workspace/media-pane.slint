@@ -2081,14 +2081,14 @@ export component MediaPane inherits Rectangle {
         root.choose-page(page);
     }
     property <int> tab;
-    /// The Audio page is up, or not: a drop of sound files on the window
-    /// goes into the library while it is.
+    // Only the native Audio page imports dropped files into the sound library.
+    property <bool> showing-sounds: root.tab == 8 && !root.kp-open;
+    changed showing-sounds => { Sounds.shown(root.showing-sounds); }
     changed tab => {
         if (root.tab != 10 && Transcript.popup >= 0) { Transcript.dismiss(); }
         root.template-searching = false;
         root.kp-favorites = false;
         root.browse = false;
-        Sounds.shown(root.tab == 8);
         if (root.tab != 10) { Transcript.shown(false); }
     }
     /// The Audio page's shelf: 0 = Mine, 10 = Voices, 11 = Styles. 1 was

@@ -38,6 +38,7 @@ export struct TranscriptLineData {
     // removed indices address read-only cut edges.
     source-index: int,
     removed: bool,
+    // Translation key. Both the live and review rows outlive language changes.
     suggestion: string,
     time: string,
     /// Display-ready sentence text. The Rust side keeps the word timings in
@@ -455,7 +456,7 @@ component TranscriptRow inherits Rectangle {
         border-radius: 4px;
         background: Theme.accent-soft;
         label := Text {
-            text: root.line.suggestion;
+            text: root.suggested ? I18n.t(root.line.suggestion) : "";
             font-size: 11px;
             color: Theme.fg;
             horizontal-alignment: center;
@@ -568,7 +569,7 @@ component TranscriptRow inherits Rectangle {
         border-radius: 4px;
         background: root.line.suggestion != "" ? Theme.accent-soft : Theme.field;
         pause-label := Text {
-            text: root.line.suggestion != "" ? root.line.suggestion : I18n.t("transcript.silence");
+            text: root.line.suggestion != "" ? I18n.t(root.line.suggestion) : I18n.t("transcript.silence");
             overflow: elide;
             color: Theme.fg;
             font-size: 10px;
@@ -1559,7 +1560,7 @@ export component TranscriptPage inherits Rectangle {
                             width: entry.suggestion != "" && !parent.pause ? tag-text.preferred-width + 10px : 0px;
                             clip: true; border-radius: 4px; background: Theme.accent-soft;
                             tag-text := Text {
-                                text: entry.suggestion; color: Theme.fg; font-size: 11px;
+                                text: entry.suggestion != "" ? I18n.t(entry.suggestion) : ""; color: Theme.fg; font-size: 11px;
                                 vertical-alignment: center; horizontal-alignment: center;
                             }
                         }
@@ -1609,7 +1610,7 @@ export component TranscriptPage inherits Rectangle {
                             width: parent.width - self.x - 14px;
                             spacing: 9px;
                             Text {
-                                text: (entry.suggestion != "" ? entry.suggestion : I18n.t("transcript.silence")) + "  " + entry.words[0].text;
+                                text: (entry.suggestion != "" ? I18n.t(entry.suggestion) : I18n.t("transcript.silence")) + "  " + entry.words[0].text;
                                 color: Theme.fg-muted; font-size: 11px; vertical-alignment: center;
                             }
                             Rectangle {
@@ -1822,7 +1823,7 @@ export component TranscriptPage inherits Rectangle {
                                 }
                             }
                             if line.suggestion != "": Text {
-                                text: line.suggestion;
+                                text: I18n.t(line.suggestion);
                                 color: Theme.fg;
                                 font-size: Theme.fs-sm;
                             }

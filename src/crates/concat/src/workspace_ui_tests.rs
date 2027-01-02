@@ -6,7 +6,7 @@
 
 use crate::ui::{
     App, Editor, Focus, I18n, KaiPai, Library, MediaCrumb, MediaItemData, PaneKind, Payload,
-    SeatBox, TextCardData, TextShelf,
+    SeatBox, Sounds, TextCardData, TextShelf,
 };
 use slint::platform::software_renderer::MinimalSoftwareWindow;
 use slint::platform::{Key, Platform, PointerEventButton, WindowAdapter, WindowEvent};
@@ -51,6 +51,7 @@ impl Desktop {
     }
 
     fn seat(&self, width: f32) {
+        self.app.global::<Editor>().set_media_available(true);
         self.app
             .global::<Editor>()
             .set_seats(ModelRc::from([SeatBox {
@@ -206,6 +207,46 @@ fn desktop_caption_command_leaves_kaipai_even_on_the_current_tab() {
     editor.set_captions_jump_token(3);
     ui.draw();
     assert_eq!(*opened.borrow(), [true, false, true, false, true]);
+}
+
+#[test]
+fn audio_drops_target_the_sound_library_only_while_its_source_is_visible() {
+    let ui = Desktop::new();
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let shown = opened.clone();
+    ui.app
+        .global::<Sounds>()
+        .on_shown(move |on| shown.borrow_mut().push(on));
+    ui.task(5); // Audio
+    ui.click(500., 104.); // KaiPai
+    assert_eq!(*opened.borrow(), [true, false]);
+    ui.task(3); // Captions, preserving the source
+    ui.task(5);
+    assert_eq!(*opened.borrow(), [true, false]);
+    ui.click(132., 104.); // Concat
+    ui.app.set_on_start(true);
+    ui.draw();
+    assert_eq!(*opened.borrow(), [true, false, true, false]);
+    ui.app.set_on_start(false);
+    ui.draw();
+    ui.task(5);
+    ui.task(0);
+    assert_eq!(*opened.borrow(), [true, false, true, false, true, false]);
+
+    ui.task(2);
+    ui.click(500., 104.); // KaiPai templates
+    let released = Rc::new(Cell::new(false));
+    let cleared = released.clone();
+    ui.app
+        .global::<KaiPai>()
+        .on_view_covers(move |_, from, to| {
+            cleared.set(from == 0. && to == 0.);
+        });
+    let editor = ui.app.global::<Editor>();
+    editor.set_seats(ModelRc::default());
+    editor.set_media_available(false);
+    ui.draw();
+    assert!(released.get(), "removing the media seat cancels its covers");
 }
 
 #[test]
