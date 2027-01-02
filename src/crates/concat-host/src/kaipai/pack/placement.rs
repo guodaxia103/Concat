@@ -2,6 +2,103 @@
 //! Translate simultaneous lines together, including their entrance keys.
 use super::*;
 
+/// A legacy reference may put a headline over a neighbouring text block.
+/// Only fit a single static opening heading, never an animated composition.
+pub(super) fn opening(r: &Recipe) -> Option<(ItemId, f64, f64)> {
+    let frame = &r.doc.sequences.get(r.seq)?.frame;
+    let aspect = f64::from(frame.width.get()) / f64::from(frame.height.get());
+    let visible = || {
+        rows(&r.doc, r.seq).filter_map(|(id, i)| {
+            let Content::Title(t) = &i.content else {
+                return None;
+            };
+            (r.doc.lanes.get(i.lane)?.visible
+                && t.opacity > 0.
+                && t.color.a > 0
+                && !t.content.trim().is_empty()
+                && i.picture.opacity != Animated::fixed(0.))
+            .then_some((id, i, t))
+        })
+    };
+    let mut headings = visible().filter(|(id, i, _)| {
+        i.start == Tick::ZERO && r.roles.get(&id.to_string()).is_some_and(|k| k == "title")
+    });
+    let (id, item, title) = headings.next()?;
+    let y = item.picture.offset_y.value;
+    if headings.next().is_some() || y >= 0. || title.plate.is_some() {
+        return None;
+    }
+    let width = |t: &Title| {
+        let cols = adaptive::columns(t);
+        (cols * t.font_size * 0.5
+            + t.stroke_width
+            + if t.plate.is_some() {
+                t.plate_padding_x
+            } else {
+                0.
+            })
+            / aspect
+    };
+    let half = |t: &Title| t.content.lines().count() as f64 * t.line_height * 0.5;
+    let w = width(title);
+    let h = half(title);
+    let original = y + h * title.font_size + title.stroke_width;
+    let mut bottom = original;
+    let end = item.end()?;
+    for (other, i, t) in visible().filter(|(_, i, _)| i.start < end) {
+        let p = &i.picture;
+        // A later lower caption must not trigger a move. Leave the whole
+        // layout untouched if a later line could occupy the upper band.
+        if i.start > Tick::ZERO {
+            let top = p
+                .offset_y
+                .keys
+                .iter()
+                .map(|k| k.value)
+                .fold(p.offset_y.value, f64::min);
+            if top < 0. {
+                return None;
+            }
+            continue;
+        }
+        if p != &(Picture {
+            offset_x: Animated::fixed(p.offset_x.value),
+            offset_y: Animated::fixed(p.offset_y.value),
+            ..Picture::default()
+        }) || t.align != TextAlign::Center
+            || t.max_width > 0.
+            || t.max_height > 0.
+        {
+            return None;
+        }
+        if other == id || (item.picture.offset_x.value - p.offset_x.value).abs() >= w + width(t) {
+            continue;
+        }
+        if p.offset_y.value < y {
+            return None;
+        }
+        let top = p.offset_y.value
+            - half(t) * t.font_size
+            - t.stroke_width
+            - if t.plate.is_some() {
+                t.plate_padding_y
+            } else {
+                0.
+            };
+        if top < original {
+            bottom = bottom.min(top - 0.02);
+        }
+    }
+    // Leave 3% at the frame edge and 2% between the two blocks.
+    let top = -0.47;
+    let size = ((bottom - top - 2. * title.stroke_width) / (2. * h)).min(title.font_size);
+    (bottom < original && size >= 0.012).then_some((
+        id,
+        bottom - title.stroke_width - h * size,
+        size,
+    ))
+}
+
 #[derive(Clone, Copy, Serialize)]
 struct Anchor {
     x: f64,

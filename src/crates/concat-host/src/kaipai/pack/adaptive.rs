@@ -35,16 +35,18 @@ fn title(item: &Item) -> Option<&Title> {
         None
     }
 }
-pub(super) fn fit(t: &mut Title, aspect: f64, width: f64) {
-    let cols = t
-        .content
+pub(super) fn columns(t: &Title) -> f64 {
+    t.content
         .lines()
         .map(|line| {
             line.chars()
                 .map(|c| if c.is_ascii() { 0.56 } else { 1. })
                 .sum::<f64>()
         })
-        .fold(1., f64::max);
+        .fold(1., f64::max)
+}
+pub(super) fn fit(t: &mut Title, aspect: f64, width: f64) {
+    let cols = columns(t);
     t.font_size = t
         .font_size
         .min(width * aspect / (cols.min(16.) * 1.32))

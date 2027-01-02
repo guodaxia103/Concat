@@ -29,12 +29,10 @@ fn dirs(root: &Path) -> Vec<(String, PathBuf)> {
     let Ok(base) = root.canonicalize() else {
         return vec![];
     };
-    for e in fs::read_dir(root)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .take(10000)
-    {
+    let Ok(mut entries) = fs::read_dir(root) else {
+        return vec![];
+    };
+    for e in entries.by_ref().take(10000).flatten() {
         let id = e.file_name().to_string_lossy().into_owned();
         if id.parse::<u64>().is_ok()
             && id.bytes().all(|v| v.is_ascii_digit())
@@ -44,18 +42,29 @@ fn dirs(root: &Path) -> Vec<(String, PathBuf)> {
             paths.insert(id, e.path());
         }
     }
+    if entries.next().is_some() {
+        log::warn!("KaiPai resource root scan truncated at 10000 entries");
+    }
     paths.into_iter().collect()
 }
 
-fn sounds(base: &Path, dir: &Path, depth: u8, budget: &mut usize, files: &mut Vec<PathBuf>) {
-    if depth == 0 || *budget == 0 {
-        return;
+fn sounds(
+    base: &Path,
+    dir: &Path,
+    depth: u8,
+    budget: &mut usize,
+    files: &mut Vec<PathBuf>,
+) -> bool {
+    if depth == 0 {
+        return true;
     }
-    for file in fs::read_dir(dir).into_iter().flatten().flatten() {
+    let mut truncated = false;
+    for file in fs::read_dir(dir).into_iter().flatten() {
         if *budget == 0 {
-            break;
+            return true;
         }
         *budget -= 1;
+        let Ok(file) = file else { continue };
         let Ok(kind) = file.file_type() else { continue };
         let path = file.path();
         if kind.is_dir()
@@ -63,7 +72,7 @@ fn sounds(base: &Path, dir: &Path, depth: u8, budget: &mut usize, files: &mut Ve
                 .canonicalize()
                 .is_ok_and(|p| base.canonicalize().is_ok_and(|base| p.starts_with(base)))
         {
-            sounds(base, &path, depth - 1, budget, files);
+            truncated |= sounds(base, &path, depth - 1, budget, files);
         } else if kind.is_file()
             && path.extension().and_then(|s| s.to_str()).is_some_and(|s| {
                 matches!(
@@ -75,6 +84,18 @@ fn sounds(base: &Path, dir: &Path, depth: u8, budget: &mut usize, files: &mut Ve
             files.push(path);
         }
     }
+    truncated
+}
+
+fn package_sounds(dir: &Path, remaining: &mut usize, files: &mut Vec<PathBuf>) -> bool {
+    if *remaining == 0 {
+        return true;
+    }
+    let allowance = (*remaining).min(4096);
+    let mut left = allowance;
+    let truncated = sounds(dir, dir, 8, &mut left, files);
+    *remaining -= allowance - left;
+    truncated
 }
 
 fn field<'a, 'b>(node: roxmltree::Node<'a, 'b>, name: &str) -> Option<roxmltree::Node<'a, 'b>> {
@@ -189,6 +210,8 @@ pub fn scan() -> Result<Library, String> {
             );
         }
     }
+    let mut remaining = 65_536;
+    let mut truncated = false;
     for (id, dir) in merged("Packages") {
         library.packages.push(id.clone());
         match id.get(..3) {
@@ -221,13 +244,16 @@ pub fn scan() -> Result<Library, String> {
             }
             _ => {
                 let mut paths = vec![];
-                sounds(&dir, &dir, 8, &mut 4096, &mut paths);
+                truncated |= package_sounds(&dir, &mut remaining, &mut paths);
                 paths.sort();
                 for path in paths {
                     library.audio.push((id.clone(), path));
                 }
             }
         }
+    }
+    if truncated {
+        log::warn!("KaiPai audio scan budget exhausted, some local sounds may be missing");
     }
     if !bubbles.is_empty() || !scenes.is_empty() {
         let draft = json!({"format":"actionstudio.kpfTimeline","type":"kpfTimelineDraft","schemaVersion":2,
@@ -276,6 +302,21 @@ pub fn preview_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn audio_scan_shares_its_budget_across_packages_and_nested_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("nested");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("sound.wav"), []).unwrap();
+        let mut files = Vec::new();
+        let mut left = 3;
+        assert!(!package_sounds(root.path(), &mut left, &mut files));
+        assert_eq!(left, 1);
+        assert!(package_sounds(root.path(), &mut left, &mut files));
+        assert_eq!(left, 0);
+        assert!(package_sounds(&dir, &mut left, &mut files));
+        assert_eq!(files, [dir.join("sound.wav")]);
+    }
     #[test]
     fn plist_styles_are_data_only() {
         let xml = r#"<plist><dict><key>Lines</key><array><dict><key>TextString</key><string>甲 &amp; 乙</string><key>ORGBA</key><string>50,255,200,0,255</string><key>LayerStyleConfigs</key><array><dict><key>ShadowConfig</key><dict><key>Enable</key><true/></dict></dict></array></dict></array></dict></plist>"#;

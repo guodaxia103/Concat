@@ -699,25 +699,17 @@ fn build(
                 })?;
             }
         }
-        // The P4 two-line blue opening covers the speaker at 16:9. Move only
-        // that heading into the space above the face, leaving captions alone.
-        if style == 1 && !has_capture {
-            for (old, new) in copies {
-                if recipe
-                    .roles
-                    .get(&old.to_string())
-                    .is_some_and(|r| r == "title")
-                {
-                    draft.items.update(new, |i| {
-                        if let Content::Title(t) = &mut i.content
-                            && t.content.lines().count() > 1
-                        {
-                            t.font_size = t.font_size.min(0.090);
-                            i.picture.offset_y.value = -0.36;
-                        }
-                    })?;
+        if !has_capture
+            && recipe.manifest.is_none()
+            && rows(doc, from).count() == 1
+            && let Some((old, y, size)) = placement::opening(&recipe)
+        {
+            draft.items.update(copies[&old], |i| {
+                if let Content::Title(t) = &mut i.content {
+                    t.font_size = size;
+                    i.picture.offset_y.value = y;
                 }
-            }
+            })?;
         }
     } else {
         let ids = copy_layers(&mut draft, doc, from, id, None)?;

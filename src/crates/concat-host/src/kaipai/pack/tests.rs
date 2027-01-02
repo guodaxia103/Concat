@@ -120,6 +120,7 @@ fn installed_pack() {
             Some(last_picture)
         );
         let mut protected = 0;
+        let mut fitted = 0;
         for ((_, item), (old, original)) in rows(&doc, seq).zip(rows(&r.doc, r.seq)) {
             assert_eq!(item.start, original.start);
             if original.end().unwrap() > last_picture {
@@ -128,26 +129,32 @@ fn installed_pack() {
             } else {
                 assert_eq!(item.len, original.len);
             }
-            let safe_title = style == 1
-                && matches!(&original.content,Content::Title(t) if t.content.lines().count()>1 && item.picture!=original.picture);
-            if safe_title {
-                assert_eq!(item.picture.offset_y.value, -0.36);
-            } else if style == 1
-                && ["音乐", "网感视频", "视频吧"].contains(&original.name.trim())
-                && original.picture.offset_y.keys.len() == 2
-            {
-                let mut expected = original.picture.clone();
-                expected.offset_y.keys[0].value = expected.offset_y.value;
-                assert_eq!(item.picture, expected);
+            let mut picture = original.picture.clone();
+            let mut size = None;
+            if r.roles[&old.to_string()] == "title" && picture != item.picture {
+                let Content::Title(t) = &item.content else {
+                    panic!()
+                };
+                let half = t.content.lines().count() as f64 * t.line_height * t.font_size * 0.5;
+                assert_eq!(item.start, Tick::ZERO);
+                picture.offset_y.value = item.picture.offset_y.value;
+                assert!(picture.offset_y.value - half >= -0.48);
+                assert!(picture.offset_y.value + half < -0.24);
+                size = Some(t.font_size);
+                fitted += 1;
+            } else if picture != item.picture {
+                assert_eq!(r.roles[&old.to_string()], "caption");
+                assert_eq!(picture.offset_y.keys.len(), 2);
+                picture.offset_y.keys[0].value = picture.offset_y.value;
                 protected += 1;
-            } else {
-                assert_eq!(item.picture, original.picture);
             }
+            assert_eq!(item.picture, picture);
             assert_eq!(item.sound, original.sound);
             if let Content::Title(t) = &original.content {
                 let mut expected = t.clone();
-                if safe_title {
-                    expected.font_size = expected.font_size.min(0.09);
+                if let Some(size) = size {
+                    assert!(size < expected.font_size);
+                    expected.font_size = size;
                 }
                 assert!(matches!(&item.content,Content::Title(out) if out==&expected))
             }
@@ -156,6 +163,7 @@ fn installed_pack() {
             }
         }
         assert_eq!(protected, if style == 1 { 3 } else { 0 });
+        assert_eq!(fitted, if style == 1 { 1 } else { 0 });
         assert!(rows(&raw, raw.view.showing.unwrap()).eq(rows(&doc, raw.view.showing.unwrap())));
         doc = concat_doc::file::read(concat_doc::file::write(&doc).as_bytes())
             .unwrap()
@@ -405,6 +413,55 @@ fn prepare(doc: &Document<Model>, root: &Path, style: usize) -> Plan {
 }
 
 #[test]
+fn legacy_headings_move_only_when_visible_text_overlaps_a_clean_opening() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let path = root.join("clip.mp4");
+    let raw = import(&draft(&path));
+    let mut data = sample(&path, "Speech");
+    let bubbles = data["timeline"]["bubbles"].as_array_mut().unwrap();
+    bubbles.push(
+        json!({"type":3,"startTime":0,"endTime":900,"bubbleFormula":{
+        "relativeCenterY":0.25,"textPieceFormulas":[{"text":"Heading\nSecond line"}]}}),
+    );
+    bubbles.push(
+        json!({"type":12,"startTime":0,"endTime":900,"bubbleFormula":{
+        "relativeCenterY":0.33,"textPieceFormulas":[{"text":"Card"}]}}),
+    );
+    let heading = |doc: &Model| {
+        let (_, i) = shown(doc)
+            .find(|(_, i)| matches!(&i.content, Content::Title(t) if t.content.contains('\n')))
+            .unwrap();
+        (i.picture.clone(), i.content.clone())
+    };
+    for style in [0, 1] {
+        let dir = root.join(STYLES[style].2);
+        let reference = publish(&data, &dir, style);
+        let expected = heading(&reference);
+        let copy = apply(&raw, prepare(&raw, root, style));
+        assert!(heading(&copy).0.offset_y.value < expected.0.offset_y.value);
+        let original = apply(&reference, prepare(&reference, root, style));
+        assert_eq!(heading(&original), expected);
+        for (field, value) in [
+            ("alpha", 0.),
+            ("relativeCenterY", 0.8),
+            ("relativeCenterX", 0.9),
+        ] {
+            let mut other = data.clone();
+            other["timeline"]["bubbles"][2]["bubbleFormula"][field] = json!(value);
+            publish(&other, &dir, style);
+            assert_eq!(heading(&apply(&raw, prepare(&raw, root, style))), expected);
+        }
+        let mut later = data.clone();
+        later["timeline"]["bubbles"][1]["startTime"] = json!(100);
+        publish(&later, &dir, style);
+        assert_eq!(heading(&apply(&raw, prepare(&raw, root, style))), expected);
+        publish(&data, &root.join("开拍配方").join(STYLES[style].0), style);
+        assert_eq!(heading(&apply(&raw, prepare(&raw, root, style))), expected);
+    }
+}
+
+#[test]
 fn only_the_last_fractional_millisecond_can_be_absent() {
     let ms = concat_doc::TICKS_PER_SECOND / 1000;
     let len = concat_doc::TickLen::new(3 * ms + ms / 2).unwrap();
@@ -520,10 +577,20 @@ fn optional_manifest_roundtrip_constrains_real_plans_before_reuse() {
 
 #[test]
 fn effective_dependencies_preserve_edits_and_invalidate_same_size_replacements() {
+    use std::io::{Seek, SeekFrom, Write};
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let media = root.join("take.mp4");
-    fs::write(&media, b"old").unwrap();
+    fs::write(&media, vec![0; 1024 * 1024]).unwrap();
+    let modified = media.metadata().unwrap().modified().unwrap();
+    let replace_byte = |byte| {
+        let mut file = fs::File::options().write(true).open(&media).unwrap();
+        file.seek(SeekFrom::Start(256 * 1024)).unwrap();
+        file.write_all(&[byte]).unwrap();
+        file.set_modified(modified).unwrap();
+        drop(file);
+        assert_eq!(media.metadata().unwrap().modified().unwrap(), modified);
+    };
     let raw = import(&draft(&media));
     let source = import(&sample(&media, "Speech"));
     let reference = sample(&media, "Sample");
@@ -556,9 +623,10 @@ fn effective_dependencies_preserve_edits_and_invalidate_same_size_replacements()
         plan(&reopened, root, Some(0), &HashSet::from([lane])).unwrap(),
         Plan::Create(..)
     ));
-    fs::write(&media, b"new").unwrap();
+    replace_byte(1);
     assert!(matches!(prepare(&reopened, root, 0), Plan::Create(..)));
-    fs::write(&media, b"old").unwrap();
+    replace_byte(0);
+    assert!(matches!(prepare(&reopened,root,0), Plan::Select(id) if id == selected));
     let capture = root.join("开拍配方").join(STYLES[1].0);
     publish(&reference, &capture, 1);
     let captured = apply(&reopened, prepare(&reopened, root, 1));
