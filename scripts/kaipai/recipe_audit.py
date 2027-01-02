@@ -9,6 +9,10 @@ import json
 from pathlib import Path
 
 
+# Native file timebase, shared by all frame rates (concat-doc/src/time.rs).
+TICKS_PER_SECOND = 705_600_000
+
+
 def keyframes(value) -> int:
     if isinstance(value, dict):
         total = len(value.get("keys", []))
@@ -80,7 +84,7 @@ def audit_kaipai(path: Path) -> dict:
         "identifier": timeline.get("formulaModel", {}).get("identifier"),
         "canvas": timeline.get("size"),
         "baseCanvas": timeline.get("baseCanvasSize"),
-        "durationMs": max((b.get("endMs", 0) for b in bubbles), default=0),
+        "durationMs": max((m.get("endTime", 0) for m in timeline.get("medias", [])), default=0),
         "typeCounts": dict(type_counts),
         "materialCounts": dict(material_counts),
         "bubbles": bubbles,
@@ -90,36 +94,47 @@ def audit_kaipai(path: Path) -> dict:
 
 def audit_concat(path: Path) -> dict:
     root = json.loads(path.read_text(encoding="utf-8"))
+    sequences = root["sequences"]
+    current = root.get("view", {}).get("showing")
+    if current is None and len(sequences) == 1:
+        current = next(iter(sequences))
+    if current not in sequences:
+        raise ValueError("Select a timeline before auditing the project")
+    sequence = sequences[current]
     items = []
     lanes = root.get("lanes", {})
     for item_id, item in root.get("items", {}).items():
+        lane = lanes.get(item.get("lane"), {})
+        if lane.get("sequence") != current:
+            continue
         content = item.get("content", {})
         title = content.get("title")
         effects = item.get("effects", [])
         cut_in = item.get("cut_in")
-        if not title and not effects and not cut_in and item.get("name") not in {"test.mp4"}:
-            continue
         picture = item.get("picture", {})
         items.append(
             {
                 "id": item_id,
                 "name": item.get("name"),
                 "lane": item.get("lane"),
-                "laneOrder": lanes.get(item.get("lane"), {}).get("order"),
-                "startSeconds": item.get("start", 0) / 1_000_000_000,
-                "endSeconds": (item.get("start", 0) + item.get("len", 0)) / 1_000_000_000,
+                "laneOrder": lane.get("order"),
+                "startSeconds": item.get("start", 0) / TICKS_PER_SECOND,
+                "endSeconds": (item.get("start", 0) + item.get("len", 0)) / TICKS_PER_SECOND,
                 "text": title.get("content") if title else None,
                 "font": title.get("font_family") if title else None,
                 "offset": [picture.get("offset_x"), picture.get("offset_y")],
                 "keyframes": keyframes(picture),
                 "effects": [effect.get("id") for effect in effects],
+                "effectPackages": [effect.get("package") for effect in effects],
+                "transitionPackage": (cut_in or {}).get("effect", {}).get("package"),
                 "transition": (cut_in or {}).get("effect", {}).get("id"),
             }
         )
     return {
         "project": str(path),
-        "template": root.get("sequences", {}).get("tl145", {}).get("concat_kaipai_pack_v1", {}).get("style"),
-        "canvas": root.get("sequences", {}).get("tl145", {}).get("frame"),
+        "sequence": current,
+        "template": sequence.get("concat_kaipai_pack_v1", {}).get("style"),
+        "canvas": sequence.get("frame"),
         "items": items,
     }
 
