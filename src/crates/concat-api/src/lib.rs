@@ -878,6 +878,9 @@ impl Api {
     /// shot where there is none; then the render, with the titles already
     /// painted here and rejoining the clip list as stills.
     pub fn export(&mut self, path: &str, spec: &ExportSpec) -> Result<Started, ApiError> {
+        if spec.output.is_empty() {
+            return Err(ApiError::invalid("An export needs an output file"));
+        }
         self.writable(&spec.output)?;
         let session = self.session(path)?;
         let document = session.document();
@@ -3798,6 +3801,14 @@ mod tests {
                 start: 0.0,
             }),
         }));
+        // An empty output must not create a job that ExportCancel would
+        // mistake for a background task. The valid export still gets j1.
+        let missing = err(api.dispatch(Request::ExportRun {
+            path: path.clone(),
+            spec: ExportSpec::default(),
+        }));
+        assert_eq!(missing.code, ErrorCode::Invalid);
+        assert_eq!(api.running(), 0);
         let started = match ok(api.dispatch(Request::ExportRun {
             path: path.clone(),
             spec: ExportSpec {

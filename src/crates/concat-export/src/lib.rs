@@ -680,6 +680,22 @@ impl Reporter<'_> {
             Ok(())
         }
     }
+
+    // A transition or GPU readback can deliver both sides of a part
+    // boundary together. Finishing the first part may take seconds.
+    fn write_batch(
+        &self,
+        frames: Vec<Drawn>,
+        mut write: impl FnMut(Drawn) -> bool,
+    ) -> Result<bool, Halt> {
+        for frame in frames {
+            self.cancelled()?;
+            if !write(frame) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// What a fade to a colour or a wipe does to one clip, in the timeline's
@@ -1335,6 +1351,7 @@ pub fn render_on(
             }
         };
         op.end_step();
+        reporter.cancelled()?;
         std::fs::rename(finished, &output)
             .map_err(|error| format!("could not write {}: {error}", output.display()))?;
         Ok(())
@@ -2085,6 +2102,7 @@ fn render_picture(
     // never finish, so the file is started again on the CPU's encoder -
     // slower, but it takes every frame - and the progress says so.
     'pass: loop {
+        reporter.cancelled()?;
         let stage = if options.software_only {
             RENDERING_IN_SOFTWARE
         } else {
@@ -2372,7 +2390,7 @@ fn render_picture(
             }
             let queueing = std::time::Instant::now();
             spent.drawing += queueing - drawing;
-            let taken = drawn.into_iter().all(|frame| writer.write(frame));
+            let taken = reporter.write_batch(drawn, |frame| writer.write(frame))?;
             spent.waiting += queueing.elapsed();
             if !taken {
                 // The stopped encoder is closed before the file is opened
@@ -2420,7 +2438,7 @@ fn render_picture(
         let mut taken = true;
         while taken && !in_flight.is_empty() {
             let drawn = device.collect(&mut in_flight)?;
-            taken = drawn.into_iter().all(|frame| writer.write(frame));
+            taken = reporter.write_batch(drawn, |frame| writer.write(frame))?;
         }
         if !taken {
             let (written, error) = match writer.finish() {
@@ -2432,6 +2450,7 @@ fn render_picture(
             continue 'pass;
         }
 
+        reporter.cancelled()?;
         let finishing = std::time::Instant::now();
         let finished = writer.finish();
         spent.waiting += finishing.elapsed();
@@ -5109,6 +5128,24 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    #[test]
+    fn cancelling_between_parts_stops_the_rest_of_the_same_batch() {
+        let cancel = AtomicBool::new(false);
+        let reporter = Reporter {
+            progress: &mut |_, _, _| {},
+            cancel: &cancel,
+        };
+        let frame = || Drawn::Rgba(Frame::black(2, 2));
+        let mut written = 0;
+        let result = reporter.write_batch(vec![frame(), frame()], |_| {
+            written += 1;
+            cancel.store(true, Ordering::Relaxed);
+            true
+        });
+        assert_eq!(result, Err(Halt::Cancelled));
+        assert_eq!(written, 1);
+    }
+
     /// An export told to stop ends as a cancel, and one that fails ends as
     /// a failure whatever its words say: a folder named `cancelled` in the
     /// path it names does not make it one.
@@ -5197,6 +5234,22 @@ mod tests {
             assert_eq!(stopped, Err(Halt::Cancelled));
         }
         assert!(!output.exists(), "a stopped export leaves no file");
+
+        // The last progress callback can still cancel a silent export.
+        // There is no next frame or audio mux to notice the flag.
+        if stopped == Err(Halt::Cancelled) {
+            let mut single = request(VideoCodec::H264, &output);
+            single.clips[0].duration = 1.0 / 30.0;
+            single.clips[0].has_audio = Some(false);
+            std::fs::write(&output, b"previous").unwrap();
+            let cancel = AtomicBool::new(false);
+            let reporter = Reporter {
+                progress: &mut |_, _, _| cancel.store(true, Ordering::Relaxed),
+                cancel: &cancel,
+            };
+            assert_eq!(render_on(&single, None, reporter), Err(Halt::Cancelled));
+            assert_eq!(std::fs::read(&output).unwrap(), b"previous");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
