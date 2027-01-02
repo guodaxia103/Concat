@@ -25,7 +25,7 @@
 //! before any file's waveform or filmstrip is begun.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use concat_core::frame::Frame;
@@ -184,6 +184,8 @@ struct Shared {
     cursor: Mutex<Option<Cursor>>,
     /// Bumped on every cursor: a job made for an older one is stale.
     generation: AtomicU64,
+    /// Reapply the idle limit if an in-flight frame finishes after release.
+    idle_bytes: AtomicUsize,
     /// Frames decoded ahead, by instant, held so the pool's eviction
     /// cannot take them before they are shown; released once passed.
     pinned: Mutex<Vec<(f64, Vec<Arc<Frame>>)>>,
@@ -231,6 +233,7 @@ impl Prefetcher {
                 pool,
                 cursor: Mutex::new(None),
                 generation: AtomicU64::new(0),
+                idle_bytes: AtomicUsize::new(0),
                 pinned: Mutex::new(Vec::new()),
                 slack: Mutex::new(1.0 / 30.0),
                 queued: Mutex::new(Vec::new()),
@@ -325,6 +328,7 @@ impl Prefetcher {
                     moment
                         .frames
                         .iter()
+                        .take_while(|_| current())
                         .filter_map(|request| shared.pool.frame(request).ok())
                         .collect()
                 });
@@ -336,6 +340,11 @@ impl Prefetcher {
                         lock(&shared.pinned).push((moment.time, frames));
                     }
                     queued.retain(|queued| *queued != at);
+                } else if frames.is_some() && lock(&shared.cursor).is_none() {
+                    // The decoder itself caches intermediate frames. No new
+                    // playback has started, so restore the requested limit.
+                    drop(frames);
+                    shared.pool.trim(shared.idle_bytes.load(Ordering::Relaxed));
                 }
             }));
         }
@@ -347,8 +356,19 @@ impl Prefetcher {
     /// Drop playback references before trimming the pool or closing a project.
     /// Other lanes (thumbnails, waveforms, proxies) are independent.
     pub fn release_ahead(&self) {
+        self.release(0);
+    }
+
+    /// Stop playback and retain only nearby frames for an idle scrub.
+    pub fn trim_playback(&self, keep: usize) {
+        self.release(keep);
+        self.shared.pool.trim(keep);
+    }
+
+    fn release(&self, keep: usize) {
         let mut queue = lock(&self.lane.queue);
         let mut queued = lock(&self.shared.queued);
+        self.shared.idle_bytes.store(keep, Ordering::Relaxed);
         self.shared.generation.fetch_add(1, Ordering::AcqRel);
         *lock(&self.shared.cursor) = None;
         queue.lanes[Priority::Playback as usize].clear();
@@ -479,7 +499,6 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 mod tests {
     use super::*;
     use concat_core::time::FrameRate;
-    use std::sync::atomic::AtomicUsize;
 
     /// A job that panics is counted as finished: the worker carries on,
     /// the next job runs, and a drain returns rather than waiting on a
@@ -763,7 +782,10 @@ mod tests {
         prefetcher.advance(cursor(0), 1.0 / fps, moments(0));
         prefetcher.drain();
         assert_eq!(prefetcher.held_ahead(), 4);
-        prefetcher.release_ahead();
+        prefetcher.advance(cursor(20), 1.0 / fps, moments(20));
+        prefetcher.trim_playback(0);
+        prefetcher.drain();
+        assert_eq!(pool.cached_bytes(), 0);
         assert_eq!(prefetcher.held_ahead(), 0);
         prefetcher.advance(cursor(0), 1.0 / fps, moments(0));
         prefetcher.drain();

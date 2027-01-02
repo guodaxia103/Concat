@@ -165,8 +165,7 @@ impl Monitor {
     /// Once the monitor is quiet, keep just the nearby CPU frames for
     /// scrubbing. The displayed picture lives outside the GPU layer pool.
     pub fn trim_idle(&self) {
-        crate::scheduler().release_ahead();
-        self.pool.trim(48 * 1024 * 1024);
+        crate::scheduler().trim_playback(48 * 1024 * 1024);
         #[cfg(feature = "gpu")]
         self.shrink_textures(0.0);
     }
