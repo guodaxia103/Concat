@@ -16,6 +16,20 @@ fn sample() -> Value {
 }
 
 #[test]
+fn shared_word_timing_requires_the_whole_piece_including_whitespace() {
+    let sentence = json!({"showWordList":[
+        {"word":"山","showStartTime":100,"showEndTime":200},
+        {"word":" "},
+        {"word":"🌊","showStartTime":200,"showEndTime":300}
+    ]});
+    let timed = words(&sentence, "山 🌊", 100, 300).unwrap();
+    assert_eq!((timed[1].from, timed[1].to), (2, 3));
+    for mismatch in ["山", "山🌊", "山 🌊。", "海 🌊"] {
+        assert!(words(&sentence, mismatch, 100, 300).is_none());
+    }
+}
+
+#[test]
 fn spoken_highlights_keep_unicode_ranges_and_relative_times() {
     let result = plan_with_fonts(
         &sample(),
@@ -328,8 +342,61 @@ fn parent_coverage_is_reported_without_duplicating_text() {
         ]);
         let result = plan(&v, |_| None).unwrap();
         assert_eq!(result.report["objects"][0]["childCoverage"], expected);
+        let row = &result.report["objects"][0];
+        assert_eq!(row["status"], "parent-only");
+        assert_eq!(row["uncoveredMs"], 1000 - (b.min(1000) - a));
+        if expected == "full" {
+            assert!(row.get("firstGapMs").is_none());
+        } else {
+            assert_eq!(row["firstGapMs"], json!([if a > 0 { 0 } else { b }, 1000]));
+        }
         assert_eq!(result.document.items.len(), 1);
     }
+}
+
+#[test]
+fn reciprocal_children_preserve_a_one_millisecond_gap_without_inserting_a_title() {
+    let mut v = sample();
+    v["timeline"]["bubbles"] = json!([
+        {"itemId":"p","type":4,"startTime":100,"endTime":1099,"bubbleMapIDs":["a","b"],
+         "bubbleFormula":{"textPieceFormulas":[{"text":"跨过河流回家"}]}},
+        {"itemId":"b","type":9,"startTime":739,"endTime":1099,"bubbleMapIDs":["p"],
+         "bubbleFormula":{"textPieceFormulas":[{"text":"回家"}]}},
+        {"itemId":"a","type":9,"startTime":100,"endTime":738,"bubbleMapIDs":["p"],
+         "bubbleFormula":{"textPieceFormulas":[{"text":"跨过河流"}]}}
+    ]);
+    let result = plan(&v, |_| None).unwrap();
+    let row = &result.report["objects"][0];
+    assert_eq!(row["childCoverage"], "partial");
+    assert_eq!(row["uncoveredMs"], 1);
+    assert_eq!(row["firstGapMs"], json!([738, 739]));
+    assert_eq!(result.document.items.len(), 2);
+    assert_eq!(result.report["objects"][1]["startMs"], 739);
+    assert_eq!(result.report["objects"][2]["endMs"], 738);
+}
+
+#[test]
+fn parent_gap_totals_clip_overlap_and_include_all_matching_children() {
+    let mut v = sample();
+    v["timeline"]["bubbles"] = json!([
+        {"itemId":"p","type":4,"startTime":100,"endTime":1100,"bubbleMapIDs":["c"]},
+        {"itemId":"c","type":9,"startTime":0,"endTime":300,
+         "bubbleFormula":{"textPieceFormulas":[{"text":"甲"}]}},
+        {"itemId":"c","type":9,"startTime":200,"endTime":400,
+         "bubbleFormula":{"textPieceFormulas":[{"text":"乙"}]}},
+        {"type":9,"startTime":500,"endTime":800,"bubbleMapIDs":["p"],
+         "bubbleFormula":{"textPieceFormulas":[{"text":"丙"}]}}
+    ]);
+    let result = plan(&v, |_| None).unwrap();
+    let row = &result.report["objects"][0];
+    assert_eq!(row["childCoverage"], "partial");
+    assert_eq!(row["firstGapMs"], json!([400, 500]));
+    assert_eq!(row["uncoveredMs"], 400);
+    v["timeline"]["bubbles"][0]["endTime"] = Value::Null;
+    let result = plan(&v, |_| None).unwrap();
+    let row = &result.report["objects"][0];
+    assert_eq!(row["childCoverage"], "unknown");
+    assert!(row.get("uncoveredMs").is_none() && row.get("firstGapMs").is_none());
 }
 
 #[test]

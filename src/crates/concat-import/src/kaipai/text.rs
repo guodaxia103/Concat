@@ -72,11 +72,13 @@ fn visible(v: &Value) -> bool {
 }
 fn words(sentence: &Value, text: &str, start: i64, end: i64) -> Option<Vec<TimedWord>> {
     let mut words = Vec::new();
-    let mut full = String::new();
+    // Several pieces may reference one long splitSentence. Compare against
+    // this piece as we go instead of rebuilding the full sentence per piece.
+    let mut remaining = text;
     let mut offset = 0;
     for unit in sentence["showWordList"].as_array()? {
         let s = unit["word"].as_str()?;
-        full.push_str(s);
+        remaining = remaining.strip_prefix(s)?;
         let from = offset;
         offset += u32::try_from(s.chars().count()).ok()?;
         if s.trim().is_empty() {
@@ -95,7 +97,51 @@ fn words(sentence: &Value, text: &str, start: i64, end: i64) -> Option<Vec<Timed
             keyword: false,
         });
     }
-    (full == text).then_some(words)
+    remaining.is_empty().then_some(words)
+}
+
+// Inspect the union in parent time. Reciprocal links, duplicate references
+// and overlaps describe the same visible time and must not count twice.
+fn parent_coverage(
+    parent: &Value,
+    intervals: &mut [(i64, i64)],
+    audit: &mut Audit,
+) -> Result<(), String> {
+    let rec = audit.record(parent, "sentence", "parent-only")?;
+    let row = &mut audit.records[rec];
+    let coverage = if let Ok((a, b)) = span(parent) {
+        intervals.sort_unstable();
+        let mut cursor = a;
+        let mut missing = 0;
+        for (start, end) in intervals.iter().copied().chain([(b, b)]) {
+            let start = start.min(b);
+            if start > cursor {
+                if missing == 0 {
+                    row["firstGapMs"] = json!([cursor, start]);
+                }
+                missing += start - cursor;
+            }
+            cursor = cursor.max(end);
+            if cursor >= b {
+                break;
+            }
+        }
+        row["uncoveredMs"] = json!(missing);
+        if missing == 0 {
+            "full"
+        } else if missing == b - a {
+            "disjoint"
+        } else {
+            "partial"
+        }
+    } else {
+        "unknown"
+    };
+    row["childCoverage"] = json!(coverage);
+    if coverage != "full" {
+        audit.warn("Check parent sentence coverage against visible child captions");
+    }
+    Ok(())
 }
 
 pub(super) fn read(
@@ -107,8 +153,11 @@ pub(super) fn read(
     local: &mut dyn Resources,
 ) -> Result<(), String> {
     let all = list(t, "bubbles")?;
-    let mut children = BTreeMap::new();
+    let mut children = BTreeMap::<&str, Vec<(i64, i64)>>::new();
     let mut covered = BTreeMap::<&str, Vec<(i64, i64)>>::new();
+    // The same ID can occur on multiple bubbles. Bound the expanded join,
+    // including both directions of every association.
+    let mut links = 400_000;
     for b in all {
         if int(&b["type"]) == Some(9)
             && visible(b)
@@ -118,9 +167,10 @@ pub(super) fn read(
         {
             let interval = span(b)?;
             if let Some(id) = b["itemId"].as_str() {
-                children.insert(id, interval);
+                children.entry(id).or_default().push(interval);
             }
             for parent in list(b, "bubbleMapIDs")?.iter().filter_map(Value::as_str) {
+                Budget::take(&mut links, 1, "caption links")?;
                 covered.entry(parent).or_default().push(interval);
             }
         }
@@ -142,45 +192,21 @@ pub(super) fn read(
             continue;
         }
         if kind == 4 {
-            let mut intervals = b["itemId"]
+            let reverse = b["itemId"]
                 .as_str()
                 .and_then(|id| covered.get(id))
-                .cloned()
+                .map(Vec::as_slice)
                 .unwrap_or_default();
-            intervals.extend(
-                list(b, "bubbleMapIDs")?
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .filter_map(|id| children.get(id).copied()),
-            );
-            if !intervals.is_empty() {
-                let rec = audit.record(b, role, "parent-only")?;
-                // Keep the index-only interpretation until verified against a
-                // reference export. Do not fabricate text in possible gaps.
-                let coverage = if let Ok((a, b)) = span(b) {
-                    intervals.sort_unstable();
-                    let mut cursor = a;
-                    let mut overlap = false;
-                    for (start, end) in intervals {
-                        overlap |= end > a && start < b;
-                        if start <= cursor {
-                            cursor = cursor.max(end);
-                        }
-                    }
-                    if cursor >= b {
-                        "full"
-                    } else if overlap {
-                        "partial"
-                    } else {
-                        "disjoint"
-                    }
-                } else {
-                    "unknown"
-                };
-                audit.records[rec]["childCoverage"] = json!(coverage);
-                if coverage != "full" {
-                    audit.warn("Check parent sentence coverage against visible child captions");
+            Budget::take(&mut links, reverse.len(), "caption links")?;
+            let mut intervals = reverse.to_vec();
+            for id in list(b, "bubbleMapIDs")?.iter().filter_map(Value::as_str) {
+                if let Some(matches) = children.get(id) {
+                    Budget::take(&mut links, matches.len(), "caption links")?;
+                    intervals.extend_from_slice(matches);
                 }
+            }
+            if !intervals.is_empty() {
+                parent_coverage(b, &mut intervals, audit)?;
                 continue;
             }
         }
