@@ -2,10 +2,7 @@
 //! Bind a result to the native records that produced it. The materialized
 //! recipe already includes selected presets and aligned auxiliary sounds.
 use super::*;
-use std::{
-    collections::BTreeSet,
-    io::{Read, Seek, SeekFrom},
-};
+use std::{collections::BTreeSet, sync::atomic::AtomicBool};
 
 pub(super) fn version(
     doc: &Document<Model>,
@@ -54,28 +51,17 @@ pub(super) fn version(
             hash.update(b"offline");
             continue;
         }
-        let Ok(mut file) = fs::File::open(path) else {
+        let Ok(file) = fs::File::open(&path) else {
             hash.update(b"offline");
             continue;
         };
-        let mut digest = Sha256::new();
-        // Sample larger media to avoid reading an entire movie on every switch.
-        let meta = file.metadata()?;
-        const LIMIT: u64 = 512 * 1024;
-        const BLOCK: u64 = 16 * 1024;
-        digest.update(meta.len().to_le_bytes());
-        if meta.len() <= LIMIT {
-            std::io::copy(&mut file.take(LIMIT), &mut digest)?;
-        } else {
-            digest.update(serde_json::to_vec(&meta.modified().ok())?);
-            for offset in [0, (meta.len() - BLOCK) / 2, meta.len() - BLOCK] {
-                file.seek(SeekFrom::Start(offset))?;
-                std::io::copy(&mut (&mut file).take(BLOCK), &mut digest)?;
-            }
-        }
-        hash.update(digest.finalize());
+        hash.update(crate::file_identity::digest(
+            &path,
+            file,
+            &AtomicBool::new(false),
+        )?);
     }
-    Ok(format!("p10:{:x}", hash.finalize()))
+    Ok(format!("p11:{:x}", hash.finalize()))
 }
 
 fn timeline(

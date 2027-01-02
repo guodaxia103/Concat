@@ -96,6 +96,7 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_Console",
   "Win32_System_Diagnostics_Debug",
   "Win32_System_IO",
+  "Win32_System_Ioctl",
   "Win32_System_Kernel",
   "Win32_System_LibraryLoader",
   # machine.rs: the Windows version and the CPU's name.

@@ -38,6 +38,7 @@ mod earlier_project_tests;
 pub mod enhance;
 pub mod export;
 pub mod export_apart;
+pub mod file_identity;
 /// How a title's finish is written as text.
 pub mod finish;
 pub mod gpu_hang;

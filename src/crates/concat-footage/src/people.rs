@@ -175,7 +175,7 @@ impl People {
         progress: &mut dyn FnMut(f32),
     ) -> Result<(People, Shots), Halt> {
         let store = Store::open(dirs);
-        let key = Key::of(path)?;
+        let key = Key::read(path, cancel)?;
         let shots: Option<Shots> = store.get(&key, "0");
         if let (Some(people), Some(shots)) = (store.get(&key, Onlooker::NAME), &shots) {
             return Ok((people, shots.clone()));
@@ -209,7 +209,7 @@ impl People {
         progress: &mut dyn FnMut(f32),
     ) -> Result<(People, Shots), Halt> {
         let store = Store::open(dirs);
-        let key = Key::of(path)?;
+        let key = Key::read(path, cancel)?;
         let ms = |t: f64| (t * 1000.0).round() as i64;
         let part = format!("@{}-{}", ms(from), ms(to));
         let parts = (format!("{}{part}", Onlooker::NAME), format!("0{part}"));

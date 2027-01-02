@@ -57,7 +57,24 @@ impl Sound {
     /// What is known of a file's sound without hearing it: what the store
     /// has.
     pub fn known(dirs: &AppDirs, path: &Path, stream: Option<u32>) -> Option<Sound> {
-        Store::open(dirs).get(&Key::of(path).ok()?, &stream.unwrap_or(0).to_string())
+        Self::recall(dirs, path, stream, &AtomicBool::new(false))
+            .ok()
+            .flatten()
+    }
+
+    /// A cancellable lookup for the editor's initial background read.
+    pub fn recall(
+        dirs: &AppDirs,
+        path: &Path,
+        stream: Option<u32>,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Sound>, Halt> {
+        let key = match Key::read(path, cancel) {
+            Ok(key) => key,
+            Err(Halt::Cancelled) => return Err(Halt::Cancelled),
+            Err(Halt::Failed(_)) => return Ok(None),
+        };
+        Ok(Store::open(dirs).get(&key, &stream.unwrap_or(0).to_string()))
     }
 
     /// The sound of a file's audio stream (the first when `None`), from
@@ -70,7 +87,7 @@ impl Sound {
         progress: &mut dyn FnMut(f32),
     ) -> Result<Sound, Halt> {
         let store = Store::open(dirs);
-        let key = Key::of(path)?;
+        let key = Key::read(path, cancel)?;
         let which = stream.unwrap_or(0).to_string();
         if let Some(known) = store.get(&key, &which) {
             return Ok(known);

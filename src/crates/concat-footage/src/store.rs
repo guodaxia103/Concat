@@ -8,19 +8,17 @@
 //! used in another project is still known, and one replaced in place is
 //! not taken for the one before it.
 
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use concat_core::Halt;
 use concat_host::dirs::AppDirs;
+pub use concat_host::file_identity::Revision;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 /// The folder under the app's data the facts are in.
 const FOLDER: &str = "footage";
-
-/// How much of a file's start, middle and end its key is made from.
-const SAMPLE: u64 = 64 * 1024;
 
 /// Something known about a file.
 pub trait Fact: Serialize + DeserializeOwned {
@@ -30,82 +28,20 @@ pub trait Fact: Serialize + DeserializeOwned {
     const VERSION: u32;
 }
 
-/// Cheap change check for already loaded facts. Keep it path independent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Revision {
-    length: u64,
-    modified: Option<std::time::SystemTime>,
-    created: Option<std::time::SystemTime>,
-}
-
-impl Revision {
-    /// Use the same identity for memory and disk lookups.
-    pub fn of(path: &Path) -> Option<Self> {
-        std::fs::metadata(path).ok().map(Self::from)
-    }
-}
-
-impl From<std::fs::Metadata> for Revision {
-    fn from(meta: std::fs::Metadata) -> Self {
-        Self {
-            length: meta.len(),
-            modified: meta.modified().ok(),
-            created: meta.created().ok(),
-        }
-    }
-}
-
-/// A file, as the store knows it.
+/// Content key shared by sound, words and other derived facts.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Key(String);
 
 impl Key {
-    /// The key of the file at `path`: its revision, with a hash of its
-    /// start, middle and end. Reads 192 KB however long the file is.
+    /// Look up the complete file on a background thread.
     pub fn of(path: &Path) -> Result<Key, String> {
-        let told = |error| format!("{}: {error}", path.display());
-        let mut file = std::fs::File::open(path).map_err(told)?;
-        let revision = Revision::from(file.metadata().map_err(told)?);
-        let length = revision.length;
-        let mut hash = Fnv::new();
-        for stamp in [revision.modified, revision.created].into_iter().flatten() {
-            if let Ok(time) = stamp.duration_since(std::time::UNIX_EPOCH) {
-                hash.eat(&time.as_nanos().to_le_bytes());
-            }
-        }
-        let mut bytes = Vec::with_capacity(SAMPLE as usize);
-        for at in [
-            0,
-            (length / 2).saturating_sub(SAMPLE / 2),
-            length.saturating_sub(SAMPLE),
-        ] {
-            bytes.clear();
-            file.seek(SeekFrom::Start(at)).map_err(told)?;
-            (&mut file)
-                .take(SAMPLE)
-                .read_to_end(&mut bytes)
-                .map_err(told)?;
-            hash.eat(&bytes);
-        }
-        Ok(Key(format!("{length:x}-{:032x}", hash.0)))
-    }
-}
-
-/// FNV-1a over 128 bits: wide enough that two recordings never share it.
-struct Fnv(u128);
-
-impl Fnv {
-    fn new() -> Fnv {
-        Fnv(0x6c62_272e_07bb_0142_62b8_2175_6295_c58d)
+        Self::read(path, &AtomicBool::new(false)).map_err(|e| e.to_string())
     }
 
-    fn eat(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            self.0 ^= u128::from(*byte);
-            self.0 = self
-                .0
-                .wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
-        }
+    /// Stop a cold read promptly when the owning job is cancelled.
+    pub fn read(path: &Path, cancel: &AtomicBool) -> Result<Key, Halt> {
+        let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        concat_host::file_identity::digest(path, file, cancel).map(Key)
     }
 }
 
@@ -207,22 +143,28 @@ mod tests {
         let store = Store::open(&AppDirs::under(&dir));
         let (a, b) = (dir.join("a.mp4"), dir.join("b.mp4"));
         std::fs::write(&a, vec![7u8; 300_000]).unwrap();
+        assert!(
+            Key::read(&a, &AtomicBool::new(true))
+                .unwrap_err()
+                .is_cancelled()
+        );
         store.put(&Key::of(&a).unwrap(), "0", &Note("said".into()));
         std::fs::rename(&a, &b).unwrap();
         let key = Key::of(&b).unwrap();
         assert_eq!(store.get(&key, "0"), Some(Note("said".into())));
         assert_eq!(store.get::<Note>(&key, "1"), None, "another stream");
         assert_eq!(store.get::<Later>(&key, "0"), None, "a newer finding");
-        // Same length, one byte outside all three samples.
-        let mut other = vec![7u8; 300_000];
-        other[80_000] = 8;
-        std::fs::write(&b, other).unwrap();
-        std::fs::File::options()
-            .write(true)
-            .open(&b)
-            .unwrap()
-            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
-            .unwrap();
+        // One byte outside all three former samples, same file, length and mtime.
+        use std::io::{Seek, SeekFrom, Write};
+        let revision = Revision::of(&b).unwrap();
+        let mut file = std::fs::File::options().write(true).open(&b).unwrap();
+        let modified = file.metadata().unwrap().modified().unwrap();
+        file.seek(SeekFrom::Start(80_000)).unwrap();
+        file.write_all(&[8]).unwrap();
+        file.set_modified(modified).unwrap();
+        drop(file);
+        assert_eq!(std::fs::metadata(&b).unwrap().modified().unwrap(), modified);
+        assert_ne!(Revision::of(&b), Some(revision));
         assert_eq!(store.get::<Note>(&Key::of(&b).unwrap(), "0"), None);
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -93,7 +93,7 @@ impl Said {
         retry_empty: bool,
     ) -> Result<Said, Halt> {
         let store = Store::open(dirs);
-        let key = Key::of(path)?;
+        let key = Key::read(path, cancel)?;
         let which = which(stream, listener.model, listener.language);
         let mut said: Said = store.get(&key, &which).unwrap_or_default();
         said.exact = listener.exact;

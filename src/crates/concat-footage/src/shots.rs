@@ -123,7 +123,7 @@ impl Shots {
         progress: &mut dyn FnMut(f32),
     ) -> Result<Shots, Halt> {
         let store = Store::open(dirs);
-        let key = Key::of(path)?;
+        let key = Key::read(path, cancel)?;
         if let Some(known) = store.get(&key, "0") {
             return Ok(known);
         }
