@@ -13,12 +13,17 @@ pub(super) fn han(s: &str) -> bool {
     s.chars().any(|c| matches!(c, '一'..='鿿'))
 }
 
+fn ends_sentence(text: &str) -> bool {
+    text.trim_end()
+        .ends_with(['。', '！', '？', '；', '!', '?', '.', ';'])
+}
+
 pub(super) fn filler(said: &Said, plain: &[String], i: usize) -> bool {
     // A faint second speaker can decode as a string of uncertain hesitation
     // sounds under noise. Keep these words in the transcript and out of the
     // default deletion, even when VAD also missed the speaker.
     let word = &said.words[i];
-    if (!said.exact && word.confidence < 0.65) || !hesitation(&plain[i]) {
+    if !(0.65..=1.).contains(&word.confidence) || !hesitation(&plain[i]) {
         return false;
     }
     // A Cantonese negation remains meaningful even in mixed-language audio.
@@ -28,13 +33,9 @@ pub(super) fn filler(said: &Said, plain: &[String], i: usize) -> bool {
     }
     // A standalone reply can be an entire turn. Require a preceding utterance
     // in the same phrase and no terminal punctuation on the sound itself.
-    let ends = |s: &str| {
-        s.trim_end()
-            .ends_with(['。', '！', '？', '；', '!', '?', '.'])
-    };
     i > 0
-        && !ends(&word.text)
-        && !ends(&said.words[i - 1].text)
+        && !ends_sentence(&word.text)
+        && !ends_sentence(&said.words[i - 1].text)
         && word.start - said.words[i - 1].end <= super::AT_ONCE
 }
 
@@ -59,9 +60,7 @@ pub(super) fn restart(
         || b[0] + len - 1 != b[len - 1]
         || gap > 2.4
         || (!hesitated && !(0.0..=0.85).contains(&gap))
-        || words[last]
-            .text
-            .ends_with(['。', '！', '？', '；', '!', '?', '.'])
+        || ends_sentence(&words[last].text)
         || !a
             .iter()
             .zip(b)
@@ -77,25 +76,15 @@ pub(super) fn restart(
     if !hesitated && words[last].text.ends_with(['，', ',', '、', '：']) {
         return false;
     }
-    // CTC punctuation can disappear under music. A standalone phrase
-    // after a sentence break, followed by a new take that expands it,
-    // may be deliberate emphasis. Require stronger evidence than the
-    // repeated prefix alone before selecting the whole phrase for removal.
-    if !said.exact
-        && !hesitated
-        && gap >= 0.09
-        && words[last].end - words[a[0]].start >= 1.0
-        && let Some(prev) = a[0].checked_sub(1).map(|i| &words[i])
-        && prev.text.ends_with(['。', '！', '？', '!', '?', '.'])
-        && words[a[0]].start - prev.end >= 0.24 - 1e-6
-    {
+    // A repeated opening after a full stop can start a new speaker's turn.
+    // Timing precision and speaking rate do not settle that ambiguity.
+    if !hesitated && a[0] > 0 && ends_sentence(&words[a[0] - 1].text) {
         return false;
     }
     [a, b].iter().all(|part| {
         part.windows(2).all(|p| {
             let left = &words[p[0]];
-            !left.text.ends_with(['。', '！', '？', '；', '!', '?', '.'])
-                && words[p[1]].start - left.end < 0.65
+            !ends_sentence(&left.text) && words[p[1]].start - left.end < 0.65
         })
     })
 }
@@ -106,10 +95,12 @@ mod tests {
     #[test]
     fn keeps_uncertain_ctc_interjections_out_of_bulk_deletion() {
         let (mut s, sound) = said("视 频。 嗯 嗯 第 一 步");
-        s.exact = false;
-        s.words[2].confidence = 0.50;
-        s.words[3].confidence = 0.52;
-        assert!(find(&s, &sound, Some("zh")).is_empty());
+        for exact in [true, false] {
+            s.exact = exact;
+            s.words[2].confidence = 0.50;
+            s.words[3].confidence = 0.52;
+            assert!(find(&s, &sound, Some("zh")).is_empty());
+        }
         s.words[3].confidence = 0.92;
         let found = find(&s, &sound, Some("zh"));
         assert_eq!(found.len(), 1);

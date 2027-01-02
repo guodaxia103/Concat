@@ -27,7 +27,7 @@ pub fn suppress_floor_for_vad(samples: &[f32], cancel: &AtomicBool) -> Option<Ve
     let mut powers = vec![Vec::new(); bins.len()];
     let frames = samples.windows(N).step_by(HOP);
     let stride = frames.len().div_ceil(256);
-    for frame in frames.clone().step_by(stride) {
+    for frame in frames.step_by(stride) {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
@@ -48,12 +48,19 @@ pub fn suppress_floor_for_vad(samples: &[f32], cancel: &AtomicBool) -> Option<Ve
         })
         .collect();
     let mut out = vec![0.; samples.len()];
-    for (index, frame) in frames.enumerate() {
+    // Centre a frame on the first sample and zero-pad both edges so every
+    // sample, including a partial final hop, gets both window contributions.
+    for centre in (0..samples.len() + HOP).step_by(HOP) {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        for i in 0..N {
-            buf[i] = frame[i] * window[i];
+        let start = centre.saturating_sub(HOP);
+        let end = (centre + HOP).min(samples.len());
+        buf.fill(0.);
+        let offset = HOP.saturating_sub(centre);
+        for (i, sample) in samples[start..end].iter().enumerate() {
+            let j = offset + i;
+            buf[j] = sample * window[j];
         }
         fft.process_with_scratch(&mut buf, &mut bins, &mut scratch)
             .ok()?;
@@ -64,8 +71,11 @@ pub fn suppress_floor_for_vad(samples: &[f32], cancel: &AtomicBool) -> Option<Ve
         }
         ifft.process_with_scratch(&mut bins, &mut buf, &mut inverse)
             .ok()?;
-        for i in 0..N {
-            out[index * HOP + i] += buf[i] * window[i] * (2. / N as f32);
+        // The two squared sine windows sum to one. The unnormalised FFT
+        // round trip contributes a factor of N.
+        for (i, sample) in out[start..end].iter_mut().enumerate() {
+            let j = offset + i;
+            *sample += buf[j] * window[j] / N as f32;
         }
     }
     for x in &mut out {
@@ -88,8 +98,19 @@ mod tests {
         let out = suppress_floor_for_vad(&signal, &stop).unwrap();
         assert_eq!(out.len(), signal.len());
         assert!(out[1024..16000].iter().all(|v| v.abs() < 0.02));
-        assert!(out[24000] > 0.5);
+        assert!((out[24000] - 0.4).abs() < 0.1);
         stop.store(true, Ordering::Relaxed);
         assert!(suppress_floor_for_vad(&signal, &stop).is_none());
+    }
+
+    #[test]
+    fn a_zero_floor_preserves_gain_timing_and_partial_hops() {
+        let mut signal = vec![0.; 16003];
+        signal[0] = 0.25;
+        signal[8101] = -0.75;
+        signal[16002] = 0.125;
+        let out = suppress_floor_for_vad(&signal, &AtomicBool::new(false)).unwrap();
+        assert_eq!(out.len(), signal.len());
+        assert!(out.iter().zip(signal).all(|(a, b)| (a - b).abs() < 1e-5));
     }
 }

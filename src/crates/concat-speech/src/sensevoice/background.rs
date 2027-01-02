@@ -28,7 +28,7 @@ pub fn masked_pause_for_review(samples: &[f32]) -> bool {
     classify(samples, Probe::Masked) == Some(Background::Review)
 }
 
-/// Only for an already classified review gap. Wider edges can contain a
+/// For an already classified gap. Wider edges can contain a
 /// gust or the preceding vowel. Check for *new* energy inside, without
 /// requiring the edges themselves to match the core noise spectrum.
 pub fn stable_speech_bands(samples: &[f32]) -> bool {
@@ -42,7 +42,6 @@ enum Probe {
 }
 
 fn classify(samples: &[f32], probe: Probe) -> Option<Background> {
-    let check_bursts = !matches!(probe, Probe::Core);
     const N: usize = 1024;
     if samples.len() < 4800 || !samples.iter().all(|v| v.is_finite()) {
         return None;
@@ -96,11 +95,12 @@ fn classify(samples: &[f32], probe: Probe) -> Option<Background> {
         if total < 1e-5 || !total.is_finite() {
             return None;
         }
-        if check_bursts {
-            // 375..3875 Hz in 62.5 Hz bands. Quiet syllables can raise only
-            // a few bands while the broadband level stays almost unchanged.
-            speech_bands.push(std::array::from_fn(|i| sum(24 + 4 * i..28 + 4 * i)));
-        }
+        // 375..3875 Hz in 62.5 Hz bands. Quiet syllables can raise only
+        // a few bands while the broadband level stays almost unchanged.
+        // Ignore changes below the precision of the frame's total power.
+        speech_bands.push(std::array::from_fn(|i| {
+            sum(24 + 4 * i..28 + 4 * i).max(f32::EPSILON * total)
+        }));
         if matches!(probe, Probe::Edges) {
             continue;
         }
@@ -176,7 +176,8 @@ fn classify(samples: &[f32], probe: Probe) -> Option<Background> {
             gust &= strength < 0.46;
         }
     }
-    if check_bursts && !stable_bands(&speech_bands) {
+    let stable_speech = stable_bands(&speech_bands, matches!(probe, Probe::Core));
+    if !stable_speech && !matches!(probe, Probe::Core) {
         return None;
     }
     if matches!(probe, Probe::Edges) {
@@ -190,6 +191,9 @@ fn classify(samples: &[f32], probe: Probe) -> Option<Background> {
         return Some(Background::Review);
     }
     if tonal_tail || diffuse {
+        if !stable_speech {
+            return Some(Background::Review);
+        }
         // A 9 dB attack over the lower quartile in any 125 Hz band vetoes
         // automatic trimming. Two consecutive frames reject isolated spikes.
         let mut levels = Vec::with_capacity(count);
@@ -218,9 +222,10 @@ fn classify(samples: &[f32], probe: Probe) -> Option<Background> {
     diffuse.then_some(Background::Steady)
 }
 
-// Pool four consecutive windows (124 ms). Compare the interior to the
-// median of both edges. A sustained 9 dB rise in any band vetoes the gap.
-fn stable_bands(bands: &[[f32; 56]]) -> bool {
+// Pool four consecutive windows (124 ms). A sustained 9 dB rise above the
+// median edge level in any band vetoes the gap. In the core, check the edges
+// themselves too. Wider probes can include speech outside the proposed cut.
+fn stable_bands(bands: &[[f32; 56]], core: bool) -> bool {
     const EDGE: usize = 5;
     let pooled: Vec<[f32; 56]> = bands
         .windows(4)
@@ -229,6 +234,7 @@ fn stable_bands(bands: &[[f32; 56]]) -> bool {
     if pooled.len() <= 2 * EDGE {
         return false;
     }
+    let margin = if core { 0 } else { EDGE };
     (0..56).all(|band| {
         let mut edges: [f32; 2 * EDGE] = std::array::from_fn(|i| {
             let index = if i < EDGE {
@@ -240,7 +246,7 @@ fn stable_bands(bands: &[[f32; 56]]) -> bool {
         });
         let floor = *edges.select_nth_unstable_by(EDGE, f32::total_cmp).1;
         floor > 0.
-            && pooled[EDGE..pooled.len() - EDGE]
+            && pooled[margin..pooled.len() - margin]
                 .iter()
                 .all(|frame| frame[band] < 8. * floor)
     })
@@ -258,12 +264,12 @@ mod tests {
     #[test]
     fn a_localized_syllable_above_a_flat_bed_vetoes_review() {
         let mut frames = [[1.; 56]; 30];
-        assert!(!stable_bands(&frames[..13]));
-        assert!(stable_bands(&frames));
+        assert!(!stable_bands(&frames[..13], false));
+        assert!(stable_bands(&frames, false));
         for frame in &mut frames[12..17] {
             frame[9] = 9.;
         }
-        assert!(!stable_bands(&frames));
+        assert!(!stable_bands(&frames, false));
         assert!(!masked_pause_for_review(&[0.; 16000]));
     }
 
@@ -329,6 +335,10 @@ mod tests {
         assert!(steady_background(&tone));
         for (offset, length, level, hz) in [
             (0, 960, 0.004, 950.),
+            // Too quiet to trip the broad-band attack check.
+            (0, 960, 0.0005, 1400.),
+            (8800, 960, 0.0005, 1400.),
+            (18240, 960, 0.0005, 1400.),
             (8000, 2400, 0.008, 3500.),
             (14400, 4800, 0.012, 950.),
         ] {

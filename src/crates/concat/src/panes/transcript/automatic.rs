@@ -348,7 +348,7 @@ mod tests {
             assert!(!pane.accept(b.doc(), result()));
             pane.cancel = Arc::default();
             assert!(!pane.accept(b.doc(), result()));
-            assert!(pane.unheard.is_empty());
+            assert!(pane.paths.is_empty());
         }
     }
 
@@ -379,6 +379,14 @@ mod tests {
         pane.remember(failed, "retry".into(), None, heard());
         assert!(pane.pending_reads(b.doc()).is_empty());
         assert_eq!(pane.facts.len(), 2);
+
+        // A replacement at the same path invalidates even a failed read.
+        let path = b.doc().media.get(failed.0).unwrap().path.clone();
+        let stale = Revision::from(std::fs::metadata(std::env::current_exe().unwrap()).unwrap());
+        pane.remember(failed, path, Some(stale), Learnt::Failed("offline".into()));
+        pane.retain_sources(b.doc());
+        assert!(!pane.paths.contains_key(&failed));
+        assert!(pane.failed.is_empty());
     }
 
     #[test]

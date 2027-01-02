@@ -116,9 +116,52 @@ pub(super) fn visible_repeats(lines: &mut [Line]) {
     }
 }
 
-/// A repeated phrase alone can be emphasis or a second speaker. Keep the
-/// candidate visible, but only preselect a restart with an intervening
-/// hesitation and reliable timings for both attempts on the same clip.
+// A full repeated answer can be deliberate even with a hesitation. Require
+// a visible continuation of the second take, in the same speech interval.
+fn continued_take(known: &Known, words: &[&Placed]) -> bool {
+    let Some(said) = &known.said else {
+        return false;
+    };
+    let Some((next, takes)) = words.split_last() else {
+        return false;
+    };
+    let Some((first, last)) = takes.first().zip(takes.last()) else {
+        return false;
+    };
+    let transcript::What::Word(start) = first.spot.what else {
+        return false;
+    };
+    if last
+        .text
+        .trim_end()
+        .ends_with(['。', '！', '？', '；', '!', '?', '.', ';'])
+        || next.text.trim().is_empty()
+    {
+        return false;
+    }
+    let Some(source) = said.words.get(start..start + words.len()) else {
+        return false;
+    };
+    let i = known
+        .sound
+        .speech
+        .partition_point(|&(_, end)| end <= source[0].start);
+    let Some(&(from, to)) = known.sound.speech.get(i) else {
+        return false;
+    };
+    words
+        .iter()
+        .zip(source)
+        .enumerate()
+        .all(|(i, (placed, word))| {
+            placed.spot.clip == first.spot.clip
+                && placed.spot.what == transcript::What::Word(start + i)
+                && (0.85..=1.).contains(&word.confidence)
+                && (from..to).contains(&((word.start + word.end) * 0.5))
+        })
+}
+
+/// Keep ambiguous repetitions available for manual review.
 pub(super) fn review_repeats(
     doc: &Model,
     facts: &Facts,
@@ -145,28 +188,40 @@ pub(super) fn review_repeats(
         {
             i += 1;
         }
-        let said = doc
+        let known = doc
             .items
             .get(clip)
             .and_then(|item| concat_footage::edits::cut_of(item))
-            .and_then(|cut| facts.get(&(cut.media, cut.stream)))
-            .and_then(|known| known.said.as_ref());
-        let reliable = |word: &&Placed| {
-            let transcript::What::Word(index) = word.spot.what else {
-                return false;
-            };
-            word.spot.clip == clip
-                && said
-                    .and_then(|s| s.words.get(index))
-                    .is_some_and(|w| (0.85..=1.).contains(&w.confidence))
-        };
+            .and_then(|cut| facts.get(&(cut.media, cut.stream)));
         if i == end
-            || !words
-                .get(start..i + (end - start))
-                .is_some_and(|both| both.iter().all(reliable))
+            || !known
+                .zip(words.get(start..=i + (end - start)))
+                .is_some_and(|(known, words)| continued_take(known, words))
         {
             review.extend(words[start..i].iter().map(|w| w.spot));
         }
     }
     review
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::panes::transcript::{cut_tests::speech_facts, tests::word};
+
+    #[test]
+    fn an_answer_or_a_new_speech_interval_is_not_a_continuation() {
+        let mut known = speech_facts(&[1., 1.5, 2., 2.5]);
+        let first = word(0, 1., "收到");
+        let hesitation = word(1, 1.5, "嗯");
+        let answer = word(2, 2., "收到。");
+        let prefix = word(2, 2., "收到");
+        let next = word(3, 2.5, "通知");
+        let complete = [&first, &hesitation, &answer, &next];
+        let continued = [&first, &hesitation, &prefix, &next];
+        assert!(!continued_take(&known, &complete));
+        assert!(continued_take(&known, &continued));
+        Arc::make_mut(&mut known.sound).speech = vec![(0., 1.9), (2., 10.)];
+        assert!(!continued_take(&known, &continued));
+    }
 }

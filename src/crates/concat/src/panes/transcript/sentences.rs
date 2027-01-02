@@ -127,10 +127,11 @@ fn group(cues: Vec<Hint>) -> Vec<Hint> {
         if let Some(last) = groups.last_mut() {
             let gap = doc_view::secs(cue.start) - doc_view::secs(last.end);
             let chars = last.text.chars().count();
-            // A short tail, or the label following a numbered heading.
+            // Join a short tail, independent of a heading's wording.
             if (-0.01..=0.12).contains(&gap)
-                && ((cue.text.chars().count() <= 4 && chars >= 5 && !last.text.is_ascii())
-                    || last.text.starts_with('第'))
+                && cue.text.chars().count() <= 4
+                && chars >= 5
+                && !last.text.is_ascii()
                 && chars + cue.text.chars().count() <= 14
                 && doc_view::secs(cue.end) - doc_view::secs(last.start) < 3.3
             {
@@ -435,8 +436,11 @@ mod tests {
             cue(1.4, 2.4, "一起来看"),
             cue(1.8, 2.4, "这个"),
             cue(2.4, 2.9, "例子"),
+            cue(3.5, 4.0, "第二章"),
+            cue(4.0, 4.9, "风从海上来"),
         ]);
-        assert_eq!(hints.len(), 3);
+        assert_eq!(hints.len(), 5);
         assert_eq!(hints[2].text, "一起来看这个例子");
+        assert_eq!(hints[3].text, "第二章");
     }
 }

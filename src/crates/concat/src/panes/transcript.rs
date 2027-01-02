@@ -309,13 +309,10 @@ pub struct TranscriptPane {
     hints: Vec<sentences::Hint>,
     caption_ends: BTreeMap<Tick, Tick>,
     pub match_script: bool,
-    /// The file each fact is of: a clip linked to another file is looked
-    /// at again.
+    /// Every attempted read, including failures. A replaced file can be retried.
     paths: BTreeMap<Source, (String, Option<Revision>)>,
     /// Failed reads remain unheard. Only a deliberate retry schedules them again.
     failed: BTreeMap<Source, String>,
-    /// Files whose sound nobody heard yet, with their paths.
-    unheard: BTreeMap<Source, String>,
     work: Work,
     cancel: Arc<AtomicBool>,
     /// Listen as soon as the model is here: it was fetched to.
@@ -379,7 +376,6 @@ impl Default for TranscriptPane {
             match_script: true,
             paths: BTreeMap::new(),
             failed: BTreeMap::new(),
-            unheard: BTreeMap::new(),
             work: Work::Idle,
             cancel: Arc::default(),
             then_listen: false,
@@ -455,6 +451,7 @@ impl TranscriptPane {
                 studio.captions.language = language;
                 studio.prefs.save(&studio.host.dirs);
                 // Another language's words are another fact of each file.
+                self.paths.clear();
                 self.facts.clear();
                 self.follow(studio);
             }
@@ -929,9 +926,7 @@ impl TranscriptPane {
             let unknown: Vec<_> = sources
                 .keys()
                 .copied()
-                .filter(|source| {
-                    !self.facts.contains_key(source) && !self.unheard.contains_key(source)
-                })
+                .filter(|source| !self.paths.contains_key(source))
                 .filter_map(|source| Some((source, doc.media.get(source.0)?.path.clone())))
                 .collect();
             if !unknown.is_empty() {
@@ -962,25 +957,21 @@ impl TranscriptPane {
         let key = model(studio).map(|id| (id, language(studio)));
         if self.work == Work::Idle && self.recognition != key {
             self.recognition = key;
-            self.facts.clear();
-            self.failed.clear();
+            self.paths.clear();
         }
-        let doc = studio.committed();
-        let paths = &self.paths;
-        self.facts.retain(|source, _| {
-            doc.media.get(source.0).zip(paths.get(source)).is_some_and(
-                |(media, (path, revision))| {
-                    *path == media.path && *revision == Revision::of(Path::new(path))
-                },
-            )
+        self.retain_sources(studio.committed());
+    }
+
+    fn retain_sources(&mut self, doc: &Model) {
+        self.paths.retain(|source, (path, revision)| {
+            doc.media.get(source.0).is_some_and(|media| {
+                *path == media.path && *revision == Revision::of(Path::new(path))
+            })
         });
-        self.unheard.retain(|source, path| {
-            doc.media
-                .get(source.0)
-                .is_some_and(|media| *path == media.path)
-        });
+        self.facts
+            .retain(|source, _| self.paths.contains_key(source));
         self.failed
-            .retain(|source, _| self.unheard.contains_key(source));
+            .retain(|source, _| self.paths.contains_key(source));
     }
 
     /// Whether the timeline has sound nobody heard yet, which is where its
@@ -988,7 +979,7 @@ impl TranscriptPane {
     pub fn to_hear(&self, studio: &Studio) -> bool {
         files(studio.committed())
             .keys()
-            .any(|source| self.unheard.contains_key(source))
+            .any(|source| self.paths.contains_key(source) && !self.facts.contains_key(source))
     }
 
     /// Hears the sound on the timeline that nobody heard yet.
@@ -1021,17 +1012,14 @@ impl TranscriptPane {
 
     fn remember(&mut self, source: Source, path: String, revision: Option<Revision>, what: Learnt) {
         self.failed.remove(&source);
-        self.unheard.remove(&source);
+        self.paths.insert(source, (path, revision));
+        self.facts.remove(&source);
         match what {
             Learnt::Known(known) => {
                 self.facts.insert(source, known);
-                self.paths.insert(source, (path, revision));
             }
-            Learnt::Unheard => {
-                self.unheard.insert(source, path);
-            }
+            Learnt::Unheard => {}
             Learnt::Failed(error) => {
-                self.unheard.insert(source, path);
                 self.failed.insert(source, error);
             }
         }
@@ -1040,8 +1028,8 @@ impl TranscriptPane {
     fn pending_reads(&self, doc: &Model) -> Vec<(Source, String)> {
         files(doc)
             .into_keys()
-            .filter(|source| !self.failed.contains_key(source))
-            .filter_map(|source| Some((source, self.unheard.get(&source)?.clone())))
+            .filter(|source| !self.failed.contains_key(source) && !self.facts.contains_key(source))
+            .filter_map(|source| Some((source, self.paths.get(&source)?.0.clone())))
             .collect()
     }
 
@@ -1078,7 +1066,7 @@ impl TranscriptPane {
                     let sound = if hear {
                         Sound::of(&dirs, file, source.1, &cancel, &mut report).map(Some)
                     } else {
-                        Ok(Sound::known(&dirs, file, source.1))
+                        Sound::recall(&dirs, file, source.1, &cancel)
                     };
                     let what = match sound {
                         Ok(Some(mut sound)) => {
@@ -2276,10 +2264,13 @@ fn found(rows: &[Row], query: &str) -> Vec<(Place, Place)> {
 }
 
 #[cfg(test)]
+mod field_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
     use concat_doc::TypedId;
     use concat_footage::transcript::{Spot, What};
+    use field_tests::{cached_facts, populate};
 
     pub(super) fn word(index: usize, from: f64, text: &str) -> Placed {
         let at = |s: f64| Tick::from_display_seconds(s).unwrap();
@@ -2529,35 +2520,12 @@ mod tests {
         assert_eq!(plan.spans, [(Tick::ZERO, doc_view::tick(0.9))]);
         let duration = doc_view::duration(doc);
         assert_eq!(labels.overlaps(&plan, duration), 0);
+        pane.refresh_fillers(doc);
+        field_tests::verify_batches(&mut pane, &opened.document, &plan, |candidate| {
+            assert_eq!(labels.overlaps(candidate, duration), 0);
+        });
         plan.spans[0].1 += doc.sequences.get(seq).unwrap().frame.rate.span(1).unwrap();
         assert_eq!(labels.overlaps(&plan, duration), 1);
-    }
-
-    fn cached_facts(doc: &Model, model: &str, language: Option<&str>) -> Facts {
-        let data = std::env::var("CONCAT_TEST_CACHE").unwrap();
-        let dirs = concat_host::dirs::AppDirs::under(Path::new(&data));
-        let sequence = doc_view::showing(doc).unwrap();
-        let mut facts = Facts::new();
-        for (_, source) in transcript::clips(doc, sequence) {
-            let file = Path::new(&doc.media.get(source.0).unwrap().path);
-            let Some(sound) = Sound::known(&dirs, file, source.1) else {
-                continue;
-            };
-            let said = Said::known(&dirs, file, source.1, model, language);
-            facts.insert(
-                source,
-                known(
-                    sound,
-                    said,
-                    language,
-                    &dirs,
-                    (file, source.1),
-                    model,
-                    &AtomicBool::new(false),
-                ),
-            );
-        }
-        facts
     }
 
     // CONCAT_TEST_CASES points to a JSON map of case keys to annotations.
@@ -2571,37 +2539,54 @@ mod tests {
         let model = std::env::var("CONCAT_TEST_MODEL").unwrap();
         let language = std::env::var("CONCAT_TEST_LANGUAGE").unwrap_or_else(|_| "zh".into());
         let language = (language != "auto").then_some(language.as_str());
+        let transcriber = populate();
         let (mut labelled, mut cuts, mut overlaps) = (0, 0, 0);
+        let (mut intervals, mut labelled_cuts, mut review, mut review_overlaps) = (0, 0, 0, 0);
+        let (mut lines, mut short_lines, mut empty) = (0, 0, 0);
         for (key, labels) in &cases {
             assert!(!key.is_empty() && !key.contains(['/', '\\', ':']));
             let data = std::fs::read(path.with_file_name(format!("{key}.concat"))).unwrap();
             let opened = concat_doc::file::read(&data).unwrap();
             let doc = opened.document.tables();
-            let facts = cached_facts(doc, &model, language);
-            assert!(!facts.is_empty());
-            for (source, windows) in files(doc) {
-                assert!(
-                    left(&facts[&source], &windows, &model) <= 0.0,
-                    "incomplete cache"
-                );
-            }
+            let facts = cached_facts(doc, &model, language, transcriber.as_ref());
             let mut pane = TranscriptPane {
                 recognition: Some((model.clone(), language.map(str::to_owned))),
                 facts,
                 ..Default::default()
             };
             pane.lay_document(doc, language, None);
+            assert_eq!(pane.checked, pane.invalid_indices());
+            empty += usize::from(pane.said().next().is_none());
+            for row in &pane.rows {
+                let len = row.text().chars().filter(|c| !c.is_whitespace()).count();
+                lines += usize::from(len > 0);
+                short_lines += usize::from((1..=2).contains(&len));
+            }
             let plan = batch_plan(&mut pane, doc);
+            let duration = doc_view::duration(doc);
+            let manual = pane.review_pauses.as_ref().unwrap();
+            review += manual.spans.len();
+            review_overlaps += labels.overlaps(manual, duration);
+            intervals += labels.protected.len();
+            if !labels.protected.is_empty() {
+                labelled_cuts += plan.spans.len();
+            }
             labelled += usize::from(!labels.protected.is_empty());
             cuts += plan.spans.len();
-            overlaps += labels.overlaps(&plan, doc_view::duration(doc));
+            overlaps += labels.overlaps(&plan, duration);
+            field_tests::verify_batches(&mut pane, &opened.document, &plan, |candidate| {
+                assert_eq!(labels.overlaps(candidate, duration), 0);
+            });
         }
         println!(
-            "concat={} model={model} samples={} labelled={labelled} cuts={cuts} overlaps={overlaps}",
+            "concat={} model={model} samples={} labelled={labelled} cuts={cuts} overlaps={overlaps} \
+             intervals={intervals} labelled_cuts={labelled_cuts} review={review} \
+             review_overlaps={review_overlaps} lines={lines} short_lines={short_lines} empty={empty}",
             env!("CARGO_PKG_VERSION"),
             cases.len()
         );
         assert!(labelled > 0, "no protected intervals in group");
+        assert!(lines > 0, "no recognized text in group");
         assert_eq!(overlaps, 0);
     }
 
@@ -2615,7 +2600,7 @@ mod tests {
         let opened = concat_doc::file::read(&std::fs::read(path).unwrap()).unwrap();
         let doc = opened.document.tables();
         let sequence = doc_view::showing(doc).unwrap();
-        let facts = cached_facts(doc, &model, language);
+        let facts = cached_facts(doc, &model, language, populate().as_ref());
         let hints = sentences::hints(doc, sequence);
         let sv = model == concat_speech::sensevoice::ID;
         let aligned = alignment::aligned(doc, sequence, &facts, &hints, language, sv);
@@ -2660,9 +2645,44 @@ mod tests {
             pauses.spans.len(),
             seconds(cut.saved())
         );
+        for &(a, b) in &pane.review_pauses.as_ref().unwrap().spans {
+            println!(
+                "listen-span {:.6} {:.6}",
+                doc_view::secs(a),
+                doc_view::secs(b)
+            );
+        }
         for &(a, b) in &cut.spans {
             assert!(a < b && b <= doc_view::duration(doc));
             println!("cut-span {:.6} {:.6}", doc_view::secs(a), doc_view::secs(b));
+        }
+        // Independently count occupied tracks. Empty tracks still exercise the
+        // full positive path below, as does a single editable transcript.
+        let occupied = doc
+            .lanes
+            .index()
+            .of(sequence)
+            .filter(|(id, _)| {
+                let lane = doc.lanes.get(*id).unwrap();
+                lane.visible
+                    && lane.captions.is_some()
+                    && doc.items.index().on_lane(*id).next().is_some()
+            })
+            .count();
+        let mut edited = pane.rows.clone();
+        let row = edited.iter_mut().find(|r| !r.text().is_empty()).unwrap();
+        let mut text = row.text();
+        text.push(if text.ends_with('!') { '?' } else { '!' });
+        *row = row.corrected(&text).unwrap();
+        row.marks.insert(0);
+        let sync = manuscript::sync(doc, sequence, &pane.rows, &edited, &pane.caption_ends);
+        if occupied > 1 {
+            assert!(manuscript::publish(doc, sequence, &pane.rows, &pane.caption_ends).is_none());
+            assert!(sync.is_none(), "must not overwrite multiple caption tracks");
+            assert!(std::env::var_os("CONCAT_TEST_OUTPUT").is_none());
+            assert!(std::env::var_os("CONCAT_TEST_MIX_DIR").is_none());
+            println!("protected {occupied} visible caption tracks against publication and editing");
+            return;
         }
         if let Some(path) = std::env::var_os("CONCAT_TEST_OUTPUT") {
             use std::io::Write;
@@ -2674,14 +2694,7 @@ mod tests {
                 .write_all(concat_doc::file::write(&original).as_bytes())
                 .unwrap();
         }
-        let mut edited = pane.rows.clone();
-        let row = edited.iter_mut().find(|r| !r.text().is_empty()).unwrap();
-        let mut text = row.text();
-        text.push(if text.ends_with('!') { '?' } else { '!' });
-        *row = row.corrected(&text).unwrap();
-        row.marks.insert(0);
-        let command = manuscript::sync(doc, sequence, &pane.rows, &edited, &pane.caption_ends)
-            .expect("can publish or update the reviewed video");
+        let command = sync.expect("can publish or update the reviewed video");
         let (updated, _) = made(&opened.document, &command).expect("valid native captions");
         let saved = concat_doc::file::write(&updated);
         let reopened = concat_doc::file::read(saved.as_bytes()).unwrap();

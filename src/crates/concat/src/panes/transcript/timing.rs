@@ -257,6 +257,12 @@ pub(super) fn pauses(
     let (from, to) = range;
     let first = said.words.partition_point(|w| w.end <= from);
     let mut next = 0;
+    // A detected pause that overlaps a word will be vetoed by the final
+    // planner. Do not let it block a shorter, verified word-free interior.
+    cuts.retain(|&(a, b)| {
+        let i = said.words.partition_point(|w| w.end <= a);
+        said.words.get(i).is_none_or(|w| w.start >= b)
+    });
     cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut added = vec![];
     for pair in said.words[first..].windows(2) {
@@ -667,6 +673,16 @@ mod tests {
             let (a, b) = cuts[0];
             assert!(a >= 0.6 + 0.12 && b <= 1.12 - 0.12 && a < b);
         }
+        let mut clipped = vec![(0.45, 1.05)];
+        pauses(
+            &sound,
+            sound.speech_level(),
+            &said,
+            &TranscriptPane::default().settings,
+            (0., 2.),
+            &mut clipped,
+        );
+        assert_eq!(clipped, run(&sound, &said));
         said.exact = true;
         assert!(run(&sound, &said).is_empty());
         said.exact = false;

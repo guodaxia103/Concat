@@ -6,6 +6,7 @@
 use super::{AtomicBool, Ordering, Path, Pauses, Said, Sound, Word};
 use concat_media::samples::{AudioDecoder, AudioOptions, SampleFormat};
 
+use concat_footage::sound::LEVELS;
 use concat_footage::store::{Fact, Key, Store};
 use concat_footage::transcript::BackgroundGap;
 use concat_speech::sensevoice::{
@@ -72,6 +73,29 @@ fn masked_window(sound: &Sound, said: &Said, left: &Word, right: &Word) -> Optio
     .then_some((start, end))
 }
 
+// A steady bed may be louder than the pause detector's quiet threshold.
+// Without punctuation, intersect both detectors and only offer a listen.
+fn flat_window(sound: &Sound, left: &Word, right: &Word) -> Option<(f64, f64)> {
+    if right.start - left.end < 0.65 {
+        return None;
+    }
+    let i = sound.speech.partition_point(|s| s.0 <= left.end);
+    let start = sound.speech.get(i.checked_sub(1)?)?.1.max(left.end);
+    let end = sound.speech.get(i)?.0.min(right.start);
+    if !(0.65..=3.).contains(&(end - start)) {
+        return None;
+    }
+    let db = sound.levels_in(start, end);
+    let bed = *db.iter().min()?;
+    if !(-40..=-19).contains(&bed) {
+        return None;
+    }
+    // Allow delayed VAD release, but never bridge an intervening attack.
+    let n = db.iter().rev().take_while(|&&v| v <= bed + 2).count();
+    let start = (end - n as f64 / LEVELS as f64).max(start);
+    (end - start >= 0.65).then_some((start, end))
+}
+
 fn candidate(sound: &Sound, left: &Word, right: &Word) -> Option<(f64, f64, bool)> {
     if !(0.65..=1.8).contains(&(right.start - left.end))
         || left.confidence < 0.85
@@ -114,11 +138,12 @@ struct Checked {
 
 impl Fact for Checked {
     const KIND: &'static str = "background";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 5;
 }
 
 enum Check {
     Masked,
+    Flat,
     Core {
         marginal: bool,
         edges: Option<(f64, f64)>,
@@ -179,6 +204,23 @@ fn read(
     Some(samples)
 }
 
+// Keep this separate from Sound: only SenseVoice uses the second pass.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Retry(Vec<(f64, f64)>);
+
+impl Fact for Retry {
+    const KIND: &'static str = "vad-retry";
+    const VERSION: u32 = 1;
+}
+
+fn variant(stream: Option<u32>) -> String {
+    format!(
+        "{}{}",
+        stream.unwrap_or(0),
+        concat_speech::SENSEVOICE_REVISION
+    )
+}
+
 /// Only retry short, loud clips where the first detector found no speech.
 /// Pre-emphasis is temporary. The original waveform, levels and media cache
 /// stay untouched. Do not treat a solitary transient as a speaker.
@@ -203,6 +245,16 @@ pub(super) fn retry_empty(
     {
         return;
     }
+    let store = Store::open(dirs);
+    let key = Key::read(file, cancel).ok();
+    let which = variant(stream);
+    if let Some(retry) = key.as_ref().and_then(|key| store.get::<Retry>(key, &which)) {
+        sound.speech = retry.0;
+        return;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
     let Some(raw) = read(file, stream, (0., sound.seconds), cancel) else {
         return;
     };
@@ -211,7 +263,11 @@ pub(super) fn retry_empty(
             return None;
         }
         let spans = concat_speech::transcribe::speech_in(dirs, samples).ok()?;
-        (spans.len() >= 2 && spans.iter().map(|(a, b)| b - a).sum::<f64>() >= 1.5).then_some(spans)
+        if spans.len() >= 2 && spans.iter().map(|(a, b)| b - a).sum::<f64>() >= 1.5 {
+            Some(spans)
+        } else {
+            Some(Vec::new())
+        }
     };
     let mut emphasized = raw.clone();
     for i in 1..raw.len() {
@@ -219,11 +275,19 @@ pub(super) fn retry_empty(
     }
     let spans = detect(&emphasized);
     drop(emphasized);
-    if let Some(spans) = spans.or_else(|| {
+    let complete = spans.is_some();
+    let spans = spans.filter(|s| !s.is_empty()).or_else(|| {
         let filtered = suppress_floor_for_vad(&raw, cancel)?;
         detect(&filtered)
-    }) {
-        sound.speech = spans;
+    });
+    if let Some(spans) = spans
+        && !cancel.load(Ordering::Relaxed)
+    {
+        let retry = Retry(spans);
+        if complete && let Some(key) = key {
+            store.put(&key, &which, &retry);
+        }
+        sound.speech = retry.0;
     }
 }
 
@@ -275,6 +339,17 @@ pub(super) fn find(
                         review: true,
                     },
                 });
+            } else if let Some((start, end)) = flat_window(sound, &w[0], &w[1]) {
+                probes.push(Probe {
+                    from: start + 0.06,
+                    to: end - 0.08,
+                    check: Check::Flat,
+                    gap: BackgroundGap {
+                        start,
+                        end,
+                        review: true,
+                    },
+                });
             }
             continue;
         };
@@ -311,12 +386,8 @@ pub(super) fn find(
     }
     let signature = hash.finish();
     let store = Store::open(dirs);
-    let key = Key::of(file).ok();
-    let which = format!(
-        "{}{}",
-        stream.unwrap_or(0),
-        concat_speech::SENSEVOICE_REVISION
-    );
+    let key = Key::read(file, cancel).ok();
+    let which = variant(stream);
     if let Some(checked) = key
         .as_ref()
         .and_then(|key| store.get::<Checked>(key, &which))
@@ -363,25 +434,25 @@ pub(super) fn find(
             };
             let review = match probe.check {
                 Check::Masked if masked_pause_for_review(audio) => true,
-                Check::Masked => continue,
+                Check::Flat if stable_speech_bands(audio) => true,
+                Check::Masked | Check::Flat => continue,
                 Check::Core { marginal, edges } => {
                     let Some(kind) = background_kind(audio) else {
                         continue;
                     };
-                    if kind == Background::Review {
-                        if let Some((a, b)) = edges
-                            && !samples
-                                .get(index(a)..index(b))
-                                .is_some_and(stable_speech_bands)
-                        {
-                            continue;
-                        }
-                        true
-                    } else if marginal {
+                    // The wider window may reveal a short onset that was
+                    // already present at one edge of an otherwise steady core.
+                    if let Some((a, b)) = edges
+                        && !samples
+                            .get(index(a)..index(b))
+                            .is_some_and(stable_speech_bands)
+                    {
                         continue;
-                    } else {
-                        probe.gap.review
                     }
+                    if marginal && kind == Background::Steady {
+                        continue;
+                    }
+                    probe.gap.review || kind == Background::Review
                 }
             };
             checked.gaps.push(BackgroundGap {
@@ -457,6 +528,22 @@ mod tests {
             confidence: 0.98,
             keyword: false,
         }
+    }
+
+    #[test]
+    fn a_uniform_floor_needs_both_voice_boundaries_and_no_attack() {
+        let mut sound = Sound {
+            seconds: 3.,
+            levels: vec![-28; 300],
+            speech: vec![(0., 1.1), (2., 3.)],
+        };
+        let (left, right) = (word(0.8, 1.), word(2., 2.2));
+        assert_eq!(flat_window(&sound, &left, &right), Some((1.1, 2.)));
+        sound.levels[160] = -20;
+        assert!(flat_window(&sound, &left, &right).is_none());
+        sound.levels[160] = -28;
+        sound.speech.pop();
+        assert!(flat_window(&sound, &left, &right).is_none());
     }
 
     #[test]
